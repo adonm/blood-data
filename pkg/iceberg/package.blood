@@ -1,0 +1,14 @@
+/// `iceberg`: pure-Blood Apache Iceberg v2 table format reader & writer with Avro OCF manifests,
+/// manifest bounds & partition pruning, time travel, positional deletes, schema evolution, and
+/// ZSTD/Snappy Parquet support. Zero `unsafe`, zero FFI.
+Package {
+    name: "iceberg"
+    version: "0.1.0"
+    caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
+        Dep { name: "columnar" }
+        Dep { name: "formats", caps: [.Clock, .Scheduler] }
+        Dep { name: "snappy", source: .Blood }
+    ]
+}

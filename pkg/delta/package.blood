@@ -1,0 +1,14 @@
+/// `delta`: pure-Blood Delta Lake transaction log, checkpoint, and snapshot reader/writer.
+/// Supports `_delta_log/*.json` NDJSON replay, `*.checkpoint.parquet` Parquet checkpoints,
+/// `_last_checkpoint`, min/max stats & partition pruning, partition column synthesis,
+/// time travel, and ZSTD Parquet commits. Zero `unsafe`, zero FFI.
+Package {
+    name: "delta"
+    version: "0.1.0"
+    caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
+        Dep { name: "columnar" }
+        Dep { name: "formats", caps: [.Clock, .Scheduler] }
+    ]
+}

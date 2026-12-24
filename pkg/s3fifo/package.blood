@@ -1,0 +1,10 @@
+/// `s3fifo`: pure-Blood 16-shard S3-FIFO scan-resistant block cache, aligned range coalescer,
+/// singleflight deduplicator, zero-extraction archive virtual folders, and capability-typed
+/// `ObjectStore` VFS abstraction. Zero `unsafe`, zero FFI.
+Package {
+    name: "s3fifo"
+    version: "0.1.0"
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Clock, .Scheduler]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,1073 @@
+namespace slt
+
+priv fn to_lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != ' ' && b[i] != '\t' && b[i] != '\r' { i += 1 }
+        let sl: view str = s[start..i]
+        out.push(sl.to_owned())
+    }
+    out
+}
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") {
+        let v: view str = s[0..(s.len() - 1)]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+priv fn is_sql_ident_ch(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn match_word_at(b: [u8], pos: u64, kw: str) -> bool {
+    let kb: [u8] = kw
+    if pos + kb.len() > b.len() { return false }
+    if pos > 0 && is_sql_ident_ch(b[pos - 1]) { return false }
+    if pos + kb.len() < b.len() && is_sql_ident_ch(b[pos + kb.len()]) { return false }
+    for i in 0..kb.len() {
+        let ch = b[pos + i]
+        let lo = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+        if lo != kb[i] { return false }
+    }
+    true
+}
+
+/// Compute lowercase 32-character hexadecimal MD5 digest for raw bytes.
+pub fn md5_hex(data: [u8]) -> str {
+    let digest = std.crypto.md5(data)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        out.push_hex(digest[i].to_u64(), 2, .Lower)
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute lowercase 32-character hexadecimal MD5 digest for a UTF-8 string.
+pub fn md5_hex_str(s: str) -> str {
+    md5_hex(std.bytes.of_str(s).view_of())
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: i64) {
+    let clamped = if v < 0 { 0 } else if v > 99 { 99 } else { v }
+    let zero: u8 = '0'
+    out.push_byte((zero.to_i64() + (clamped / 10)).to_u8())
+    out.push_byte((zero.to_i64() + (clamped % 10)).to_u8())
+}
+
+/// Format a UTC offset in seconds using DuckDB TIMESTAMPTZ display style
+/// (`+00`, `-04`, `+05:30`, `+09:30:15`).
+pub fn format_tz_offset(offset_secs: i64) -> str {
+    let neg = offset_secs < 0
+    let mag = if neg { -offset_secs } else { offset_secs }
+    let hh = mag / 3600
+    let mm = (mag % 3600) / 60
+    let ss = mag % 60
+    let out = std.bytes.Bytes.with_capacity(10)
+    out.push_byte(if neg { '-' } else { '+' })
+    push_pad2(mut out, hh)
+    if mm != 0 || ss != 0 {
+        out.push_byte(':')
+        push_pad2(mut out, mm)
+        if ss != 0 {
+            out.push_byte(':')
+            push_pad2(mut out, ss)
+        }
+    }
+    out.to_str() ?? "+00"
+}
+
+/// Format a naive microsecond timestamp using DuckDB SQLLogicTest display rules.
+pub fn format_slt_timestamp_us(ts: i64) -> str {
+    columnar.format_timestamp_us(ts)
+}
+
+/// Format a UTC microsecond timestamp with a fixed UTC offset in seconds (e.g. `0` -> `+00`).
+pub fn format_slt_timestamptz_us(utc_us: i64, offset_secs: i64) -> str {
+    if utc_us == 9_223_372_036_854_775_807 { return "infinity" }
+    if utc_us <= -9_223_372_036_854_775_807 { return "-infinity" }
+    let local_us = utc_us + offset_secs * 1_000_000
+    let base = columnar.format_timestamp_us(local_us)
+    let off_s = format_tz_offset(offset_secs)
+    "$base$off_s"
+}
+
+// ============================================================================
+// Pure-Blood Strict ISO WKB / EWKB -> OGC WKT Formatter (Types 1..7, Z/M/ZM)
+// ============================================================================
+
+@derive(Copy)
+priv struct SltBinCur {
+    pos: u64
+}
+
+priv fn wkb_u32_opt(b: [u8], mut c: SltBinCur, le: bool) -> Option<u32> {
+    if c.pos + 4 > b.len() { return .None }
+    let p = c.pos
+    c.pos += 4
+    let v: u32 = if le {
+        b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+    } else {
+        (b[p].to_u32() << 24) | (b[p + 1].to_u32() << 16) | (b[p + 2].to_u32() << 8) | b[p + 3].to_u32()
+    }
+    .Some(v)
+}
+
+priv fn wkb_f64_opt(b: [u8], mut c: SltBinCur, le: bool) -> Option<f64> {
+    if c.pos + 8 > b.len() { return .None }
+    let p = c.pos
+    c.pos += 8
+    let bits: u64 = if le {
+        let lo = b[p].to_u64() | (b[p + 1].to_u64() << 8) | (b[p + 2].to_u64() << 16) | (b[p + 3].to_u64() << 24)
+        let hi = b[p + 4].to_u64() | (b[p + 5].to_u64() << 8) | (b[p + 6].to_u64() << 16) | (b[p + 7].to_u64() << 24)
+        lo | (hi << 32)
+    } else {
+        let hi = (b[p].to_u64() << 24) | (b[p + 1].to_u64() << 16) | (b[p + 2].to_u64() << 8) | b[p + 3].to_u64()
+        let lo = (b[p + 4].to_u64() << 24) | (b[p + 5].to_u64() << 16) | (b[p + 6].to_u64() << 8) | b[p + 7].to_u64()
+        (hi << 32) | lo
+    }
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn format_wkt_coord_f64(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    if x == 0.0 { return "0" }
+    if x.abs() < 1e15 {
+        let xi = x.to_i64()
+        if xi.to_f64() == x {
+            return "$xi"
+        }
+    }
+    columnar.format_f64_clean(x)
+}
+
+priv fn wkb_read_hdr_strict(b: [u8], mut c: SltBinCur) -> Option<(bool, u32, bool, bool)> {
+    if c.pos >= b.len() { return .None }
+    let bo = b[c.pos]
+    if bo != 0u8 && bo != 1u8 { return .None }
+    let le = bo == 1u8
+    c.pos += 1
+    let .Some(raw_type) = wkb_u32_opt(b, mut c, le) else { return .None }
+    if (raw_type & 0x1FFF_0000u32) != 0u32 { return .None }
+    let ewkb_z = (raw_type & 0x8000_0000u32) != 0u32
+    let ewkb_m = (raw_type & 0x4000_0000u32) != 0u32
+    let has_srid = (raw_type & 0x2000_0000u32) != 0u32
+    if has_srid {
+        let .Some(_) = wkb_u32_opt(b, mut c, le) else { return .None }
+    }
+    let base_raw = raw_type & 0x0FFF_FFFFu32
+    let iso_class = base_raw / 1000u32
+    if iso_class > 3u32 { return .None }
+    let gtype = base_raw % 1000u32
+    if gtype < 1u32 || gtype > 7u32 { return .None }
+    let has_z = ewkb_z || iso_class == 1u32 || iso_class == 3u32
+    let has_m = ewkb_m || iso_class == 2u32 || iso_class == 3u32
+    .Some((le, gtype, has_z, has_m))
+}
+
+priv fn wkb_push_coord(
+    b: [u8],
+    mut c: SltBinCur,
+    le: bool,
+    has_z: bool,
+    has_m: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(x) = wkb_f64_opt(b, mut c, le) else { return false }
+    let .Some(y) = wkb_f64_opt(b, mut c, le) else { return false }
+    out.push_str(format_wkt_coord_f64(x))
+    out.push_byte(' ')
+    out.push_str(format_wkt_coord_f64(y))
+    if has_z {
+        let .Some(z) = wkb_f64_opt(b, mut c, le) else { return false }
+        out.push_byte(' ')
+        out.push_str(format_wkt_coord_f64(z))
+    }
+    if has_m {
+        let .Some(m) = wkb_f64_opt(b, mut c, le) else { return false }
+        out.push_byte(' ')
+        out.push_str(format_wkt_coord_f64(m))
+    }
+    true
+}
+
+priv fn wkb_push_ring(
+    b: [u8],
+    mut c: SltBinCur,
+    le: bool,
+    has_z: bool,
+    has_m: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(n32) = wkb_u32_opt(b, mut c, le) else { return false }
+    let n = n32.to_u64()
+    let pt_bytes: u64 = (2 + (if has_z { 1 } else { 0 }) + (if has_m { 1 } else { 0 })) * 8
+    if n > (b.len() - c.pos) / pt_bytes { return false }
+    out.push_byte('(')
+    for i in 0..n {
+        if i > 0 { out.push_str(", ") }
+        if !wkb_push_coord(b, mut c, le, has_z, has_m, mut out) { return false }
+    }
+    out.push_byte(')')
+    true
+}
+
+priv fn wkb_format_into(b: [u8], mut c: SltBinCur, depth: u64, mut out: std.bytes.Bytes) -> bool {
+    if depth > 8 { return false }
+    let .Some((le, gtype, has_z, has_m)) = wkb_read_hdr_strict(b, mut c) else { return false }
+    let dim_tag = if has_z && has_m { "ZM " } else if has_z { "Z " } else if has_m { "M " } else { "" }
+    if gtype == 1u32 {
+        let .Some(x) = wkb_f64_opt(b, mut c, le) else { return false }
+        let .Some(y) = wkb_f64_opt(b, mut c, le) else { return false }
+        let z = if has_z {
+            let .Some(zv) = wkb_f64_opt(b, mut c, le) else { return false }
+            zv
+        } else {
+            0.0
+        }
+        let m = if has_m {
+            let .Some(mv) = wkb_f64_opt(b, mut c, le) else { return false }
+            mv
+        } else {
+            0.0
+        }
+        if std.f64.is_nan(x) && std.f64.is_nan(y) {
+            out.push_str("POINT ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("POINT ${dim_tag}(")
+        out.push_str(format_wkt_coord_f64(x))
+        out.push_byte(' ')
+        out.push_str(format_wkt_coord_f64(y))
+        if has_z {
+            out.push_byte(' ')
+            out.push_str(format_wkt_coord_f64(z))
+        }
+        if has_m {
+            out.push_byte(' ')
+            out.push_str(format_wkt_coord_f64(m))
+        }
+        out.push_byte(')')
+        return true
+    }
+    if gtype == 2u32 {
+        let .Some(n32) = wkb_u32_opt(b, mut c, le) else { return false }
+        let n = n32.to_u64()
+        let pt_bytes: u64 = (2 + (if has_z { 1 } else { 0 }) + (if has_m { 1 } else { 0 })) * 8
+        if n > (b.len() - c.pos) / pt_bytes { return false }
+        if n == 0 {
+            out.push_str("LINESTRING ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("LINESTRING ${dim_tag}(")
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            if !wkb_push_coord(b, mut c, le, has_z, has_m, mut out) { return false }
+        }
+        out.push_byte(')')
+        return true
+    }
+    if gtype == 3u32 {
+        let .Some(nr32) = wkb_u32_opt(b, mut c, le) else { return false }
+        let nrings = nr32.to_u64()
+        if nrings > (b.len() - c.pos) / 4 { return false }
+        if nrings == 0 {
+            out.push_str("POLYGON ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("POLYGON ${dim_tag}(")
+        for ri in 0..nrings {
+            if ri > 0 { out.push_str(", ") }
+            if !wkb_push_ring(b, mut c, le, has_z, has_m, mut out) { return false }
+        }
+        out.push_byte(')')
+        return true
+    }
+    if gtype == 4u32 {
+        let .Some(n32) = wkb_u32_opt(b, mut c, le) else { return false }
+        let n = n32.to_u64()
+        if n > (b.len() - c.pos) / 21 { return false }
+        if n == 0 {
+            out.push_str("MULTIPOINT ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("MULTIPOINT ${dim_tag}(")
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            let .Some((cle, cgt, cz, cm)) = wkb_read_hdr_strict(b, mut c) else { return false }
+            if cgt != 1u32 { return false }
+            if !wkb_push_coord(b, mut c, cle, cz, cm, mut out) { return false }
+        }
+        out.push_byte(')')
+        return true
+    }
+    if gtype == 5u32 {
+        let .Some(n32) = wkb_u32_opt(b, mut c, le) else { return false }
+        let n = n32.to_u64()
+        if n > (b.len() - c.pos) / 9 { return false }
+        if n == 0 {
+            out.push_str("MULTILINESTRING ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("MULTILINESTRING ${dim_tag}(")
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            let .Some((cle, cgt, cz, cm)) = wkb_read_hdr_strict(b, mut c) else { return false }
+            if cgt != 2u32 { return false }
+            if !wkb_push_ring(b, mut c, cle, cz, cm, mut out) { return false }
+        }
+        out.push_byte(')')
+        return true
+    }
+    if gtype == 6u32 {
+        let .Some(n32) = wkb_u32_opt(b, mut c, le) else { return false }
+        let n = n32.to_u64()
+        if n > (b.len() - c.pos) / 9 { return false }
+        if n == 0 {
+            out.push_str("MULTIPOLYGON ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("MULTIPOLYGON ${dim_tag}(")
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            let .Some((cle, cgt, cz, cm)) = wkb_read_hdr_strict(b, mut c) else { return false }
+            if cgt != 3u32 { return false }
+            let .Some(nr32) = wkb_u32_opt(b, mut c, cle) else { return false }
+            let nr = nr32.to_u64()
+            if nr > (b.len() - c.pos) / 4 { return false }
+            out.push_byte('(')
+            for ri in 0..nr {
+                if ri > 0 { out.push_str(", ") }
+                if !wkb_push_ring(b, mut c, cle, cz, cm, mut out) { return false }
+            }
+            out.push_byte(')')
+        }
+        out.push_byte(')')
+        return true
+    }
+    if gtype == 7u32 {
+        let .Some(n32) = wkb_u32_opt(b, mut c, le) else { return false }
+        let n = n32.to_u64()
+        if n > (b.len() - c.pos) / 9 { return false }
+        if n == 0 {
+            out.push_str("GEOMETRYCOLLECTION ${dim_tag}EMPTY")
+            return true
+        }
+        out.push_str("GEOMETRYCOLLECTION ${dim_tag}(")
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            if !wkb_format_into(b, mut c, depth + 1, mut out) { return false }
+        }
+        out.push_byte(')')
+        return true
+    }
+    false
+}
+
+/// Strictly decode ISO WKB / EWKB bytes into an OGC WKT string when valid, else `.None`.
+pub fn try_format_wkb_as_wkt(bs: [u8]) -> Option<str> {
+    if bs.len() < 9 { return .None }
+    if bs[0] != 0u8 && bs[0] != 1u8 { return .None }
+    let cur = SltBinCur { pos: 0 }
+    let out = std.bytes.Bytes.new()
+    if wkb_format_into(bs, mut cur, 0, mut out) && cur.pos == bs.len() {
+        return .Some(out.to_str() ?? "")
+    }
+    .None
+}
+
+// ============================================================================
+// Pure-Blood Compact JSON Parser & DuckDB Nested SQL Display
+// ============================================================================
+
+priv enum JsonVal {
+    JNull
+    JBool(bool)
+    JNum(str)
+    JStr(str)
+    JArr(Vec<JsonVal>)
+    JObj(Vec<(str, JsonVal)>)
+}
+
+priv fn hex_val_u8(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10u8).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10u8).to_u32()) }
+    .None
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_json_hex4(b: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > b.len() { return .None }
+    let .Some(h0) = hex_val_u8(b[pos]) else { return .None }
+    let .Some(h1) = hex_val_u8(b[pos + 1]) else { return .None }
+    let .Some(h2) = hex_val_u8(b[pos + 2]) else { return .None }
+    let .Some(h3) = hex_val_u8(b[pos + 3]) else { return .None }
+    .Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+}
+
+priv fn parse_json_str(b: [u8], mut c: SltBinCur) -> Option<str> {
+    if c.pos >= b.len() || b[c.pos] != '"' { return .None }
+    c.pos += 1
+    let out = std.bytes.Bytes.new()
+    while c.pos < b.len() {
+        let ch = b[c.pos]
+        if ch == '"' {
+            c.pos += 1
+            return (try out.to_str()).ok()
+        }
+        if ch == '\\' {
+            if c.pos + 1 >= b.len() { return .None }
+            let esc = b[c.pos + 1]
+            c.pos += 2
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(0x08u8) }
+            else if esc == 'f' { out.push_byte(0x0Cu8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                let .Some(cp) = parse_json_hex4(b, c.pos) else { return .None }
+                c.pos += 4
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    if c.pos + 6 <= b.len() && b[c.pos] == '\\' && b[c.pos + 1] == 'u' {
+                        let .Some(lo) = parse_json_hex4(b, c.pos + 2) else { return .None }
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            c.pos += 6
+                            let full = 0x10000u32 + (((cp - 0xD800u32) << 10) | (lo - 0xDC00u32))
+                            push_utf8_cp(mut out, full)
+                            continue
+                        }
+                    }
+                    return .None
+                }
+                push_utf8_cp(mut out, cp)
+            } else {
+                return .None
+            }
+        } else {
+            if ch < 0x20u8 { return .None }
+            out.push_byte(ch)
+            c.pos += 1
+        }
+    }
+    .None
+}
+
+priv fn parse_json_val_compact(b: [u8], mut c: SltBinCur, depth: u64) -> Option<JsonVal> {
+    if depth > 64 || c.pos >= b.len() { return .None }
+    let ch = b[c.pos]
+    if ch == '"' {
+        let .Some(s) = parse_json_str(b, mut c) else { return .None }
+        return .Some(.JStr(move s))
+    }
+    if ch == '[' {
+        c.pos += 1
+        let elems: Vec<JsonVal> = []
+        if c.pos < b.len() && b[c.pos] == ']' {
+            c.pos += 1
+            return .Some(.JArr(move elems))
+        }
+        loop {
+            let .Some(el) = parse_json_val_compact(b, mut c, depth + 1) else { return .None }
+            elems.push(move el)
+            if c.pos >= b.len() { return .None }
+            if b[c.pos] == ',' {
+                c.pos += 1
+            } else if b[c.pos] == ']' {
+                c.pos += 1
+                return .Some(.JArr(move elems))
+            } else {
+                return .None
+            }
+        }
+    }
+    if ch == '{' {
+        c.pos += 1
+        let entries: Vec<(str, JsonVal)> = []
+        if c.pos < b.len() && b[c.pos] == '}' {
+            c.pos += 1
+            return .Some(.JObj(move entries))
+        }
+        loop {
+            let .Some(k) = parse_json_str(b, mut c) else { return .None }
+            if c.pos >= b.len() || b[c.pos] != ':' { return .None }
+            c.pos += 1
+            let .Some(v) = parse_json_val_compact(b, mut c, depth + 1) else { return .None }
+            entries.push((move k, move v))
+            if c.pos >= b.len() { return .None }
+            if b[c.pos] == ',' {
+                c.pos += 1
+            } else if b[c.pos] == '}' {
+                c.pos += 1
+                return .Some(.JObj(move entries))
+            } else {
+                return .None
+            }
+        }
+    }
+    if ch == 'n' {
+        if c.pos + 4 <= b.len() && b[c.pos + 1] == 'u' && b[c.pos + 2] == 'l' && b[c.pos + 3] == 'l' {
+            c.pos += 4
+            return .Some(.JNull)
+        }
+        return .None
+    }
+    if ch == 't' {
+        if c.pos + 4 <= b.len() && b[c.pos + 1] == 'r' && b[c.pos + 2] == 'u' && b[c.pos + 3] == 'e' {
+            c.pos += 4
+            return .Some(.JBool(true))
+        }
+        return .None
+    }
+    if ch == 'f' {
+        if c.pos + 5 <= b.len() && b[c.pos + 1] == 'a' && b[c.pos + 2] == 'l' && b[c.pos + 3] == 's' && b[c.pos + 4] == 'e' {
+            c.pos += 5
+            return .Some(.JBool(false))
+        }
+        return .None
+    }
+    if ch == '-' || (ch >= '0' && ch <= '9') {
+        let start = c.pos
+        if b[c.pos] == '-' { c.pos += 1 }
+        if c.pos >= b.len() || b[c.pos] < '0' || b[c.pos] > '9' { return .None }
+        if b[c.pos] == '0' {
+            c.pos += 1
+        } else {
+            while c.pos < b.len() && b[c.pos] >= '0' && b[c.pos] <= '9' { c.pos += 1 }
+        }
+        if c.pos < b.len() && b[c.pos] == '.' {
+            c.pos += 1
+            if c.pos >= b.len() || b[c.pos] < '0' || b[c.pos] > '9' { return .None }
+            while c.pos < b.len() && b[c.pos] >= '0' && b[c.pos] <= '9' { c.pos += 1 }
+        }
+        if c.pos < b.len() && (b[c.pos] == 'e' || b[c.pos] == 'E') {
+            c.pos += 1
+            if c.pos < b.len() && (b[c.pos] == '+' || b[c.pos] == '-') { c.pos += 1 }
+            if c.pos >= b.len() || b[c.pos] < '0' || b[c.pos] > '9' { return .None }
+            while c.pos < b.len() && b[c.pos] >= '0' && b[c.pos] <= '9' { c.pos += 1 }
+        }
+        let num_s = std.text.from_utf8_lossy(b[start..c.pos])
+        return .Some(.JNum(move num_s))
+    }
+    .None
+}
+
+priv fn parse_compact_json_container(s: str) -> Option<JsonVal> {
+    let b: [u8] = s
+    if b.len() < 2 { return .None }
+    let first = b[0]
+    let last = b[b.len() - 1]
+    if !((first == '[' && last == ']') || (first == '{' && last == '}')) {
+        return .None
+    }
+    let cur = SltBinCur { pos: 0 }
+    if parse_json_val_compact(b, mut cur, 0) is .Some(jv) && cur.pos == b.len() {
+        return .Some(move jv)
+    }
+    .None
+}
+
+priv fn duckdb_str_needs_quotes(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return true }
+    if to_lower_ascii(s) == "null" { return true }
+    let first = b[0]
+    let last = b[b.len() - 1]
+    if first == ' ' || first == '\t' || first == '\n' || first == '\r' || first == 0x0Bu8 || first == 0x0Cu8 {
+        return true
+    }
+    if last == ' ' || last == '\t' || last == '\n' || last == '\r' || last == 0x0Bu8 || last == 0x0Cu8 {
+        return true
+    }
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == ',' || ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == '(' || ch == ')'
+            || ch == '\'' || ch == '"' || ch == '\\' || ch == '=' || ch == ':'
+            || ch == '\n' || ch == '\r' || ch == '\t' || ch == 0u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_duckdb_single_quoted(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('\'')
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == '\'' { out.push_str("\\'") }
+        else if ch == '\\' { out.push_str("\\\\") }
+        else if ch == 0u8 { out.push_str("\\0") }
+        else if ch == '\n' { out.push_str("\\n") }
+        else if ch == '\r' { out.push_str("\\r") }
+        else if ch == '\t' { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    out.push_byte('\'')
+}
+
+priv fn push_duckdb_nested_str(mut out: std.bytes.Bytes, s: str) {
+    if duckdb_str_needs_quotes(s) {
+        push_duckdb_single_quoted(mut out, s)
+    } else {
+        out.push_str(s)
+    }
+}
+
+priv fn unwrap_union_obj(entries: [(str, JsonVal)]) -> Option<JsonVal> {
+    if entries.len() == 2 && entries[0].0 == "__union_tag" && entries[1].0 == "value" {
+        return .Some(entries[1].1.clone())
+    }
+    .None
+}
+
+priv fn format_json_as_duckdb_into(
+    v: JsonVal,
+    as_map: bool,
+    tuple_self: bool,
+    tuple_elems: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match v {
+        .JNull => out.push_str("NULL")
+        .JBool(b) => out.push_str(if b { "true" } else { "false" })
+        .JNum(raw) => out.push_str(raw)
+        .JStr(s) => push_duckdb_nested_str(mut out, s)
+        .JArr(elems) => {
+            if tuple_self {
+                out.push_byte('(')
+                for i in 0..elems.len() {
+                    if i > 0 { out.push_str(", ") }
+                    format_json_as_duckdb_into(elems[i], as_map, false, false, mut out)
+                }
+                if elems.len() == 1 { out.push_byte(',') }
+                out.push_byte(')')
+            } else {
+                out.push_byte('[')
+                for i in 0..elems.len() {
+                    if i > 0 { out.push_str(", ") }
+                    format_json_as_duckdb_into(elems[i], as_map, tuple_elems, false, mut out)
+                }
+                out.push_byte(']')
+            }
+        }
+        .JObj(entries) => {
+            if unwrap_union_obj(entries.view_of()) is .Some(inner) {
+                format_json_as_duckdb_into(inner, as_map, tuple_self, tuple_elems, mut out)
+                return
+            }
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                if as_map {
+                    if parse_compact_json_container(entries[i].0) is .Some(k_jv) {
+                        format_json_as_duckdb_into(k_jv, true, false, false, mut out)
+                    } else {
+                        push_duckdb_nested_str(mut out, entries[i].0)
+                    }
+                    out.push_byte('=')
+                    format_json_as_duckdb_into(entries[i].1, true, false, false, mut out)
+                } else {
+                    push_duckdb_single_quoted(mut out, entries[i].0)
+                    out.push_str(": ")
+                    format_json_as_duckdb_into(entries[i].1, false, false, false, mut out)
+                }
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn format_json_as_duckdb_top(v: JsonVal, as_map: bool, tuple_self: bool, tuple_elems: bool) -> str {
+    if v is .JObj(entries) {
+        if unwrap_union_obj(entries.view_of()) is .Some(inner) {
+            return match inner {
+                .JNull => "NULL"
+                .JBool(b) => if b { "true" } else { "false" }
+                .JNum(raw) => raw
+                .JStr(s) => s
+                other => format_json_as_duckdb_top(other, as_map, tuple_self, tuple_elems)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    format_json_as_duckdb_into(v, as_map, tuple_self, tuple_elems, mut out)
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Context-Aware Cell Classification & Formatting
+// ============================================================================
+
+priv fn is_json_slt_suite(name: str) -> bool {
+    let lo = to_lower_ascii(name)
+    lo.starts_with("json/") || lo.contains("/json/")
+}
+
+priv fn expr_has_sql_nested_cast_or_fn(lo: str) -> bool {
+    lo.contains("json_transform") || lo.contains("from_json") || lo.contains("json_keys")
+        || lo.contains("::struct") || lo.contains("::row") || lo.contains("::map")
+        || lo.contains("as struct") || lo.contains("as row(") || lo.contains("as map(")
+        || lo.contains("[]") || lo.contains("list_") || lo.contains("array_")
+        || lo.contains("struct_") || lo.contains("map(") || lo.contains("map{") || lo.contains("map {")
+        || lo.contains("histogram")
+}
+
+priv fn expr_has_json_producer(lo: str) -> bool {
+    lo.contains("to_json") || lo.contains("json_array") || lo.contains("json_object")
+        || lo.contains("json_group_array") || lo.contains("json_group_object")
+        || lo.contains("json_merge") || lo.contains("json_patch") || lo.contains("json_extract(")
+        || lo.contains("json_set(") || lo.contains("json_remove(") || lo.contains("json_insert(")
+        || lo.contains("json_replace(") || lo.contains("json_strip_nulls")
+        || lo.contains("json_serialize") || lo.contains("json_structure")
+        || lo.contains("json_quote") || lo.contains("::json") || lo.contains("as json")
+        || lo.contains("json '") || lo.contains("json'") || lo.contains("->")
+        || lo.contains("read_text(") || lo.contains("__internal_json_copy")
+}
+
+priv fn expr_contains_ident(lo: str, ident: str) -> bool {
+    let b: [u8] = lo
+    let ib: [u8] = ident
+    if ib.is_empty() || ib.len() > b.len() { return false }
+    let pos: u64 = 0
+    while pos + ib.len() <= b.len() {
+        let found: Option<u64> = try lo.find_from(ident, pos)
+        let .Some(fp) = found else { return false }
+        let left_ok = fp == 0 || !is_sql_ident_ch(b[fp - 1])
+        let right_ok = fp + ib.len() >= b.len() || !is_sql_ident_ch(b[fp + ib.len()])
+        if left_ok && right_ok { return true }
+        pos = fp + 1
+    }
+    false
+}
+
+/// Classify how a `Varchar` result column should render nested JSON containers
+/// (raw JSON vs DuckDB `LIST`/`STRUCT`/`MAP`/`TUPLE` display).
+pub fn classify_nested_col_mode(ctx: SltColContext) -> NestedFormatMode {
+    let sql_lo = to_lower_ascii(ctx.sql)
+    let col_lo = to_lower_ascii(ctx.col_name.trim())
+    let expr_lo = if !ctx.col_expr.is_empty() { strip_trailing_sql_alias(ctx.col_expr) } else { "" }
+
+    if sql_lo.contains("read_text(") || sql_lo.contains("__internal_json_copy") {
+        return .KeepRaw
+    }
+
+    if !expr_lo.is_empty() {
+        if expr_lo.ends_with("::json") || expr_lo.ends_with("as json)") {
+            return .KeepRaw
+        }
+        if expr_has_json_producer(expr_lo) && !expr_has_sql_nested_cast_or_fn(expr_lo) {
+            return .KeepRaw
+        }
+        if expr_lo.starts_with("list_zip(") { return .FormatTupleList }
+        if expr_lo.starts_with("row(") { return .FormatTuple }
+        let is_map_list_fn = expr_lo.starts_with("map_keys(") || expr_lo.starts_with("map_values(")
+            || expr_lo.starts_with("map_entries(") || expr_lo.starts_with("map_extract")
+        if !is_map_list_fn && (expr_lo.starts_with("map(") || expr_lo.starts_with("map{")
+            || expr_lo.starts_with("map {") || expr_lo.starts_with("map_from_entries(")
+            || expr_lo.starts_with("map_concat(") || expr_lo.contains("histogram(")
+            || expr_lo.ends_with("::map") || expr_lo.contains("::map(") || expr_lo.contains("as map("))
+        {
+            return .FormatMap
+        }
+        if expr_lo.starts_with("list(") || expr_lo.starts_with("array_agg(")
+            || expr_lo.starts_with("list_") || expr_lo.starts_with("array_")
+            || expr_lo.starts_with("struct_") || expr_lo.starts_with("json_transform")
+            || expr_lo.starts_with("from_json") || expr_lo.starts_with("json_keys")
+            || is_map_list_fn
+        {
+            return .FormatStructList
+        }
+    }
+
+    if !col_lo.is_empty() {
+        let col_is_json_fn = (col_lo.contains("to_json") || col_lo.contains("json_array")
+            || col_lo.contains("json_object") || col_lo.contains("json_group_array")
+            || col_lo.contains("json_group_object") || col_lo.contains("json_merge")
+            || col_lo.contains("json_extract(") || col_lo.contains("json_set(")
+            || col_lo.contains("json_remove(") || col_lo.contains("json_insert(")
+            || col_lo.contains("json_replace(") || col_lo.contains("json_strip_nulls")
+            || col_lo.contains("json_serialize") || col_lo.contains("json_structure")
+            || col_lo.contains("json_quote") || col_lo.contains("->"))
+            && !expr_has_sql_nested_cast_or_fn(col_lo)
+        if col_is_json_fn { return .KeepRaw }
+        if col_lo.starts_with("list_zip(") { return .FormatTupleList }
+        if col_lo.starts_with("row(") { return .FormatTuple }
+        let col_map_list_fn = col_lo.starts_with("map_keys(") || col_lo.starts_with("map_values(")
+            || col_lo.starts_with("map_entries(") || col_lo.starts_with("map_extract")
+        if !col_map_list_fn && (col_lo.contains("map(") || col_lo.contains("map{") || col_lo.contains("map {")
+            || col_lo.contains("map_from_entries") || col_lo.contains("map_concat")
+            || col_lo.contains("histogram") || col_lo.contains("::map"))
+        {
+            return .FormatMap
+        }
+        if col_lo.starts_with("list(") || col_lo.starts_with("array_agg(")
+            || col_lo.starts_with("list_") || col_lo.starts_with("array_")
+            || col_lo.starts_with("struct_") || col_lo.starts_with("json_transform")
+            || col_lo.starts_with("from_json") || col_lo.starts_with("json_keys")
+            || col_map_list_fn
+        {
+            return .FormatStructList
+        }
+    }
+
+    let sql_produces_json = expr_has_json_producer(sql_lo)
+    let sql_casts_to_nested = expr_has_sql_nested_cast_or_fn(sql_lo)
+        || sql_lo.contains(".parquet") || sql_lo.contains("read_parquet")
+        || sql_lo.contains("read_ndjson_auto")
+
+    if is_json_slt_suite(ctx.suite_name) {
+        if !sql_casts_to_nested {
+            return .KeepRaw
+        }
+        if sql_lo.ends_with("::json") || sql_lo.ends_with("::json;") || sql_lo.ends_with("as json)") || sql_lo.ends_with("as json);") {
+            return .KeepRaw
+        }
+    } else if sql_produces_json && !sql_casts_to_nested {
+        return .KeepRaw
+    }
+
+    if ctx.ncols == 1 {
+        if sql_lo.contains("list_zip(") { return .FormatTupleList }
+        if sql_lo.contains("select row(") { return .FormatTuple }
+        let sql_map_list = sql_lo.contains("map_keys(") || sql_lo.contains("map_values(")
+        if !sql_map_list && (sql_lo.contains("map(") || sql_lo.contains("map{") || sql_lo.contains("map {")
+            || sql_lo.contains("map_from_entries") || sql_lo.contains("map_concat")
+            || sql_lo.contains("histogram") || sql_lo.contains("::map"))
+        {
+            return .FormatMap
+        }
+    }
+    .FormatStructList
+}
+
+priv fn sql_ends_with_naive_ts_cast(lo: str) -> bool {
+    let t = lo.trim()
+    let clean = if t.ends_with(";") { t[0..(t.len() - 1)].trim() } else { t }
+    clean.ends_with("::timestamp") || clean.ends_with("as timestamp)")
+        || clean.ends_with("as timestamp without time zone)")
+        || clean.ends_with("::timestamp_s") || clean.ends_with("as timestamp_s)")
+        || clean.ends_with("::timestamp_ms") || clean.ends_with("as timestamp_ms)")
+        || clean.ends_with("::timestamp_us") || clean.ends_with("as timestamp_us)")
+        || clean.ends_with("::timestamp_ns") || clean.ends_with("as timestamp_ns)")
+}
+
+priv fn expr_mentions_timestamptz(lo: str) -> bool {
+    lo.contains("timestamptz") || lo.contains("timestamp_tz")
+        || lo.contains("timestamp with time zone") || lo.contains("make_timestamptz")
+        || lo.contains("to_timestamp(") || lo.contains("current_timestamp")
+        || lo.contains("transaction_timestamp")
+}
+
+priv fn expr_is_at_time_zone_naive(lo: str) -> bool {
+    let t = lo.trim()
+    let clean = if t.ends_with(";") { t[0..(t.len() - 1)].trim() } else { t }
+    if clean.ends_with("::timestamptz") || clean.ends_with("as timestamptz)")
+        || clean.ends_with("as timestamp with time zone)")
+    {
+        return false
+    }
+    clean.contains("at time zone") || clean.contains("timezone(")
+}
+
+/// Detect whether a `Timestamp` result column should render with a timezone offset.
+pub fn is_timestamptz_column(ctx: SltColContext, tstz_cols: Set<str>) -> bool {
+    if !ctx.col_expr.is_empty() {
+        let e = strip_trailing_sql_alias(ctx.col_expr)
+        if sql_ends_with_naive_ts_cast(e) { return false }
+        if expr_is_at_time_zone_naive(e) { return false }
+        if expr_mentions_timestamptz(e) { return true }
+        for tc in tstz_cols.items_view() {
+            if expr_contains_ident(e, tc) { return true }
+        }
+    }
+    let cl = to_lower_ascii(ctx.col_name.trim())
+    if sql_ends_with_naive_ts_cast(cl) { return false }
+    if expr_is_at_time_zone_naive(cl) { return false }
+    if expr_mentions_timestamptz(cl) { return true }
+    if !cl.is_empty() && tstz_cols.contains(cl) { return true }
+    let sql_lo = to_lower_ascii(ctx.sql)
+    if ctx.ncols == 1 {
+        if sql_ends_with_naive_ts_cast(sql_lo) { return false }
+        if expr_is_at_time_zone_naive(sql_lo) { return false }
+        if expr_mentions_timestamptz(sql_lo) { return true }
+    } else if !cl.is_empty() && expr_mentions_timestamptz(sql_lo) {
+        if sql_lo.contains("($cl)") || sql_lo.contains("($cl,") || sql_lo.contains(", $cl)")
+            || sql_lo.contains(" as $cl")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Record column names declared with `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` from `CREATE TABLE`.
+pub fn record_tstz_columns_from_sql(sql: str, mut tstz_cols: Set<str>) {
+    let lo = to_lower_ascii(sql)
+    if !lo.contains("create") || !lo.contains("table") { return }
+    if !lo.contains("timestamptz") && !lo.contains("timestamp with time zone") && !lo.contains("timestamp_tz") {
+        return
+    }
+    let open_opt: Option<u64> = try lo.find("(")
+    let .Some(op) = open_opt else { return }
+    let close_opt: Option<u64> = try lo.find_from(")", op)
+    let .Some(cp) = close_opt else { return }
+    if cp <= op + 1 { return }
+    let body: view str = lo[(op + 1)..cp]
+    for def in body.to_owned().split(",") {
+        let d = def.trim()
+        if d.contains("timestamptz") || d.contains("timestamp with time zone") || d.contains("timestamp_tz") {
+            let toks = split_ws(d)
+            if !toks.is_empty() {
+                let cname = toks[0].replace("\"", "")
+                if !cname.is_empty() {
+                    let _ = tstz_cols.insert(move cname)
+                }
+            }
+        }
+    }
+}
+
+/// Format a scalar `columnar.Value` using standard SQLLogicTest display rules
+/// (`NULL`, `true`/`false`, clean floats, AD/BC dates, naive timestamps, WKB->WKT or blob display).
+pub fn format_slt_value(v: columnar.Value) -> str {
+    format_slt_value_with_tz(v, .None)
+}
+
+/// Format a scalar `columnar.Value`, optionally applying a fixed timezone offset (in seconds)
+/// to `Timestamp` values.
+pub fn format_slt_value_with_tz(v: columnar.Value, tz_offset_secs: Option<i64>) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int64(x) => "$x"
+        .Float64(x) => columnar.format_f64_clean(x)
+        .Date(d) => columnar.format_date_days(d)
+        .Timestamp(ts) => match tz_offset_secs {
+            .Some(off) => format_slt_timestamptz_us(ts, off)
+            .None => format_slt_timestamp_us(ts)
+        }
+        .Blob(bs) => {
+            if try_format_wkb_as_wkt(bs.view_of()) is .Some(wkt) {
+                wkt
+            } else {
+                columnar.format_blob_display(bs.view_of())
+            }
+        }
+        .Varchar(s) => s.clone()
+    }
+}
+
+/// Format a `columnar.Value` into an `SltCell` using SQL/column context and a pluggable
+/// `tz_fmt(utc_us, tz_name) -> str` callback for `TIMESTAMPTZ` columns.
+pub fn format_slt_cell_with_tz(
+    v: columnar.Value,
+    ctx: SltColContext,
+    tstz_cols: Set<str>,
+    tz_fmt: (i64, str) -> str,
+) -> SltCell {
+    match v {
+        .Null => SltCell { disp: "NULL", raw: "NULL", is_json: false }
+        .Bool(b) => {
+            let s = if b { "true" } else { "false" }
+            SltCell { disp: s.clone(), raw: s, is_json: false }
+        }
+        .Int64(x) => {
+            let s = "$x"
+            SltCell { disp: s.clone(), raw: s, is_json: false, is_int: true }
+        }
+        .Float64(x) => {
+            let s = columnar.format_f64_clean(x)
+            SltCell { disp: s.clone(), raw: s, is_json: false, is_float: true }
+        }
+        .Date(d) => {
+            let s = columnar.format_date_days(d)
+            SltCell { disp: s.clone(), raw: s, is_json: false }
+        }
+        .Timestamp(ts) => {
+            let s = if is_timestamptz_column(ctx, tstz_cols) {
+                tz_fmt(ts, ctx.tz_name)
+            } else {
+                format_slt_timestamp_us(ts)
+            }
+            SltCell { disp: s.clone(), raw: s, is_json: false }
+        }
+        .Blob(bs) => {
+            let s = if try_format_wkb_as_wkt(bs.view_of()) is .Some(wkt) {
+                wkt
+            } else {
+                columnar.format_blob_display(bs.view_of())
+            }
+            SltCell { disp: s.clone(), raw: s, is_json: false }
+        }
+        .Varchar(s) => {
+            let mode = classify_nested_col_mode(ctx)
+            if mode is .KeepRaw {
+                return SltCell { disp: s.clone(), raw: s.clone(), is_json: true }
+            }
+            if parse_compact_json_container(s) is .Some(jv) {
+                let disp = match mode {
+                    .FormatMap => format_json_as_duckdb_top(jv, true, false, false)
+                    .FormatTupleList => format_json_as_duckdb_top(jv, false, false, true)
+                    .FormatTuple => format_json_as_duckdb_top(jv, false, true, false)
+                    _ => format_json_as_duckdb_top(jv, false, false, false)
+                }
+                return SltCell { disp: move disp, raw: s.clone(), is_json: false }
+            }
+            SltCell { disp: s.clone(), raw: s.clone(), is_json: false }
+        }
+    }
+}
+
+/// Format a `columnar.Value` into an `SltCell` using fixed UTC offset from `ctx.tz_offset_secs`
+/// (defaulting to `+00` for `TIMESTAMPTZ` columns).
+pub fn format_slt_cell(
+    v: columnar.Value,
+    ctx: SltColContext,
+    tstz_cols: Set<str>,
+) -> SltCell {
+    let off = ctx.tz_offset_secs ?? 0
+    format_slt_cell_with_tz(v, ctx, tstz_cols) { utc_us, _tz =>
+        format_slt_timestamptz_us(utc_us, off)
+    }
+}

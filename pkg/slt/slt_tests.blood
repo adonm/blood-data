@@ -1,0 +1,627 @@
+namespace slt
+
+// ============================================================================
+// Mock `SltExecutor` Provider for End-to-End Runner Tests
+// ============================================================================
+
+priv layer MockSqlExecutor: SltExecutor {
+    fn exec_sql(conn: str, sql: str) -> SltExecOutcome {
+        let t = sql.trim()
+        let lo = to_lower_ascii(t)
+        if lo.starts_with("create table") || lo.starts_with("insert into") || lo.starts_with("begin") || lo.starts_with("commit") {
+            return .Ok(SltQueryTable.empty())
+        }
+        if lo == "select 1" {
+            return .Ok(SltQueryTable {
+                columns: ["1"]
+                rows: [[.Int64(1)]]
+            })
+        }
+        if lo == "select 1 + 1" || lo == "select 2" {
+            return .Ok(SltQueryTable {
+                columns: ["val"]
+                rows: [[.Int64(2)]]
+            })
+        }
+        if lo == "select 10" || lo == "select 5 + 5" {
+            return .Ok(SltQueryTable {
+                columns: ["val"]
+                rows: [[.Int64(10)]]
+            })
+        }
+        if lo == "select 99" {
+            return .Ok(SltQueryTable {
+                columns: ["val"]
+                rows: [[.Int64(99)]]
+            })
+        }
+        if lo == "select kv" {
+            return .Ok(SltQueryTable {
+                columns: ["k", "v"]
+                rows: [
+                    [.Int64(2), .Varchar("b")],
+                    [.Int64(1), .Varchar("a")],
+                ]
+            })
+        }
+        if lo == "select floats" {
+            return .Ok(SltQueryTable {
+                columns: ["a", "b", "c"]
+                rows: [[.Float64(27.392337799072266), .Float64(-0.0), .Bool(true)]]
+            })
+        }
+        if lo == "select conn_name()" {
+            return .Ok(SltQueryTable {
+                columns: ["conn"]
+                rows: [[.Varchar(conn.clone())]]
+            })
+        }
+        if lo.starts_with("select literal ") {
+            let v = t[15..t.len()].clone().trim()
+            return .Ok(SltQueryTable {
+                columns: ["lit"]
+                rows: [[.Varchar(move v)]]
+            })
+        }
+        if lo == "select list_nested" {
+            return .Ok(SltQueryTable {
+                columns: ["list_col"]
+                rows: [[.Varchar("[\"a\",\"b,c\",null]")]]
+            })
+        }
+        if lo == "select to_json(x)" {
+            return .Ok(SltQueryTable {
+                columns: ["to_json(x)"]
+                rows: [[.Varchar("{\"a\":1,\"b\":\"ok\"}")]]
+            })
+        }
+        if lo.contains("missing_table") {
+            return .Err("Catalog Error: Table with name missing_table does not exist!")
+        }
+        if lo.contains("constraint_fail") {
+            return .Err("Constraint Error: Duplicate key violates primary key constraint violation")
+        }
+        if lo.contains("ignored_boom") {
+            return .Err("IO Error: temporary ignored_boom network glitch")
+        }
+        if lo.contains("bad_syntax") {
+            return .Err("Parser Error: syntax error at or near \"bad_syntax\"")
+        }
+        .Err("Binder Error: unsupported mock SQL '$t'")
+    }
+}
+
+// ============================================================================
+// Unit Tests: Parser & Loop/Foreach Preprocessor
+// ============================================================================
+
+test "parse_slt handles directives statement query modifiers and halt" {
+    let script = """
+# Header comment
+require parquet
+test-env ENV_A hello
+require-env ENV_A hello world
+require-env-not UNSET_X
+load /tmp/demo.db readonly v1.2.0
+restart
+reconnect
+hash-threshold 16
+set seed 0.25
+set ignore_error_messages temp_err
+set variable v1 42
+reset label lbl_1
+mode skip
+statement ok
+SELECT 999
+
+mode unskip
+
+statement ok con1 retry=2
+CREATE TABLE t (x INT);
+
+statement error
+SELECT * FROM missing_table
+----
+Catalog Error: does not exist
+
+statement maybe
+DROP TABLE IF EXISTS maybe_t
+
+query IT rowsort con1 lbl_1
+SELECT k, v FROM kv
+----
+1	a
+2	b
+
+skipif postgres
+onlyif slt
+query I valuesort
+SELECT 1
+----
+1
+
+halt
+"""
+    let parsed = parse_slt_file("directives.test", script, [])
+    assert parsed.name == "directives.test"
+    assert parsed.steps.len() == 23
+    assert parsed.steps[0].kind is .Require { name } && name == "parquet"
+    assert parsed.steps[1].kind is .TestEnv { var_name, value } && var_name == "ENV_A" && value == "hello"
+    assert parsed.steps[4].kind is .Load { path, readonly, storage_version }
+        && path == "/tmp/demo.db" && readonly && storage_version == "v1.2.0"
+    assert parsed.steps[5].kind is .Restart
+    assert parsed.steps[6].kind is .Reconnect
+    assert parsed.steps[7].kind is .HashThreshold { threshold } && threshold == 16
+    assert parsed.steps[8].kind is .SetSeed { seed } && seed == "0.25"
+    assert parsed.steps[11].kind is .ResetLabel { label } && label == "lbl_1"
+    assert parsed.steps[12].kind is .Mode { mode, .. } && mode is .Skip
+    assert parsed.steps[14].kind is .Mode { mode, .. } && mode is .Normal
+    assert parsed.steps[15].kind is .Statement { expect, conn, retry_limit, .. }
+        && expect is .Ok && conn == "con1" && retry_limit == 2
+    assert parsed.steps[16].kind is .Statement { expect, expected_error_lines, .. }
+        && expect is .Error && expected_error_lines.len() == 1
+    assert parsed.steps[17].kind is .Statement { expect, .. } && expect is .Maybe
+    assert parsed.steps[18].kind is .Query { types, sort_mode, conn, label, expected_lines, .. }
+        && types == "IT" && sort_mode is .RowSort && conn == "con1" && label == "lbl_1" && expected_lines.len() == 2
+    assert parsed.steps[19].kind is .SkipIf { condition } && condition == "postgres"
+    assert parsed.steps[20].kind is .OnlyIf { condition } && condition == "slt"
+    assert parsed.steps[21].kind is .Query { sort_mode, .. } && sort_mode is .ValueSort
+    assert parsed.steps[22].kind is .Halt
+}
+
+test "preprocess expands loop foreach macros multi-var tuples and conditional continue" {
+    let custom_cols: Vec<str> = ["int_col", "blob_col", "date_col", "str_col"]
+    let macros = expand_foreach_macros(["<signed>", "!tinyint"], custom_cols.view_of())
+    assert macros == ["smallint", "integer", "bigint"]
+
+    let col_macros = expand_foreach_macros(["<all_types_columns>", "!blob_col", "!date_col"], custom_cols.view_of())
+    assert col_macros == ["int_col", "str_col"]
+
+    let script = """
+loop i 0 5
+onlyif i=1||i=3
+statement ok
+INSERT INTO t VALUES ($${i}, {i});
+endloop
+
+concurrentforeach task alpha beta gamma
+onlyif task=beta
+continue
+
+statement ok
+INSERT INTO log VALUES ('{task}');
+endloop
+
+foreach a,b 1,10 2,20
+query I
+SELECT $${a} + $${b}
+----
+11
+endloop
+"""
+    let parsed = parse_slt_file("loops.test", script, custom_cols.view_of())
+    // Count expanded statements & queries (beta skipped by `continue`, i=0,2,4 preceded by `skipif __slt_skip__`)
+    let stmt_count: u64 = 0
+    let skip_count: u64 = 0
+    let query_count: u64 = 0
+    for st in parsed.steps {
+        match st.kind {
+            .Statement { sql, .. } => {
+                assert !sql.contains("'beta'")
+                stmt_count += 1
+            }
+            .SkipIf { condition } => {
+                if condition == "__slt_skip__" { skip_count += 1 }
+            }
+            .Query { .. } => {
+                query_count += 1
+            }
+            _ => {}
+        }
+    }
+    assert stmt_count == 7
+    assert skip_count == 3
+    assert query_count == 2
+}
+
+test "split_sql_statements and extract_select_item_exprs handle quotes comments and dollar tags" {
+    let sql = """
+/* outer /* ; nested ; */ comment */
+CREATE TABLE q ("a;b" VARCHAR);;
+-- ; line comment
+INSERT INTO q VALUES ('x;y', E'a\\';b', $$$$c;d$$$$, $$tag$$e;$$$$;f$$tag$$);;
+SELECT "a;b", MAP(['k'], [1]) AS m FROM q;;
+"""
+    let stmts = split_sql_statements(sql)
+    assert stmts.len() == 3
+    assert strip_sql_line_comments(stmts[0]).trim().starts_with("CREATE TABLE")
+    assert stmts[1].contains("E'a\\';b'")
+    assert stmts[2].starts_with("SELECT")
+
+    let exprs = extract_select_item_exprs(stmts[2])
+    assert exprs.len() == 2
+    assert exprs[0] == "\"a;b\""
+    assert exprs[1] == "MAP(['k'], [1]) AS m"
+}
+
+// ============================================================================
+// Unit Tests: Value Formatting, WKB->WKT, TZ Offsets, Nested Display
+// ============================================================================
+
+test "format_slt_value formats scalars dates timestamps tz offsets and wkb" {
+    assert format_slt_value(.Null) == "NULL"
+    assert format_slt_value(.Bool(true)) == "true"
+    assert format_slt_value(.Bool(false)) == "false"
+    assert format_slt_value(.Int64(-42)) == "-42"
+    assert format_slt_value(.Float64(3.5)) == "3.5"
+    assert format_slt_value(.Date(0)) == "1970-01-01"
+    assert format_slt_value(.Timestamp(0)) == "1970-01-01 00:00:00"
+    assert format_slt_value_with_tz(.Timestamp(0), .Some(0)) == "1970-01-01 00:00:00+00"
+    assert format_slt_value_with_tz(.Timestamp(0), .Some(5 * 3600 + 30 * 60)) == "1970-01-01 05:30:00+05:30"
+    assert format_tz_offset(-4 * 3600) == "-04"
+    assert format_tz_offset(9 * 3600 + 30 * 60 + 15) == "+09:30:15"
+
+    // Pluggable TZ formatter callback on `format_slt_cell_with_tz`
+    let tstz_cols: Set<str> = Set.new()
+    record_tstz_columns_from_sql("CREATE TABLE ev (ts TIMESTAMPTZ, label VARCHAR)", mut tstz_cols)
+    assert tstz_cols.contains("ts")
+    let ctx = SltColContext {
+        sql: "SELECT ts FROM ev"
+        col_name: "ts"
+        col_expr: "ts"
+        ncols: 1
+        tz_name: "Asia/Tokyo"
+    }
+    let cell = format_slt_cell_with_tz(.Timestamp(0), ctx, tstz_cols) { utc_us, tz =>
+        if tz == "Asia/Tokyo" {
+            format_slt_timestamptz_us(utc_us, 9 * 3600)
+        } else {
+            format_slt_timestamptz_us(utc_us, 0)
+        }
+    }
+    assert cell.disp == "1970-01-01 09:00:00+09"
+
+    // Little-endian WKB POINT (0 1)
+    let wkb = std.bytes.Bytes.new()
+    wkb.push_byte(1u8)
+    wkb.push_u32_le(1u32)
+    wkb.push_u64_le(std.f64.to_bits(0.0))
+    wkb.push_u64_le(std.f64.to_bits(1.0))
+    let wkb_vec = std.bytes.Bytes.into_vec(move wkb)
+    assert format_slt_value(.Blob(move wkb_vec)) == "POINT (0 1)"
+
+    // Non-WKB blob falls back to DuckDB Blob::ToString
+    assert format_slt_value(.Blob([0u8, 0u8, 0u8])) == "\\x00\\x00\\x00"
+    assert format_slt_value(.Blob([])) == ""
+}
+
+test "format_slt_cell distinguishes DuckDB nested containers from raw JSON" {
+    let empty_tz: Set<str> = Set.new()
+    let list_ctx = SltColContext {
+        sql: "SELECT ['a', 'b,c', '', 'NULL', NULL]"
+        col_name: "c"
+        ncols: 1
+    }
+    let list_cell = format_slt_cell(.Varchar("[\"a\",\"b,c\",\"\",\"NULL\",null]"), list_ctx, empty_tz)
+    assert list_cell.disp == "[a, 'b,c', '', 'NULL', NULL]"
+    assert !list_cell.is_json
+
+    let map_ctx = SltColContext {
+        sql: "SELECT MAP(['a', 'b'], [1, NULL])"
+        col_name: "m"
+        ncols: 1
+    }
+    let map_cell = format_slt_cell(.Varchar("{\"a\":1,\"b\":null}"), map_ctx, empty_tz)
+    assert map_cell.disp == "{a=1, b=NULL}"
+
+    let json_ctx = SltColContext {
+        sql: "SELECT to_json({'a': 1})"
+        col_name: "to_json"
+        ncols: 1
+    }
+    let json_cell = format_slt_cell(.Varchar("{\"a\":1}"), json_ctx, empty_tz)
+    assert json_cell.disp == "{\"a\":1}"
+    assert json_cell.is_json
+}
+
+// ============================================================================
+// Unit Tests: Comparison, Sorting, Hashing, Tolerance & Regex Error Matching
+// ============================================================================
+
+test "compare_slt_result supports rowsort valuesort md5 hashing floats regex and columnar chunks" {
+    // Convert `columnar.Schema` + `columnar.DataChunk` -> `SltQueryTable`
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "id", ty: .Int64 },
+        columnar.ColumnDef { name: "score", ty: .Float64 },
+        columnar.ColumnDef { name: "tag", ty: .Varchar },
+    ])
+    let chunk = columnar.DataChunk.from_columns([
+        columnar.ColumnVector.from_i64([2, 1]),
+        columnar.ColumnVector.from_f64([27.392337799072266, -0.0]),
+        columnar.ColumnVector.from_str(["beta", "alpha"]),
+    ])
+    let table = SltQueryTable.from_chunks(schema, [move chunk])
+    assert table.col_count() == 3
+    assert table.row_count() == 2
+
+    let ctx = SltCompareContext { sql: "SELECT id, score, tag FROM t" }
+    // RowSort + float tolerance + -0.0 == 0.0
+    assert compare_slt_result(
+        table,
+        "IRT",
+        .RowSort,
+        ["1\t0.0\talpha", "2\t27.392338\tbeta"],
+        ctx,
+    ).is_none()
+
+    // ValueSort
+    let tbl_v = SltQueryTable {
+        columns: ["v"]
+        rows: [[.Varchar("b")], [.Varchar("a")]]
+    }
+    assert compare_slt_result(tbl_v, "T", .ValueSort, ["a", "b"], SltCompareContext {}).is_none()
+
+    // MD5 hash verification (`SELECT 1` -> `b026324c6904b2a9cb4b88d6d61c81d1`)
+    let tbl_one = SltQueryTable {
+        columns: ["x"]
+        rows: [[.Int64(1)]]
+    }
+    assert compare_slt_result(
+        tbl_one,
+        "I",
+        .NoSort,
+        ["1 values hashing to b026324c6904b2a9cb4b88d6d61c81d1"],
+        SltCompareContext {},
+    ).is_none()
+
+    // MD5 hash mismatch is honestly caught
+    assert compare_slt_result(
+        tbl_one,
+        "I",
+        .NoSort,
+        ["1 values hashing to 00000000000000000000000000000000"],
+        SltCompareContext {},
+    ).is_some()
+
+    // Exact integer honesty (1000000 != 1000001) & float honesty (0.0 != 5.96e-8)
+    let tbl_int = SltQueryTable { columns: ["x"], rows: [[.Int64(1_000_000)]] }
+    assert compare_slt_result(tbl_int, "I", .NoSort, ["1000001"], SltCompareContext {}).is_some()
+    assert !float_within_slt_tol(0.0, 5.96046447754e-08)
+    assert float_within_slt_tol(27.392337799072266, 27.392338)
+
+    // Pluggable TZ formatter callback on `compare_slt_result_with_tz` with a TIMESTAMPTZ column
+    let tbl_tz = SltQueryTable {
+        columns: ["id", "ts"]
+        rows: [
+            [.Int64(1), .Timestamp(0)],
+            [.Int64(2), .Timestamp(3_600_000_000)],
+        ]
+    }
+    let tz_set: Set<str> = Set.new()
+    let _ = tz_set.insert("ts")
+    let tz_cmp_ctx = SltCompareContext {
+        sql: "SELECT id, ts FROM events"
+        tz_name: "Asia/Tokyo"
+        tstz_cols: move tz_set
+    }
+    assert compare_slt_result_with_tz(
+        tbl_tz,
+        "IT",
+        .NoSort,
+        ["1\t1970-01-01 09:00:00+09", "2\t1970-01-01 10:00:00+09"],
+        tz_cmp_ctx,
+    ) { utc_us, _tz => format_slt_timestamptz_us(utc_us, 9 * 3600) }.is_none()
+
+    // Regex error matching & error-class compatibility
+    assert statement_error_matches(
+        "Constraint Error: Duplicate key constraint violation",
+        ["<REGEX>:Constraint Error.*constraint violation"],
+    )
+    assert statement_error_matches(
+        "Binder Error: Table missing_tbl does not exist",
+        ["Catalog Error:", "does not exist"],
+    )
+    assert !statement_error_matches(
+        "Binder Error: Table missing_tbl does not exist",
+        ["Catalog Error: totally unrelated detail"],
+    )
+    assert statement_error_matches(
+        "Parser Error: syntax error",
+        ["<!REGEX>:Out of Memory"],
+    )
+    assert normalize_error_key("[demo.test:12] Parser Error at byte 42: bad token | SQL: SELECT 1")
+        == "Parser Error at byte N: bad token"
+}
+
+test "parse_slt_file_expected parses pipe csv with header and quoted fields" {
+    let csv = "\"id\"|\"val\"|\"note\"\n1|27.392338|\"alpha\"\n2|-0.0|NULL\n"
+    let rows = parse_slt_file_expected(csv, 3)
+    assert rows.len() == 2
+    assert rows[0] == "1\t27.392338\talpha"
+    assert rows[1] == "2\t-0.0\tNULL"
+}
+
+// ============================================================================
+// End-to-End Runner Tests with Mock `SltExecutor`
+// ============================================================================
+
+test "run_slt_script executes full multi-statement multi-query script via SltExecutor" {
+    provide { MockSqlExecutor } {
+        let script = """
+# Full end-to-end SLT script executed via capability-typed `SltExecutor`
+statement ok
+CREATE TABLE kv (k INT, v VARCHAR);
+INSERT INTO kv VALUES (2, 'b'), (1, 'a');
+
+query IT rowsort
+SELECT kv
+----
+1	a
+2	b
+
+query IT valuesort
+SELECT kv
+----
+1
+2
+a
+b
+
+query RRB
+SELECT floats
+----
+27.392338	0.0	True
+
+query I
+SELECT 1
+----
+1 values hashing to b026324c6904b2a9cb4b88d6d61c81d1
+
+query I nosort eq_lbl
+SELECT 10
+----
+
+query I nosort eq_lbl
+SELECT 5 + 5
+----
+
+reset label eq_lbl
+
+query I nosort eq_lbl
+SELECT 99
+----
+
+query T con2
+SELECT conn_name()
+----
+con2
+
+query T
+SELECT list_nested
+----
+[a, 'b,c', NULL]
+
+query T
+SELECT to_json(x)
+----
+{"a":1,"b":"ok"}
+
+statement error
+SELECT * FROM constraint_fail
+----
+<REGEX>:Constraint Error.*constraint violation
+
+statement error
+SELECT * FROM missing_table
+----
+<!REGEX>:Out of Memory
+
+query error
+SELECT * FROM bad_syntax
+----
+Parser Error: syntax error
+
+set ignore_error_messages ignored_boom
+
+statement ok
+SELECT * FROM ignored_boom
+
+set ignore_error_messages
+
+loop i 1 3
+query T
+SELECT literal item_{i}
+----
+item_{i}
+endloop
+
+skipif slt
+statement ok
+SELECT * FROM bad_syntax
+
+onlyif postgres
+statement ok
+SELECT * FROM bad_syntax
+
+halt
+
+statement ok
+SELECT * FROM bad_syntax
+"""
+        let rep = run_slt_script(script)
+        if rep.failed > 0 {
+            dbg(std.text.join(rep.failure_messages, "\n"))
+        }
+        assert rep.is_ok()
+        assert !rep.skipped
+        assert rep.passed == 17
+    }
+}
+
+priv layer MockSltControl: SltControl {
+    fn on_control(ev: SltControlEvent) -> SltControlResult {
+        match ev {
+            .ResolveFileExpected { path } => {
+                if path == "answers/kv.csv" {
+                    .Text("\"k\"|\"v\"\n2|\"b\"\n1|\"a\"\n")
+                } else {
+                    .Skip("missing $path")
+                }
+            }
+            _ => .Handled
+        }
+    }
+}
+
+test "run_slt_script_with_control handles require load restart file expectations and failures" {
+    provide { MockSqlExecutor, MockSltControl } {
+        // 1. Unsupported `require` skips cleanly by default
+        let skip_rep = run_slt_script("require icu\n\nstatement ok\nSELECT 1\n")
+        assert skip_rep.skipped
+        assert skip_rep.skip_reason == "require icu"
+        assert skip_rep.is_ok()
+
+        // 2. Custom `SltControl` layer handles `require`, `load`, `restart`, and `<FILE>:`
+        let script = """
+require parquet
+
+load {TEST_DIR}/persist.db
+
+statement ok
+CREATE TABLE t (x INT);
+
+restart
+
+query IT
+SELECT kv
+----
+<FILE>:answers/kv.csv
+"""
+        let opts = SltRunOptions {
+            test_dir: "/tmp/slt_test"
+            strict_errors: true
+            supported_requires: ["parquet"]
+        }
+        let rep = run_slt_script_with_control("control_test", script, opts)
+        assert rep.is_ok()
+        assert !rep.skipped
+        assert rep.passed == 2
+
+        // 3. Honest failure reporting with structured `SltFailure`
+        let fail_script = """
+query I
+SELECT 1
+----
+999
+
+statement error
+SELECT 1
+"""
+        let fail_rep = run_slt_script(fail_script)
+        assert !fail_rep.is_ok()
+        assert fail_rep.failed == 2
+        assert fail_rep.failures.len() == 2
+        assert fail_rep.failures[0].message.contains("row 0 mismatch")
+        assert fail_rep.failures[1].message.contains("unexpectedly succeeded")
+    }
+}

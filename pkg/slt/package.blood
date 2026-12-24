@@ -1,0 +1,12 @@
+/// `slt`: pure-Blood SQLLogicTest (`.test`) parser, loop/foreach expander, value formatter,
+/// result comparator, MD5 hash verifier, and capability-typed pluggable test runner (`SltExecutor`).
+/// Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "slt"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "columnar" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

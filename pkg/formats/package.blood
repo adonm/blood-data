@@ -1,0 +1,17 @@
+/// `formats`: pure-Blood columnar & semi-structured file formats — Parquet v2 reader/writer
+/// with Bloom filters and ZSTD/Snappy/LZ4 compression, CSV reader/writer, JSON/NDJSON + full
+/// JSONPath/JSON operations, and Arrow IPC stream codecs. Zero `unsafe`, zero FFI.
+Package {
+    name: "formats"
+    version: "0.1.0"
+    caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
+        Dep { name: "columnar" }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "snappy", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "arrow", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

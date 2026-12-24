@@ -1,0 +1,1085 @@
+namespace slt
+
+// ============================================================================
+// Recursive DuckDB Nested Expected Display Parser & Honest Matcher
+// ============================================================================
+
+priv enum ExpectedNested {
+    EAtom(str, bool)
+    EList(Vec<ExpectedNested>)
+    ETuple(Vec<ExpectedNested>)
+    EStruct(Vec<(str, ExpectedNested)>)
+    EMap(Vec<(ExpectedNested, ExpectedNested)>)
+    EEmptyBrace
+}
+
+priv fn skip_ascii_ws_cur(b: [u8], mut c: SltBinCur) {
+    while c.pos < b.len() && (b[c.pos] == ' ' || b[c.pos] == '\t' || b[c.pos] == '\n' || b[c.pos] == '\r') {
+        c.pos += 1
+    }
+}
+
+priv fn parse_expected_sq_str(b: [u8], mut c: SltBinCur) -> Option<str> {
+    if c.pos >= b.len() || b[c.pos] != '\'' { return .None }
+    c.pos += 1
+    let out = std.bytes.Bytes.new()
+    while c.pos < b.len() {
+        let ch = b[c.pos]
+        if ch == '\\' && c.pos + 1 < b.len() {
+            let nx = b[c.pos + 1]
+            c.pos += 2
+            if nx == '\'' { out.push_byte('\'') }
+            else if nx == '\\' { out.push_byte('\\') }
+            else if nx == '0' { out.push_byte(0u8) }
+            else if nx == 'n' { out.push_byte('\n') }
+            else if nx == 'r' { out.push_byte('\r') }
+            else if nx == 't' { out.push_byte('\t') }
+            else {
+                out.push_byte('\\')
+                out.push_byte(nx)
+            }
+            continue
+        }
+        if ch == '\'' {
+            c.pos += 1
+            return (try out.to_str()).ok()
+        }
+        out.push_byte(ch)
+        c.pos += 1
+    }
+    .None
+}
+
+priv fn parse_expected_nested_cur(
+    b: [u8],
+    mut c: SltBinCur,
+    depth: u64,
+    stop_on_kv: bool,
+) -> Option<ExpectedNested> {
+    if depth > 64 { return .None }
+    skip_ascii_ws_cur(b, mut c)
+    if c.pos >= b.len() { return .None }
+    let ch = b[c.pos]
+    if ch == '[' {
+        c.pos += 1
+        let elems: Vec<ExpectedNested> = []
+        skip_ascii_ws_cur(b, mut c)
+        if c.pos < b.len() && b[c.pos] == ']' {
+            c.pos += 1
+            return .Some(.EList(move elems))
+        }
+        loop {
+            let .Some(el) = parse_expected_nested_cur(b, mut c, depth + 1, false) else { return .None }
+            elems.push(move el)
+            skip_ascii_ws_cur(b, mut c)
+            if c.pos >= b.len() { return .None }
+            if b[c.pos] == ',' {
+                c.pos += 1
+            } else if b[c.pos] == ']' {
+                c.pos += 1
+                return .Some(.EList(move elems))
+            } else {
+                return .None
+            }
+        }
+    }
+    if ch == '(' {
+        c.pos += 1
+        let elems: Vec<ExpectedNested> = []
+        skip_ascii_ws_cur(b, mut c)
+        if c.pos < b.len() && b[c.pos] == ')' {
+            c.pos += 1
+            return .Some(.ETuple(move elems))
+        }
+        loop {
+            let .Some(el) = parse_expected_nested_cur(b, mut c, depth + 1, false) else { return .None }
+            elems.push(move el)
+            skip_ascii_ws_cur(b, mut c)
+            if c.pos >= b.len() { return .None }
+            if b[c.pos] == ',' {
+                c.pos += 1
+                skip_ascii_ws_cur(b, mut c)
+                if c.pos < b.len() && b[c.pos] == ')' {
+                    c.pos += 1
+                    return .Some(.ETuple(move elems))
+                }
+            } else if b[c.pos] == ')' {
+                c.pos += 1
+                return .Some(.ETuple(move elems))
+            } else {
+                return .None
+            }
+        }
+    }
+    if ch == '{' {
+        c.pos += 1
+        skip_ascii_ws_cur(b, mut c)
+        if c.pos < b.len() && b[c.pos] == '}' {
+            c.pos += 1
+            return .Some(.EEmptyBrace)
+        }
+        let .Some(first_k) = parse_expected_nested_cur(b, mut c, depth + 1, true) else { return .None }
+        skip_ascii_ws_cur(b, mut c)
+        if c.pos >= b.len() { return .None }
+        if b[c.pos] == ':' {
+            let .EAtom(k0_name, _) = move first_k else { return .None }
+            c.pos += 1
+            let .Some(v0) = parse_expected_nested_cur(b, mut c, depth + 1, false) else { return .None }
+            let fields: Vec<(str, ExpectedNested)> = [(move k0_name, move v0)]
+            loop {
+                skip_ascii_ws_cur(b, mut c)
+                if c.pos >= b.len() { return .None }
+                if b[c.pos] == '}' {
+                    c.pos += 1
+                    return .Some(.EStruct(move fields))
+                }
+                if b[c.pos] != ',' { return .None }
+                c.pos += 1
+                let .Some(kn_node) = parse_expected_nested_cur(b, mut c, depth + 1, true) else { return .None }
+                let .EAtom(kn, _) = move kn_node else { return .None }
+                skip_ascii_ws_cur(b, mut c)
+                if c.pos >= b.len() || b[c.pos] != ':' { return .None }
+                c.pos += 1
+                let .Some(vn) = parse_expected_nested_cur(b, mut c, depth + 1, false) else { return .None }
+                fields.push((move kn, move vn))
+            }
+        }
+        if b[c.pos] == '=' {
+            c.pos += 1
+            let .Some(v0) = parse_expected_nested_cur(b, mut c, depth + 1, false) else { return .None }
+            let entries: Vec<(ExpectedNested, ExpectedNested)> = [(move first_k, move v0)]
+            loop {
+                skip_ascii_ws_cur(b, mut c)
+                if c.pos >= b.len() { return .None }
+                if b[c.pos] == '}' {
+                    c.pos += 1
+                    return .Some(.EMap(move entries))
+                }
+                if b[c.pos] != ',' { return .None }
+                c.pos += 1
+                let .Some(kn) = parse_expected_nested_cur(b, mut c, depth + 1, true) else { return .None }
+                skip_ascii_ws_cur(b, mut c)
+                if c.pos >= b.len() || b[c.pos] != '=' { return .None }
+                c.pos += 1
+                let .Some(vn) = parse_expected_nested_cur(b, mut c, depth + 1, false) else { return .None }
+                entries.push((move kn, move vn))
+            }
+        }
+        return .None
+    }
+    if ch == '\'' {
+        let .Some(sq) = parse_expected_sq_str(b, mut c) else { return .None }
+        return .Some(.EAtom(move sq, true))
+    }
+    let out = std.bytes.Bytes.new()
+    let start = c.pos
+    while c.pos < b.len() {
+        let k = b[c.pos]
+        if k == ',' || k == ']' || k == ')' || k == '}' { break }
+        if stop_on_kv && (k == ':' || k == '=') { break }
+        if k == '\\' && c.pos + 1 < b.len() && b[c.pos + 1] == '0' {
+            out.push_byte(0u8)
+            c.pos += 2
+            continue
+        }
+        out.push_byte(k)
+        c.pos += 1
+    }
+    if c.pos == start { return .None }
+    let raw_atom = out.to_str() ?? ""
+    let ab: [u8] = raw_atom
+    let end = ab.len()
+    while end > 0 && (ab[end - 1] == ' ' || ab[end - 1] == '\t') { end -= 1 }
+    let trimmed = std.text.from_utf8_lossy(ab[0..end])
+    .Some(.EAtom(move trimmed, false))
+}
+
+priv fn parse_expected_nested(s: str) -> Option<ExpectedNested> {
+    let b: [u8] = s.trim()
+    if b.len() < 2 { return .None }
+    let first = b[0]
+    if first != '[' && first != '{' && first != '(' { return .None }
+    let cur = SltBinCur { pos: 0 }
+    if parse_expected_nested_cur(b, mut cur, 0, false) is .Some(node) {
+        skip_ascii_ws_cur(b, mut cur)
+        if cur.pos == b.len() {
+            return .Some(move node)
+        }
+    }
+    .None
+}
+
+priv fn json_matches_expected_nested(jv: JsonVal, exp: ExpectedNested) -> bool {
+    if jv is .JObj(entries) {
+        if unwrap_union_obj(entries.view_of()) is .Some(inner) {
+            return json_matches_expected_nested(inner, exp)
+        }
+    }
+    match exp {
+        .EEmptyBrace => {
+            if jv is .JObj(ps) { ps.is_empty() } else { false }
+        }
+        .EList(es) | .ETuple(es) => {
+            let .JArr(js) = jv else { return false }
+            if es.len() != js.len() { return false }
+            for i in 0..es.len() {
+                if !json_matches_expected_nested(js[i], es[i]) { return false }
+            }
+            true
+        }
+        .EStruct(fields) => {
+            let .JObj(pairs) = jv else { return false }
+            if fields.len() != pairs.len() { return false }
+            for i in 0..fields.len() {
+                if pairs[i].0 != fields[i].0 { return false }
+                if !json_matches_expected_nested(pairs[i].1, fields[i].1) { return false }
+            }
+            true
+        }
+        .EMap(entries) => {
+            let .JObj(pairs) = jv else { return false }
+            if entries.len() != pairs.len() { return false }
+            for i in 0..entries.len() {
+                let key_ok = json_matches_expected_nested(.JStr(pairs[i].0.clone()), entries[i].0)
+                    || (if parse_compact_json_container(pairs[i].0) is .Some(k_jv) {
+                        json_matches_expected_nested(k_jv, entries[i].0)
+                    } else {
+                        false
+                    })
+                if !key_ok { return false }
+                if !json_matches_expected_nested(pairs[i].1, entries[i].1) { return false }
+            }
+            true
+        }
+        .EAtom(text, quoted) => {
+            if quoted {
+                if jv is .JStr(s) { return s == text }
+                return false
+            }
+            if text == "NULL" {
+                return jv is .JNull
+            }
+            match jv {
+                .JNull => false
+                .JBool(b) => {
+                    let lo = to_lower_ascii(text)
+                    (b && lo == "true") || (!b && lo == "false")
+                }
+                .JNum(raw) => {
+                    if raw == text { return true }
+                    let r_lo = to_lower_ascii(raw)
+                    let t_lo = to_lower_ascii(text)
+                    if is_slt_nan(r_lo) && is_slt_nan(t_lo) { return true }
+                    if is_slt_pos_inf(r_lo) && is_slt_pos_inf(t_lo) { return true }
+                    if is_slt_neg_inf(r_lo) && is_slt_neg_inf(t_lo) { return true }
+                    if raw.contains(".") || text.contains(".") || raw.contains("e") || text.contains("e")
+                        || raw.contains("E") || text.contains("E") || r_lo == "-0" || t_lo == "-0"
+                    {
+                        let af_opt: Option<f64> = try std.num.parse_f64(raw)
+                        let ef_opt: Option<f64> = try std.num.parse_f64(text)
+                        if af_opt is .Some(af) && ef_opt is .Some(ef) {
+                            return float_within_slt_tol(af, ef)
+                        }
+                    }
+                    false
+                }
+                .JStr(s) => s == text
+                _ => false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Regex, Error Matching, Float Tolerance, Sorting & Hashing
+// ============================================================================
+
+priv fn escape_non_quantifier_braces(pat: str) -> str {
+    let b: [u8] = pat
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            out.push_byte(c)
+            out.push_byte(b[i + 1])
+            i += 2
+            continue
+        }
+        if c == '{' {
+            let j = i + 1
+            let d1 = false
+            while j < b.len() && b[j] >= '0' && b[j] <= '9' {
+                d1 = true
+                j += 1
+            }
+            if d1 && j < b.len() && b[j] == ',' {
+                j += 1
+                while j < b.len() && b[j] >= '0' && b[j] <= '9' { j += 1 }
+            }
+            if d1 && j < b.len() && b[j] == '}' {
+                for k in i..=j { out.push_byte(b[k]) }
+                i = j + 1
+                continue
+            }
+            out.push_byte('\\')
+            out.push_byte('{')
+            i += 1
+            continue
+        }
+        if c == '}' {
+            out.push_byte('\\')
+            out.push_byte('}')
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? pat
+}
+
+/// Match a SQLLogicTest `<REGEX>:` / `<!REGEX>:` pattern against text (dot-all `(?s)` enabled).
+pub fn regex_matches_text(pattern: str, text: str) -> bool {
+    let eff = if pattern.starts_with("(?s)") { pattern.clone() } else { "(?s)$pattern" }
+    let opts = regex.CompileOptions { budget: .Runtime }
+    let m_res = try regex.Matcher.compile(eff, opts)
+    match move m_res {
+        .Ok(m) => regex.find(m, text).is_some()
+        .Err(_) => {
+            let esc = escape_non_quantifier_braces(eff)
+            let m_esc = try regex.Matcher.compile(esc, opts)
+            match move m_esc {
+                .Ok(m) => regex.find(m, text).is_some()
+                .Err(_) => {
+                    let raw = if pattern.starts_with("(?s)") {
+                        pattern[4..pattern.len()].clone()
+                    } else {
+                        pattern.clone()
+                    }
+                    let m2 = try regex.Matcher.compile(escape_non_quantifier_braces(raw), opts)
+                    match move m2 {
+                        .Ok(m) => regex.find(m, text).is_some()
+                        .Err(_) => text.contains(raw)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn canonicalize_nested_display(s: str) -> str {
+    let b: [u8] = s.trim()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\\' && i + 1 < b.len() {
+                out.push_byte('\\')
+                out.push_byte(b[i + 1])
+                i += 2
+                continue
+            }
+            if c == '\'' {
+                in_sq = false
+                out.push_byte('"')
+            } else if c == '"' {
+                out.push_str("\\\"")
+            } else {
+                out.push_byte(c)
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '\\' && i + 1 < b.len() {
+                out.push_byte('\\')
+                out.push_byte(b[i + 1])
+                i += 2
+                continue
+            }
+            if c == '"' { in_dq = false }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '\'' {
+            in_sq = true
+            out.push_byte('"')
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_dq = true
+            out.push_byte('"')
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '=' && i > 0 && b[i - 1] != '=' && (i + 1 >= b.len() || b[i + 1] != '=') {
+            out.push_byte(':')
+            i += 1
+            continue
+        }
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_slt_nan(lo: str) -> bool {
+    lo == "nan" || lo == "-nan" || lo == "+nan"
+}
+
+priv fn is_slt_pos_inf(lo: str) -> bool {
+    lo == "inf" || lo == "+inf" || lo == "infinity" || lo == "+infinity"
+}
+
+priv fn is_slt_neg_inf(lo: str) -> bool {
+    lo == "-inf" || lo == "-infinity"
+}
+
+/// Compare two `f64` values with SQLLogicTest floating-point tolerance
+/// (NaN == NaN, signed +/-Inf equality, `-0.0 == 0.0`, relative `1e-5` tolerance).
+pub fn float_within_slt_tol(af: f64, ef: f64) -> bool {
+    if std.f64.is_nan(af) || std.f64.is_nan(ef) {
+        return std.f64.is_nan(af) && std.f64.is_nan(ef)
+    }
+    if std.f64.is_infinite(af) || std.f64.is_infinite(ef) {
+        return std.f64.is_infinite(af) && std.f64.is_infinite(ef) && ((af < 0.0) == (ef < 0.0))
+    }
+    if af == 0.0 && ef == 0.0 {
+        return true
+    }
+    let tol = if ef != 0.0 && ef.abs() < 1e-4 {
+        1e-5 * ef.abs()
+    } else {
+        1e-5 * std.f64.max(1.0, ef.abs())
+    }
+    (af - ef).abs() <= tol
+}
+
+priv fn strip_numeric_underscores(s: str) -> str {
+    let b: [u8] = s
+    let has_us = for i in 0..b.len() {
+        if b[i] == '_' { break true }
+    } else {
+        false
+    }
+    if !has_us { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '_' && i > 0 && i + 1 < b.len()
+            && b[i - 1] >= '0' && b[i - 1] <= '9'
+            && b[i + 1] >= '0' && b[i + 1] <= '9'
+        {
+            continue
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Check whether one formatted `SltCell` matches an expected SQLLogicTest cell string.
+pub fn cell_matches_slt(cell: SltCell, expected: str, type_ch: u8) -> bool {
+    let actual = cell.disp
+    if actual == expected { return true }
+    if !cell.is_json && cell.raw == expected { return true }
+    let at = actual.trim()
+    let et = expected.trim()
+    if et.starts_with("<REGEX>:") {
+        let pat = et[8..et.len()].clone()
+        return regex_matches_text(pat, actual)
+    }
+    if et.starts_with("<!REGEX>:") {
+        let pat = et[9..et.len()].clone()
+        return !regex_matches_text(pat, actual)
+    }
+    if actual.is_empty() && et == "(empty)" { return true }
+    if at == "NULL" && et == "NULL" { return true }
+    let al = to_lower_ascii(at)
+    let el = to_lower_ascii(et)
+    if (al == "true" && el == "true") || (al == "false" && el == "false")
+        || (al == "true" && el == "1") || (al == "false" && el == "0")
+        || (al == "1" && el == "true") || (al == "0" && el == "false")
+    {
+        return true
+    }
+    if is_slt_nan(al) && is_slt_nan(el) { return true }
+    if is_slt_pos_inf(al) && is_slt_pos_inf(el) { return true }
+    if is_slt_neg_inf(al) && is_slt_neg_inf(el) { return true }
+    if !cell.is_json && (et.starts_with("[") || et.starts_with("{") || et.starts_with("(")) {
+        if parse_compact_json_container(cell.raw) is .Some(jv) {
+            if parse_expected_nested(et) is .Some(exp_ast) {
+                if json_matches_expected_nested(jv, exp_ast) {
+                    return true
+                }
+            }
+        }
+    }
+    if ((at.starts_with("{") && et.starts_with("{")) || (at.starts_with("[") && et.starts_with("["))) {
+        if canonicalize_nested_display(at) == canonicalize_nested_display(et) {
+            return true
+        }
+    }
+    let et_num = strip_numeric_underscores(et)
+    let exp_is_float_lit = et_num.contains(".") || et_num.contains("e") || et_num.contains("E")
+    if cell.is_int && !exp_is_float_lit {
+        let ai_opt: Option<i64> = try std.num.parse_i64(at)
+        let ei_opt: Option<i64> = try std.num.parse_i64(et_num)
+        if ai_opt is .Some(ai) && ei_opt is .Some(ei) {
+            return ai == ei
+        }
+    }
+    let act_is_float_lit = at.contains(".") || at.contains("e") || at.contains("E")
+    if cell.is_float || type_ch == 'R' || act_is_float_lit || exp_is_float_lit || al == "-0" || el == "-0" {
+        let af_opt: Option<f64> = try std.num.parse_f64(at)
+        let ef_opt: Option<f64> = try std.num.parse_f64(et_num)
+        if af_opt is .Some(af) && ef_opt is .Some(ef) {
+            return float_within_slt_tol(af, ef)
+        }
+    }
+    false
+}
+
+/// Check whether a full row of formatted `SltCell`s matches expected cell strings.
+pub fn row_matches_slt(actual_cells: [SltCell], expected_cells: [str], types: [u8]) -> bool {
+    if actual_cells.len() != expected_cells.len() { return false }
+    for ci in 0..actual_cells.len() {
+        let tch: u8 = if ci < types.len() { types[ci] } else { 'T' }
+        if !cell_matches_slt(actual_cells[ci], expected_cells[ci], tch) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_sort_cell(s: str) -> str {
+    let t = s.trim()
+    if t == "True" || t == "TRUE" { return "true" }
+    if t == "False" || t == "FALSE" { return "false" }
+    s.clone()
+}
+
+priv fn cmp_str_rows(a: [str], b: [str]) -> Ordering {
+    let m = std.num.min(a.len(), b.len())
+    for i in 0..m {
+        let c = normalize_sort_cell(a[i]).cmp(normalize_sort_cell(b[i]))
+        if c != .Equal { return c }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn cmp_slt_cell_rows(a: [SltCell], b: [SltCell]) -> Ordering {
+    let m = std.num.min(a.len(), b.len())
+    for i in 0..m {
+        let c = normalize_sort_cell(a[i].disp).cmp(normalize_sort_cell(b[i].disp))
+        if c != .Equal { return c }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Join row cell strings with `\t`.
+pub fn format_row_tab(cells: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..cells.len() {
+        if i > 0 { out.push_byte('\t') }
+        out.push_str(cells[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Join formatted `SltCell` display strings with `\t`.
+pub fn format_slt_row_tab(cells: [SltCell]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..cells.len() {
+        if i > 0 { out.push_byte('\t') }
+        out.push_str(cells[i].disp)
+    }
+    out.to_str() ?? ""
+}
+
+/// Split a tab-separated expected result line into `ncols` cells, tolerating
+/// trailing alignment tabs and multi-tab visual alignment.
+pub fn split_expected_row_cells(line: str, ncols: u64) -> Vec<str> {
+    let raw = line.split("\t")
+    if raw.len() == ncols {
+        return raw
+    }
+    if raw.len() > ncols {
+        let end = raw.len()
+        while end > ncols && raw[end - 1].is_empty() {
+            end -= 1
+        }
+        let trimmed: Vec<str> = Vec.with_capacity(end)
+        for i in 0..end { trimmed.push(raw[i].clone()) }
+        if trimmed.len() == ncols {
+            return trimmed
+        }
+        let collapsed: Vec<str> = []
+        for s in trimmed {
+            if !s.is_empty() {
+                collapsed.push(s.clone())
+            }
+        }
+        if collapsed.len() == ncols {
+            return collapsed
+        }
+        return trimmed
+    }
+    raw
+}
+
+priv fn parse_slt_file_row_fields(line: str, delim: u8) -> Vec<str> {
+    let b: [u8] = line
+    let n = b.len()
+    let fields: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let buf = std.bytes.Bytes.new()
+        if i < n && b[i] == '"' {
+            i += 1
+            while i < n {
+                if b[i] == '"' {
+                    if i + 1 < n && b[i + 1] == '"' {
+                        buf.push_byte('"')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                buf.push_byte(b[i])
+                i += 1
+            }
+            while i < n && b[i] != delim { i += 1 }
+        } else {
+            while i < n && b[i] != delim {
+                buf.push_byte(b[i])
+                i += 1
+            }
+        }
+        fields.push(buf.to_str() ?? "")
+        if i < n && b[i] == delim {
+            i += 1
+            continue
+        }
+        break
+    }
+    fields
+}
+
+/// Parse `<FILE>:` expected result file contents (DuckDB pipe-delimited CSV with header,
+/// single-column quoted CSV, or raw tab-separated lines).
+pub fn parse_slt_file_expected(file_txt: str, ncols: u64) -> Vec<str> {
+    let raw_lines: Vec<str> = []
+    for fl in file_txt.lines() {
+        let clean = strip_cr(fl)
+        if !clean.trim().is_empty() {
+            raw_lines.push(move clean)
+        }
+    }
+    if raw_lines.is_empty() { return [] }
+    let first = raw_lines[0]
+    let first_pipe = parse_slt_file_row_fields(first, '|')
+    if first.contains("|") && (ncols == 0 || first_pipe.len() == ncols) {
+        let out: Vec<str> = Vec.with_capacity(if raw_lines.len() > 1 { raw_lines.len() - 1 } else { 0 })
+        for idx in 1..raw_lines.len() {
+            let fields = parse_slt_file_row_fields(raw_lines[idx], '|')
+            out.push(format_row_tab(fields.view_of()))
+        }
+        return out
+    }
+    if ncols == 1 && first.starts_with("\"") && first.ends_with("\"") && raw_lines.len() > 1 {
+        let out: Vec<str> = Vec.with_capacity(raw_lines.len() - 1)
+        for idx in 1..raw_lines.len() {
+            let fields = parse_slt_file_row_fields(raw_lines[idx], '|')
+            out.push(if !fields.is_empty() { fields[0].clone() } else { "" })
+        }
+        return out
+    }
+    raw_lines
+}
+
+/// Compute the SQLLogicTest `(value_count, md5_hex)` pair for a table of formatted display strings.
+pub fn compute_slt_hash(rows: [Vec<str>], sort_mode: SltSortMode) -> (u64, str) {
+    let flat: Vec<str> = []
+    if sort_mode is .ValueSort {
+        for r in rows {
+            for c in r { flat.push(c.clone()) }
+        }
+        flat.sort()
+    } else if sort_mode is .RowSort {
+        let sorted: Vec<Vec<str>> = Vec.with_capacity(rows.len())
+        for r in rows { sorted.push(r.clone()) }
+        sorted.sort_by { a, b => cmp_str_rows(a.view_of(), b.view_of()) }
+        for r in sorted {
+            for c in r { flat.push(c.clone()) }
+        }
+    } else {
+        for r in rows {
+            for c in r { flat.push(c.clone()) }
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    for v in flat {
+        if v.is_empty() {
+            buf.push_str("(empty)")
+        } else {
+            buf.push_str(v)
+        }
+        buf.push_byte('\n')
+    }
+    (flat.len(), md5_hex(buf.view_of()))
+}
+
+/// Parse `<N> values hashing to <32-hex-md5>` into `.Some((N, md5_lower))`.
+pub fn parse_values_hashing_line(line: str) -> Option<(u64, str)> {
+    let parts = split_ws(line)
+    if parts.len() == 5 && to_lower_ascii(parts[1]) == "values"
+        && to_lower_ascii(parts[2]) == "hashing" && to_lower_ascii(parts[3]) == "to"
+    {
+        if (try std.num.parse_u64(parts[0])).ok() is .Some(n) {
+            return .Some((n, to_lower_ascii(parts[4])))
+        }
+    }
+    .None
+}
+
+/// Normalize a failure message into a concise error-cluster key for diagnostics.
+pub fn normalize_error_key(msg: str) -> str {
+    let s = msg.trim()
+    if s.starts_with("[") {
+        let close_opt: Option<u64> = try s.find("] ")
+        if close_opt is .Some(pos) && pos + 2 < s.len() {
+            s = s[(pos + 2)..s.len()].clone()
+        }
+    }
+    let sql_opt: Option<u64> = try s.find(" | SQL:")
+    if sql_opt is .Some(pos) {
+        s = s[0..pos].clone()
+    }
+    let byte_opt: Option<u64> = try s.find("at byte ")
+    if byte_opt is .Some(bp) {
+        let colon_opt: Option<u64> = try s.find_from(":", bp)
+        if colon_opt is .Some(cp) && cp > bp + 8 {
+            s = "${s[0..bp]}at byte N${s[cp..s.len()]}"
+        }
+    }
+    if s.len() > 110 {
+        let cut = s.floor_char_boundary(110)
+        return s[0..cut].clone()
+    }
+    s.clone()
+}
+
+priv fn collapse_ws_lower(s: str) -> str {
+    let b: [u8] = s.trim()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_ws = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            prev_ws = false
+            if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+        }
+    }
+    out.to_str() ?? to_lower_ascii(s)
+}
+
+priv fn error_class_compatible(act_lo: str, want_cls: str) -> bool {
+    if want_cls == "parser error" || want_cls == "syntax error" {
+        return act_lo.contains("parser error") || act_lo.contains("parse error") || act_lo.contains("syntax error")
+    }
+    if want_cls == "binder error" {
+        return act_lo.contains("binder error")
+    }
+    if want_cls == "catalog error" {
+        return act_lo.contains("catalog error")
+            || (act_lo.contains("binder error")
+                && (act_lo.contains("not found") || act_lo.contains("does not exist") || act_lo.contains("already exists")))
+    }
+    if want_cls == "conversion error" {
+        return act_lo.contains("conversion error")
+            || act_lo.contains("could not convert")
+            || act_lo.contains("failed to cast")
+            || act_lo.contains("csv error:")
+    }
+    if want_cls == "invalid input error" {
+        return act_lo.contains("invalid input error")
+            || act_lo.contains("csv error:")
+            || act_lo.contains("json error:")
+            || act_lo.contains("parquet error:")
+            || act_lo.contains("malformed json")
+            || act_lo.contains("expected top-level")
+    }
+    if want_cls == "constraint error" {
+        return act_lo.contains("constraint error") || act_lo.contains("constraint violation")
+    }
+    if want_cls == "io error" {
+        return act_lo.contains("io error") || act_lo.contains("object not found")
+    }
+    if want_cls == "out of range error" {
+        return act_lo.contains("out of range") || act_lo.contains("overflow")
+    }
+    if want_cls == "transactioncontext error" {
+        return act_lo.contains("transactioncontext error") || act_lo.contains("transaction is aborted")
+    }
+    if want_cls == "not implemented error" {
+        return act_lo.contains("not implemented") || act_lo.contains("unsupported")
+    }
+    false
+}
+
+/// Check whether an actual error message matches an expected `statement error` / `query error`
+/// expectation (`<REGEX>:`, `<!REGEX>:`, substring, or error-class header + detail).
+pub fn statement_error_matches(actual: str, err_lines: [str]) -> bool {
+    if err_lines.is_empty() { return true }
+    let lines_vec: Vec<str> = Vec.with_capacity(err_lines.len())
+    for l in err_lines { lines_vec.push(l.clone()) }
+    let want_nl = std.text.join(lines_vec, "\n")
+    if want_nl.starts_with("<REGEX>:") {
+        let pat = want_nl[8..want_nl.len()].clone()
+        return regex_matches_text(pat, actual)
+    }
+    if want_nl.starts_with("<!REGEX>:") {
+        let pat = want_nl[9..want_nl.len()].clone()
+        return !regex_matches_text(pat, actual)
+    }
+    let act_n = collapse_ws_lower(actual)
+    let want_n = collapse_ws_lower(want_nl)
+    if want_n.is_empty() { return true }
+    if act_n.contains(want_n) { return true }
+
+    let colon_opt: Option<u64> = try want_n.find(":")
+    if colon_opt is .Some(cp) {
+        let cls_v: view str = want_n[0..cp]
+        let rest_v: view str = want_n[(cp + 1)..want_n.len()]
+        let cls = cls_v.to_owned().trim()
+        let rest = rest_v.to_owned().trim()
+        if error_class_compatible(act_n, cls) {
+            if rest.is_empty() { return true }
+            return act_n.contains(rest)
+        }
+    } else if error_class_compatible(act_n, want_n) {
+        return true
+    }
+    false
+}
+
+/// Return `true` if `actual_err` matches any pattern registered via `set ignore_error_messages`.
+pub fn error_is_ignored(actual_err: str, ignored_patterns: [str]) -> bool {
+    if ignored_patterns.is_empty() { return false }
+    let act_lo = collapse_ws_lower(actual_err)
+    for pat in ignored_patterns {
+        let pt = pat.trim()
+        if pt.is_empty() { continue }
+        if pt.starts_with("<REGEX>:") {
+            if regex_matches_text(pt[8..pt.len()].clone(), actual_err) { return true }
+        } else if act_lo.contains(collapse_ws_lower(pt)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compare already-formatted `SltCell` rows against SQLLogicTest expectations.
+/// Returns `.None` on match or `.Some(diagnostic)` on mismatch.
+pub fn compare_slt_cells(
+    actual_rows_in: [Vec<SltCell>],
+    ncols: u64,
+    types_str: str,
+    sort_mode: SltSortMode,
+    expected_lines: [str],
+) -> Option<str> {
+    let types_b: [u8] = types_str
+    let actual_rows: Vec<Vec<SltCell>> = Vec.with_capacity(actual_rows_in.len())
+    for r in actual_rows_in { actual_rows.push(r.clone()) }
+
+    if expected_lines.len() == 1 {
+        if parse_values_hashing_line(expected_lines[0]) is .Some((want_n, want_hash)) {
+            let disp_rows: Vec<Vec<str>> = Vec.with_capacity(actual_rows.len())
+            for r in actual_rows {
+                let dr: Vec<str> = Vec.with_capacity(r.len())
+                for c in r { dr.push(c.disp.clone()) }
+                disp_rows.push(move dr)
+            }
+            let (got_n, got_hash) = compute_slt_hash(disp_rows.view_of(), sort_mode)
+            if got_n != want_n {
+                return .Some("hash value count mismatch: expected $want_n values, got $got_n")
+            }
+            if got_hash != want_hash {
+                return .Some("hash mismatch: expected $want_hash ($want_n values), got $got_hash")
+            }
+            return .None
+        }
+        let exp0 = expected_lines[0].trim()
+        if exp0.starts_with("<REGEX>:") || exp0.starts_with("<!REGEX>:") {
+            let is_per_cell = expected_lines[0].contains("\t")
+                && actual_rows.len() == 1
+                && split_expected_row_cells(expected_lines[0], ncols).len() == ncols
+            if !is_per_cell {
+                let neg = exp0.starts_with("<!REGEX>:")
+                let pat = if neg { exp0[9..exp0.len()].clone() } else { exp0[8..exp0.len()].clone() }
+                let rendered: Vec<str> = Vec.with_capacity(actual_rows.len())
+                for r in actual_rows {
+                    rendered.push(format_slt_row_tab(r.view_of()))
+                }
+                let whole = std.text.join(rendered, "\n")
+                let ok = if neg { !regex_matches_text(pat, whole) } else { regex_matches_text(pat, whole) }
+                if !ok {
+                    let kind = if neg { "<!REGEX>" } else { "<REGEX>" }
+                    return .Some("whole-output $kind mismatch: pattern '$pat' against '$whole'")
+                }
+                return .None
+            }
+        }
+    }
+
+    if !types_b.is_empty() && ncols != types_b.len() {
+        return .Some("expected ${types_b.len()} columns ('$types_str'), got $ncols")
+    }
+
+    let any_tab = for line in expected_lines {
+        if line.contains("\t") { break true }
+    } else {
+        false
+    }
+    let expected_rows: Vec<Vec<str>> = []
+    if !any_tab && ncols > 1 && !expected_lines.is_empty() && expected_lines.len() % ncols == 0 {
+        let r: u64 = 0
+        while r < expected_lines.len() {
+            let row: Vec<str> = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                row.push(expected_lines[r + c].clone())
+            }
+            expected_rows.push(move row)
+            r += ncols
+        }
+    } else {
+        for line in expected_lines {
+            let cells = split_expected_row_cells(line, ncols)
+            expected_rows.push(move cells)
+        }
+    }
+
+    if sort_mode is .ValueSort {
+        let act_flat: Vec<SltCell> = []
+        for row in actual_rows {
+            for c in row { act_flat.push(c.clone()) }
+        }
+        let exp_flat: Vec<str> = []
+        for row in expected_rows {
+            for c in row { exp_flat.push(c.clone()) }
+        }
+        act_flat.sort_by { a, b => normalize_sort_cell(a.disp).cmp(normalize_sort_cell(b.disp)) }
+        exp_flat.sort_by { a, b => normalize_sort_cell(a).cmp(normalize_sort_cell(b)) }
+        if act_flat.len() != exp_flat.len() {
+            return .Some("valuesort count mismatch: expected ${exp_flat.len()} values, got ${act_flat.len()}")
+        }
+        for i in 0..act_flat.len() {
+            if !cell_matches_slt(act_flat[i], exp_flat[i], 'R') {
+                return .Some("valuesort mismatch at [$i]: expected '${exp_flat[i]}', got '${act_flat[i].disp}'")
+            }
+        }
+        return .None
+    }
+
+    if actual_rows.len() != expected_rows.len() {
+        let act_preview = if !actual_rows.is_empty() { format_slt_row_tab(actual_rows[0].view_of()) } else { "<empty>" }
+        return .Some("row count mismatch: expected ${expected_rows.len()}, got ${actual_rows.len()} (first actual: '$act_preview')")
+    }
+
+    if sort_mode is .RowSort {
+        actual_rows.sort_by { a, b => cmp_slt_cell_rows(a.view_of(), b.view_of()) }
+        expected_rows.sort_by { a, b => cmp_str_rows(a.view_of(), b.view_of()) }
+    }
+
+    for r in 0..actual_rows.len() {
+        if !row_matches_slt(actual_rows[r].view_of(), expected_rows[r].view_of(), types_b) {
+            let act_s = format_slt_row_tab(actual_rows[r].view_of())
+            let exp_s = format_row_tab(expected_rows[r].view_of())
+            return .Some("row $r mismatch: expected '$exp_s', got '$act_s'")
+        }
+    }
+    .None
+}
+
+/// Format an `SltQueryTable` into `SltCell` rows using a pluggable `tz_fmt` callback.
+pub fn format_slt_table_with_tz(
+    table: SltQueryTable,
+    ctx: SltCompareContext,
+    tz_fmt: (i64, str) -> str,
+) -> Vec<Vec<SltCell>> {
+    let ncols = table.col_count()
+    let nrows = table.row_count()
+    let sel_exprs = extract_select_item_exprs(ctx.sql)
+    let use_sel = sel_exprs.len() == ncols
+    let actual_rows: Vec<Vec<SltCell>> = Vec.with_capacity(nrows)
+    for r in 0..nrows {
+        let row: Vec<SltCell> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            let cname = if c < table.columns.len() { table.columns[c] } else { "" }
+            let cexpr = if use_sel { sel_exprs[c] } else { "" }
+            let col_ctx = SltColContext {
+                suite_name: ctx.suite_name.clone()
+                sql: ctx.sql.clone()
+                col_name: cname.clone()
+                col_expr: cexpr.clone()
+                ncols
+                tz_name: ctx.tz_name.clone()
+                tz_offset_secs: ctx.tz_offset_secs
+            }
+            let val: columnar.Value = if c < table.rows[r].len() { table.rows[r][c].clone() } else { .Null }
+            row.push(format_slt_cell_with_tz(val, col_ctx, ctx.tstz_cols, tz_fmt))
+        }
+        actual_rows.push(move row)
+    }
+    actual_rows
+}
+
+/// Format and compare an `SltQueryTable` against SQLLogicTest expectations with a custom
+/// `tz_fmt(utc_us, tz_name) -> str` formatter for `TIMESTAMPTZ` columns.
+pub fn compare_slt_result_with_tz(
+    table: SltQueryTable,
+    types_str: str,
+    sort_mode: SltSortMode,
+    expected_lines: [str],
+    ctx: SltCompareContext,
+    tz_fmt: (i64, str) -> str,
+) -> Option<str> {
+    let ncols = table.col_count()
+    let actual_rows = format_slt_table_with_tz(table, ctx, tz_fmt)
+    compare_slt_cells(actual_rows.view_of(), ncols, types_str, sort_mode, expected_lines)
+}
+
+/// Format and compare an `SltQueryTable` against SQLLogicTest expectations using `ctx.tz_offset_secs`
+/// (defaulting to UTC `+00` for `TIMESTAMPTZ` columns).
+pub fn compare_slt_result(
+    table: SltQueryTable,
+    types_str: str,
+    sort_mode: SltSortMode,
+    expected_lines: [str],
+    ctx: SltCompareContext,
+) -> Option<str> {
+    let off = ctx.tz_offset_secs ?? 0
+    compare_slt_result_with_tz(table, types_str, sort_mode, expected_lines, ctx) { utc_us, _tz =>
+        format_slt_timestamptz_us(utc_us, off)
+    }
+}

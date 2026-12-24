@@ -1,0 +1,618 @@
+namespace slt
+
+/// Capability-typed SQL engine execution service for running SQLLogicTest suites.
+/// Any Blood SQL engine (such as `bsqlite` or `duckblood`) can provide a `layer` for
+/// `SltExecutor` and run full `.test` files via `run_slt_script` or `run_slt_script_with_options`.
+pub service SltExecutor {
+    /// Execute one SQL statement or query on connection `conn` (`"default"`, `"con1"`, ...).
+    fn exec_sql(conn: str, sql: str) -> SltExecOutcome
+}
+
+/// Optional capability-typed lifecycle & environment control service for advanced runners
+/// (`require`, `load`, `restart`, `reconnect`, `set seed`, `set variable`, `<FILE>:` lookup).
+/// Callers that only need SQL execution use `run_slt_script` / `run_slt_script_with_options`,
+/// which automatically provide `DefaultSltControl`.
+pub service SltControl {
+    fn on_control(event: SltControlEvent) -> SltControlResult
+}
+
+/// Default `SltControl` layer: skips unlisted `require` directives and treats lifecycle hooks
+/// (`load`, `restart`, `reconnect`, `set seed`, `set variable`) as handled no-ops.
+pub layer DefaultSltControl: SltControl {
+    fn on_control(event: SltControlEvent) -> SltControlResult {
+        match event {
+            .Require(req) => .Skip("require $req")
+            _ => .Handled
+        }
+    }
+}
+
+priv fn push_slt_failure(
+    mut report: SltReport,
+    max_failures: u64,
+    line: u64,
+    message: str,
+    sql: str,
+) {
+    report.failed += 1
+    let full = "[${report.suite_name}:$line] $message"
+    let key = normalize_error_key(full)
+    report.error_keys.push(key.clone())
+    if report.failures.len() < max_failures {
+        report.failures.push(SltFailure {
+            line
+            message: message.clone()
+            sql: sql.clone()
+            error_key: move key
+        })
+        report.failure_messages.push(if sql.is_empty() { full } else { "$full | SQL: $sql" })
+    }
+}
+
+priv fn target_matches(target_lo: str, configured: [str]) -> bool {
+    if target_lo == "__slt_skip__" { return true }
+    if configured.is_empty() {
+        return target_lo == "slt" || target_lo == "64bit" || target_lo == "notwindows"
+            || target_lo == "notmingw" || target_lo == "linux" || target_lo == "notdebug"
+            || target_lo == "threadid=0"
+    }
+    for t in configured {
+        if to_lower_ascii(t) == target_lo { return true }
+    }
+    false
+}
+
+priv fn require_supported(req: str, supported: [str]) -> bool {
+    let lo = to_lower_ascii(req)
+    for s in supported {
+        if to_lower_ascii(s) == lo { return true }
+    }
+    false
+}
+
+priv fn build_path_context(name: str, options: SltRunOptions) -> SltPathContext {
+    let eff_work = derive_slt_work_dir(name, options.work_dir)
+    let eff_data = if !options.data_dir.is_empty() {
+        options.data_dir.clone()
+    } else if !eff_work.is_empty() {
+        "$eff_work/data"
+    } else {
+        ""
+    }
+    let eff_test = options.test_dir.clone()
+    let test_id = sanitize_slt_test_id(name)
+    let test_uuid = derive_slt_test_uuid(name, eff_test)
+    let catalog_dir = if !eff_test.is_empty() { "$eff_test/$test_uuid" } else { "" }
+    SltPathContext {
+        test_dir: move eff_test
+        work_dir: move eff_work
+        data_dir: move eff_data
+        test_name: name.clone()
+        test_id: move test_id
+        test_uuid: move test_uuid
+        catalog_dir: move catalog_dir
+    }
+}
+
+/// Execute an already-parsed `SltParsedFile` against the provided `SltExecutor` and `SltControl`
+/// services.
+pub fn run_slt_parsed_with_control(
+    parsed: SltParsedFile,
+    options: SltRunOptions,
+) -> SltReport needs { SltExecutor, SltControl } {
+    let report = SltReport { suite_name: parsed.name.clone() }
+    let path_ctx = build_path_context(parsed.name, options)
+    let env_vars: Map<str, str> = Map.new()
+    let labels: Map<str, str> = Map.new()
+    let tstz_cols: Set<str> = Set.new()
+    let ignored_errors: Vec<str> = []
+    let skip_next = false
+    let mode_skip = false
+    let hash_threshold = options.hash_threshold
+
+    for step in parsed.steps {
+        if options.fail_fast && report.failed > 0 { break }
+        if mode_skip {
+            if step.kind is .Mode { mode, .. } {
+                if !(mode is .Skip) {
+                    mode_skip = false
+                }
+            }
+            continue
+        }
+        match step.kind {
+            .Halt => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip { break }
+            }
+            .HashThreshold { threshold } => {
+                skip_next = false
+                hash_threshold = threshold
+            }
+            .Sleep { .. } | .Tags { .. } | .Include { .. } | .Unzip { .. } => {
+                skip_next = false
+            }
+            .Mode { mode, .. } => {
+                if mode is .Skip { mode_skip = true }
+                else { mode_skip = false }
+            }
+            .ResetLabel { label } => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    if label.is_empty() {
+                        labels = Map.new()
+                    } else {
+                        let _ = labels.remove(label)
+                    }
+                }
+            }
+            .Require { name: req_name } => {
+                let req = apply_slt_placeholders(req_name, path_ctx, env_vars)
+                if !require_supported(req, options.supported_requires.view_of()) {
+                    match SltControl.on_control(.Require(req.clone())) {
+                        .Handled => {}
+                        .Skip(reason) => {
+                            report.skipped = true
+                            report.skip_reason = if reason.is_empty() { "require $req" } else { reason }
+                            break
+                        }
+                        .Text(_) => {}
+                    }
+                }
+            }
+            .TestEnv { var_name, value } => {
+                let v = apply_slt_placeholders(value, path_ctx, env_vars)
+                env_vars.insert(var_name.clone(), move v)
+            }
+            .RequireEnv { var_name, allowed_values } => {
+                if !var_name.is_empty() && env_vars.get_view(var_name) is .Some(cur_v) {
+                    if !allowed_values.is_empty() {
+                        let allowed = for av in allowed_values {
+                            if cur_v == av { break true }
+                        } else {
+                            false
+                        }
+                        if !allowed {
+                            report.skipped = true
+                            report.skip_reason = "require-env $var_name"
+                            break
+                        }
+                    }
+                } else if !var_name.is_empty() && !allowed_values.is_empty() {
+                    env_vars.insert(var_name.clone(), allowed_values[0].clone())
+                } else {
+                    report.skipped = true
+                    report.skip_reason = "require-env $var_name"
+                    break
+                }
+            }
+            .RequireEnvNot { var_name, excluded_values } => {
+                if !var_name.is_empty() {
+                    if excluded_values.is_empty() {
+                        if env_vars.contains(var_name) {
+                            report.skipped = true
+                            report.skip_reason = "require-env-not $var_name"
+                            break
+                        }
+                    } else if env_vars.get_view(var_name) is .Some(cur_v) {
+                        let excluded = for ev in excluded_values {
+                            if cur_v == ev { break true }
+                        } else {
+                            false
+                        }
+                        if excluded {
+                            report.skipped = true
+                            report.skip_reason = "require-env-not $var_name"
+                            break
+                        }
+                    } else {
+                        report.skipped = true
+                        report.skip_reason = "require-env-not $var_name"
+                        break
+                    }
+                }
+            }
+            .SkipIf { condition } => {
+                let cond = apply_slt_placeholders(condition, path_ctx, env_vars)
+                if eval_slt_cond_expr(cond, env_vars) is .Some(matched) {
+                    if matched { skip_next = true }
+                } else {
+                    let toks = split_ws(cond)
+                    if !toks.is_empty() && target_matches(to_lower_ascii(toks[0]), options.target_names.view_of()) {
+                        skip_next = true
+                    }
+                }
+            }
+            .OnlyIf { condition } => {
+                let cond = apply_slt_placeholders(condition, path_ctx, env_vars)
+                if eval_slt_cond_expr(cond, env_vars) is .Some(matched) {
+                    if !matched { skip_next = true }
+                } else {
+                    let toks = split_ws(cond)
+                    if !toks.is_empty() && !target_matches(to_lower_ascii(toks[0]), options.target_names.view_of()) {
+                        skip_next = true
+                    }
+                }
+            }
+            .Load { path, readonly, storage_version } => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    let eff_path = apply_slt_placeholders(path, path_ctx, env_vars)
+                    if SltControl.on_control(.Load { path: move eff_path, readonly, storage_version: storage_version.clone() }) is .Skip(reason) {
+                        report.skipped = true
+                        report.skip_reason = reason
+                        break
+                    }
+                }
+            }
+            .Restart => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    if SltControl.on_control(.Restart) is .Skip(reason) {
+                        report.skipped = true
+                        report.skip_reason = reason
+                        break
+                    }
+                }
+            }
+            .Reconnect => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    if SltControl.on_control(.Reconnect) is .Skip(reason) {
+                        report.skipped = true
+                        report.skip_reason = reason
+                        break
+                    }
+                }
+            }
+            .SetSeed { seed } => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    let _ = SltControl.on_control(.SetSeed(seed.clone()))
+                }
+            }
+            .SetIgnoreErrorMessages { pattern } => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    if pattern.is_empty() {
+                        ignored_errors = []
+                    } else {
+                        ignored_errors.push(apply_slt_placeholders(pattern, path_ctx, env_vars))
+                    }
+                }
+            }
+            .SetVariable { var_name, value } => {
+                let do_skip = skip_next
+                skip_next = false
+                if !do_skip {
+                    let eff_val = apply_slt_placeholders(value, path_ctx, env_vars)
+                    env_vars.insert(var_name.clone(), eff_val.clone())
+                    let _ = SltControl.on_control(.SetVariable { var_name: var_name.clone(), value: move eff_val })
+                }
+            }
+            .Statement { expect, conn, retry_limit, sql, expected_error_lines } => {
+                let do_skip = skip_next
+                skip_next = false
+                if do_skip { continue }
+                let eff_sql = apply_slt_placeholders(sql, path_ctx, env_vars)
+                if eff_sql.trim().is_empty() { continue }
+                let stmts = split_sql_statements(eff_sql)
+                let stmt_err: Option<str> = .None
+                let limit = if retry_limit == 0 { 1 } else { retry_limit }
+                let attempt: u64 = 0
+                while attempt < limit {
+                    stmt_err = .None
+                    for si in 0..stmts.len() {
+                        match SltExecutor.exec_sql(conn, stmts[si]) {
+                            .Ok(_) => {
+                                record_tstz_columns_from_sql(stmts[si], mut tstz_cols)
+                            }
+                            .Err(emsg) => {
+                                stmt_err = .Some(move emsg)
+                                break
+                            }
+                        }
+                    }
+                    let ok_this = match expect {
+                        .Error => stmt_err.is_some()
+                        _ => stmt_err.is_none()
+                    }
+                    if ok_this { break }
+                    attempt += 1
+                }
+                match expect {
+                    .Maybe => {
+                        report.passed += 1
+                    }
+                    .Ok => {
+                        match stmt_err {
+                            .None => {
+                                report.passed += 1
+                            }
+                            .Some(emsg) => {
+                                if error_is_ignored(emsg, ignored_errors.view_of()) {
+                                    report.passed += 1
+                                } else {
+                                    push_slt_failure(
+                                        mut report,
+                                        options.max_failures,
+                                        step.line,
+                                        "statement ok failed: $emsg",
+                                        eff_sql,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .Error => {
+                        match stmt_err {
+                            .None => {
+                                push_slt_failure(
+                                    mut report,
+                                    options.max_failures,
+                                    step.line,
+                                    "statement error unexpectedly succeeded",
+                                    eff_sql,
+                                )
+                            }
+                            .Some(emsg) => {
+                                let eff_errs: Vec<str> = Vec.with_capacity(expected_error_lines.len())
+                                for el in expected_error_lines {
+                                    eff_errs.push(apply_slt_placeholders(el, path_ctx, env_vars))
+                                }
+                                let matched = if options.strict_errors && !eff_errs.is_empty() {
+                                    statement_error_matches(emsg, eff_errs.view_of())
+                                } else {
+                                    true
+                                }
+                                if !matched {
+                                    let want_raw = std.text.join(eff_errs, " ")
+                                    push_slt_failure(
+                                        mut report,
+                                        options.max_failures,
+                                        step.line,
+                                        "statement error text mismatch: expected '$want_raw', got '$emsg'",
+                                        eff_sql,
+                                    )
+                                } else {
+                                    report.passed += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Query { types, sort_mode, conn, label, retry_limit, sql, has_expected_sep, expected_lines } => {
+                let do_skip = skip_next
+                skip_next = false
+                if do_skip { continue }
+                let eff_sql = apply_slt_placeholders(sql, path_ctx, env_vars)
+                if eff_sql.trim().is_empty() { continue }
+                let stmts = split_sql_statements(eff_sql)
+                if stmts.is_empty() { continue }
+                let final_sql = stmts[stmts.len() - 1].clone()
+                let tbl_opt: Option<SltQueryTable> = .None
+                let q_err: Option<str> = .None
+                let limit = if retry_limit == 0 { 1 } else { retry_limit }
+                let attempt: u64 = 0
+                while attempt < limit {
+                    tbl_opt = .None
+                    q_err = .None
+                    let prefix_ok = for si in 0..(stmts.len() - 1) {
+                        match SltExecutor.exec_sql(conn, stmts[si]) {
+                            .Ok(_) => {
+                                record_tstz_columns_from_sql(stmts[si], mut tstz_cols)
+                            }
+                            .Err(emsg) => {
+                                q_err = .Some(move emsg)
+                                break false
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                    if prefix_ok {
+                        match SltExecutor.exec_sql(conn, final_sql) {
+                            .Ok(tbl) => {
+                                tbl_opt = .Some(move tbl)
+                                break
+                            }
+                            .Err(emsg) => {
+                                q_err = .Some(move emsg)
+                            }
+                        }
+                    }
+                    attempt += 1
+                }
+                let eff_expected: Vec<str> = Vec.with_capacity(expected_lines.len())
+                for el in expected_lines {
+                    eff_expected.push(apply_slt_placeholders(el, path_ctx, env_vars))
+                }
+                let query_expect_err = to_lower_ascii(types) == "error"
+                if query_expect_err {
+                    match move tbl_opt {
+                        .Some(_) => {
+                            push_slt_failure(
+                                mut report,
+                                options.max_failures,
+                                step.line,
+                                "query error unexpectedly succeeded",
+                                eff_sql,
+                            )
+                        }
+                        .None => {
+                            let emsg = q_err ?? "query failed"
+                            let matched = if options.strict_errors && !eff_expected.is_empty() {
+                                statement_error_matches(emsg, eff_expected.view_of())
+                            } else {
+                                true
+                            }
+                            if !matched {
+                                let want_raw = std.text.join(eff_expected, " ")
+                                push_slt_failure(
+                                    mut report,
+                                    options.max_failures,
+                                    step.line,
+                                    "query error text mismatch: expected '$want_raw', got '$emsg'",
+                                    eff_sql,
+                                )
+                            } else {
+                                report.passed += 1
+                            }
+                        }
+                    }
+                    continue
+                }
+                match move tbl_opt {
+                    .None => {
+                        let emsg = q_err ?? "query failed"
+                        if error_is_ignored(emsg, ignored_errors.view_of()) {
+                            report.passed += 1
+                        } else {
+                            push_slt_failure(
+                                mut report,
+                                options.max_failures,
+                                step.line,
+                                "query error: $emsg",
+                                eff_sql,
+                            )
+                        }
+                    }
+                    .Some(tbl) => {
+                        if eff_expected.len() == 1 && eff_expected[0].trim().starts_with("<FILE>:") {
+                            let exp_f = eff_expected[0].trim()
+                            let rel = exp_f[7..exp_f.len()].clone().trim()
+                            match SltControl.on_control(.ResolveFileExpected { path: rel.clone() }) {
+                                .Text(file_txt) => {
+                                    eff_expected = parse_slt_file_expected(file_txt, tbl.col_count())
+                                }
+                                .Skip(reason) => {
+                                    report.skipped = true
+                                    report.skip_reason = if reason.is_empty() { "missing <FILE>:$rel" } else { reason }
+                                    break
+                                }
+                                .Handled => {
+                                    report.skipped = true
+                                    report.skip_reason = "missing <FILE>:$rel"
+                                    break
+                                }
+                            }
+                        }
+                        let cmp_ctx = SltCompareContext {
+                            suite_name: parsed.name.clone()
+                            sql: final_sql.clone()
+                            tz_name: options.tz_name.clone()
+                            tz_offset_secs: options.tz_offset_secs
+                            tstz_cols: tstz_cols.clone()
+                        }
+                        if !label.is_empty() && eff_expected.is_empty() {
+                            let off = options.tz_offset_secs ?? 0
+                            let cell_rows = format_slt_table_with_tz(tbl, cmp_ctx) { utc_us, _tz =>
+                                format_slt_timestamptz_us(utc_us, off)
+                            }
+                            let disp_rows: Vec<Vec<str>> = Vec.with_capacity(cell_rows.len())
+                            for cr in cell_rows {
+                                let dr: Vec<str> = Vec.with_capacity(cr.len())
+                                for c in cr { dr.push(c.disp.clone()) }
+                                disp_rows.push(move dr)
+                            }
+                            let (cnt, h) = compute_slt_hash(disp_rows.view_of(), sort_mode)
+                            let sig = "$cnt:$h"
+                            if labels.get_view(label) is .Some(prev) {
+                                if prev == sig {
+                                    report.passed += 1
+                                } else {
+                                    push_slt_failure(
+                                        mut report,
+                                        options.max_failures,
+                                        step.line,
+                                        "label '$label' mismatch: expected $prev, got $sig",
+                                        eff_sql,
+                                    )
+                                }
+                            } else {
+                                labels.insert(label.clone(), move sig)
+                                report.passed += 1
+                            }
+                            continue
+                        }
+                        if !has_expected_sep {
+                            report.passed += 1
+                            continue
+                        }
+                        let _ = hash_threshold
+                        if compare_slt_result(
+                            tbl,
+                            types,
+                            sort_mode,
+                            eff_expected.view_of(),
+                            cmp_ctx,
+                        ) is .Some(msg) {
+                            push_slt_failure(
+                                mut report,
+                                options.max_failures,
+                                step.line,
+                                msg,
+                                eff_sql,
+                            )
+                        } else {
+                            report.passed += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Execute an already-parsed `SltParsedFile` against `SltExecutor` using `DefaultSltControl`.
+pub fn run_slt_parsed(parsed: SltParsedFile, options: SltRunOptions) -> SltReport needs { SltExecutor } {
+    provide { DefaultSltControl } {
+        run_slt_parsed_with_control(parsed, options)
+    }
+}
+
+/// Preprocess, parse, and execute a SQLLogicTest script against `SltExecutor` and `SltControl`.
+pub fn run_slt_script_with_control(
+    name: str,
+    src: str,
+    options: SltRunOptions,
+) -> SltReport needs { SltExecutor, SltControl } {
+    let raw_lines = src.lines()
+    let expanded = preprocess_slt_lines(
+        raw_lines.view_of(),
+        options.all_types_columns.view_of(),
+        options.max_loop_iters,
+    )
+    let parsed = parse_slt_lines(name, expanded.view_of())
+    run_slt_parsed_with_control(parsed, options)
+}
+
+/// Preprocess, parse, and execute a named SQLLogicTest script with explicit options.
+pub fn run_slt_script_with_options(
+    name: str,
+    src: str,
+    options: SltRunOptions,
+) -> SltReport needs { SltExecutor } {
+    provide { DefaultSltControl } {
+        run_slt_script_with_control(name, src, options)
+    }
+}
+
+/// Preprocess, parse, and execute a SQLLogicTest script against the provided `SltExecutor` service
+/// using default options (`strict_errors: true`).
+pub fn run_slt_script(src: str) -> SltReport needs { SltExecutor } {
+    run_slt_script_with_options(
+        "<slt>",
+        src,
+        SltRunOptions { strict_errors: true },
+    )
+}

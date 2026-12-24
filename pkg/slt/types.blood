@@ -1,0 +1,309 @@
+namespace slt
+
+/// Result-row ordering mode specified on a `query` directive.
+@derive(Copy, Eq, Show)
+pub enum SltSortMode {
+    NoSort
+    RowSort
+    ValueSort
+}
+
+/// Execution mode toggled by `mode <name>` directives (`skip`, `unskip`, etc.).
+@derive(Copy, Eq, Show)
+pub enum SltMode {
+    Normal
+    Skip
+    OutputHash
+    OutputResult
+    NoOutput
+    Other
+}
+
+/// Statement expectation kind for a `statement` directive.
+@derive(Copy, Eq, Show)
+pub enum SltStatementExpect {
+    Ok
+    Error
+    Maybe
+}
+
+/// Nested SQL container display classification for a `Varchar` result column.
+@derive(Copy, Eq, Show)
+pub enum NestedFormatMode {
+    KeepRaw
+    FormatStructList
+    FormatMap
+    FormatTupleList
+    FormatTuple
+}
+
+/// One parsed directive or executable step in a SQLLogicTest (`.test`) script.
+@derive(Eq, Show)
+pub enum SltStepKind {
+    Statement {
+        expect: SltStatementExpect
+        conn: str
+        retry_limit: u64
+        sql: str
+        expected_error_lines: Vec<str>
+    }
+    Query {
+        types: str
+        sort_mode: SltSortMode
+        conn: str
+        label: str
+        retry_limit: u64
+        sql: str
+        has_expected_sep: bool
+        expected_lines: Vec<str>
+    }
+    Require {
+        name: str
+    }
+    RequireEnv {
+        var_name: str
+        allowed_values: Vec<str>
+    }
+    RequireEnvNot {
+        var_name: str
+        excluded_values: Vec<str>
+    }
+    TestEnv {
+        var_name: str
+        value: str
+    }
+    Load {
+        path: str
+        readonly: bool
+        storage_version: str
+    }
+    Restart
+    Reconnect
+    Mode {
+        mode: SltMode
+        raw_name: str
+    }
+    Halt
+    SkipIf {
+        condition: str
+    }
+    OnlyIf {
+        condition: str
+    }
+    HashThreshold {
+        threshold: u64
+    }
+    ResetLabel {
+        label: str
+    }
+    SetSeed {
+        seed: str
+    }
+    SetIgnoreErrorMessages {
+        pattern: str
+    }
+    SetVariable {
+        var_name: str
+        value: str
+    }
+    Include {
+        path: str
+    }
+    Unzip {
+        src: str
+        dst: str
+    }
+    Sleep {
+        args: Vec<str>
+    }
+    Tags {
+        tags: Vec<str>
+    }
+}
+
+/// A parsed SQLLogicTest step annotated with its 1-based line number in the expanded script.
+@derive(Eq, Show)
+pub struct SltStep {
+    pub line: u64
+    pub kind: SltStepKind
+}
+
+/// Result of parsing (and optionally loop/foreach-expanding) a SQLLogicTest script.
+@derive(Eq, Show)
+pub struct SltParsedFile {
+    pub name: str
+    pub steps: Vec<SltStep>
+    pub expanded_line_count: u64
+}
+
+/// Structured failure record captured during a SQLLogicTest run.
+@derive(Eq, Show)
+pub struct SltFailure {
+    pub line: u64
+    pub message: str
+    pub sql: str
+    pub error_key: str
+}
+
+/// Execution summary for one SQLLogicTest (`.test`) suite.
+@derive(Eq, Show)
+pub struct SltReport {
+    pub suite_name: str
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub skipped: bool = false
+    pub skip_reason: str = ""
+    pub failures: Vec<SltFailure> = []
+    pub failure_messages: Vec<str> = []
+    pub error_keys: Vec<str> = []
+}
+
+/// Return `true` when the suite had zero failures (skipped suites count as non-failing).
+pub fn SltReport.is_ok(r: SltReport) -> bool {
+    r.failed == 0
+}
+
+/// Configuration options for parsing and running a SQLLogicTest script.
+@derive(Eq, Show)
+pub struct SltRunOptions {
+    pub test_dir: str = ""
+    pub work_dir: str = ""
+    pub data_dir: str = ""
+    pub strict_errors: bool = false
+    pub fail_fast: bool = false
+    pub max_failures: u64 = 32
+    pub hash_threshold: u64 = 0
+    pub max_loop_iters: u64 = 200
+    pub tz_name: str = "UTC"
+    pub tz_offset_secs: Option<i64> = .None
+    pub target_names: Vec<str> = []
+    pub supported_requires: Vec<str> = []
+    pub all_types_columns: Vec<str> = []
+}
+
+/// Path & template placeholder context expanded in SQL and expectations.
+@derive(Eq, Show)
+pub struct SltPathContext {
+    pub test_dir: str = ""
+    pub work_dir: str = ""
+    pub data_dir: str = ""
+    pub test_name: str = ""
+    pub test_id: str = ""
+    pub test_uuid: str = ""
+    pub catalog_dir: str = ""
+}
+
+/// Per-column metadata used for context-aware value formatting (JSON vs SQL nested, TIMESTAMPTZ).
+@derive(Eq, Show)
+pub struct SltColContext {
+    pub suite_name: str = ""
+    pub sql: str = ""
+    pub col_name: str = ""
+    pub col_expr: str = ""
+    pub ncols: u64 = 0
+    pub tz_name: str = "UTC"
+    pub tz_offset_secs: Option<i64> = .None
+}
+
+/// Query-level context passed to `compare_slt_result` / `compare_slt_result_with_tz`.
+pub struct SltCompareContext {
+    pub suite_name: str = ""
+    pub sql: str = ""
+    pub tz_name: str = "UTC"
+    pub tz_offset_secs: Option<i64> = .None
+    pub tstz_cols: Set<str> = Set.new()
+}
+
+/// Formatted cell holding both DuckDB-style display text and raw unformatted text.
+@derive(Eq, Show)
+pub struct SltCell {
+    pub disp: str
+    pub raw: str
+    pub is_json: bool = false
+    pub is_float: bool = false
+    pub is_int: bool = false
+}
+
+/// Engine-agnostic tabular query output returned by `SltExecutor.exec_sql`.
+pub struct SltQueryTable {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<columnar.Value>> = []
+}
+
+/// Empty table helper (for DDL/DML statements that succeed with no result rows).
+pub fn SltQueryTable.empty() -> SltQueryTable {
+    SltQueryTable { columns: [], rows: [] }
+}
+
+/// Build an `SltQueryTable` directly from a `columnar.Schema` and `columnar.DataChunk`s.
+pub fn SltQueryTable.from_chunks(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+) -> SltQueryTable {
+    let ncols = schema.len()
+    let cols: Vec<str> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        cols.push(schema.columns[c].name.clone())
+    }
+    let total_rows: u64 = 0
+    for ch in chunks {
+        total_rows += ch.row_count
+    }
+    let rows: Vec<Vec<columnar.Value>> = Vec.with_capacity(total_rows)
+    for ch in chunks {
+        for r in 0..ch.row_count {
+            let row: Vec<columnar.Value> = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                if c < ch.columns.len() {
+                    row.push(ch.columns[c].get_value(r))
+                } else {
+                    row.push(.Null)
+                }
+            }
+            rows.push(move row)
+        }
+    }
+    SltQueryTable { columns: move cols, rows: move rows }
+}
+
+/// Number of columns in the table (inferred from `columns` or first row).
+pub fn SltQueryTable.col_count(t: SltQueryTable) -> u64 {
+    if !t.columns.is_empty() {
+        return t.columns.len()
+    }
+    if !t.rows.is_empty() {
+        return t.rows[0].len()
+    }
+    0
+}
+
+/// Number of rows in the table.
+pub fn SltQueryTable.row_count(t: SltQueryTable) -> u64 {
+    t.rows.len()
+}
+
+/// Outcome of executing one SQL statement or query through `SltExecutor`.
+pub enum SltExecOutcome {
+    Ok(SltQueryTable)
+    Err(str)
+}
+
+/// Lifecycle & environment control events forwarded to an optional control callback.
+@derive(Eq, Show)
+pub enum SltControlEvent {
+    Require(str)
+    Load { path: str, readonly: bool, storage_version: str }
+    Restart
+    Reconnect
+    SetSeed(str)
+    SetVariable { var_name: str, value: str }
+    ResolveFileExpected { path: str }
+}
+
+/// Response returned by an optional control callback for `SltControlEvent`.
+@derive(Eq, Show)
+pub enum SltControlResult {
+    Handled
+    Skip(str)
+    Text(str)
+}

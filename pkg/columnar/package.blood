@@ -1,0 +1,8 @@
+/// `columnar`: pure-Blood vectorized columnar engine primitives (`LogicalType`, `Value`,
+/// `Schema`, `ValidityMask`, `ColumnVector`, `DataChunk`, `SelectionVector`, SIMD kernels,
+/// and SQL total-order comparisons). Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "columnar"
+    version: "0.1.0"
+    caps: []
+}

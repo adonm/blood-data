@@ -1,0 +1,10 @@
+/// `tpch`: pure-Blood deterministic TPC-H benchmark dataset generator producing
+/// `columnar` tables, plus canonical SQL queries. Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "tpch"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "columnar" }
+    ]
+}
