@@ -20,7 +20,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (zero `unsafe`, zero FFI) **Apa
 
 ## Installation
 
-Add `iceberg` to your Blood package (targets Blood `v0.0.21`):
+Add `iceberg` to your Blood package (targets Blood `v0.0.24`):
 
 ```sh
 blood pkg add --name iceberg --path pkg/iceberg github:adonm/blood-data@v0.1.0

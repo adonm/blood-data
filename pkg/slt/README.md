@@ -12,7 +12,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 
 ## Installation
 
-Add `slt` to your Blood package (targets Blood `v0.0.21`):
+Add `slt` to your Blood package (targets Blood `v0.0.24`):
 
 ```sh
 blood pkg add --name slt --path pkg/slt github:adonm/blood-data@v0.1.0

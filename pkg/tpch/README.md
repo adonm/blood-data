@@ -12,7 +12,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI) determin
 
 ## Installation
 
-Add `tpch` to your Blood package (targets Blood `v0.0.21`):
+Add `tpch` to your Blood package (targets Blood `v0.0.24`):
 
 ```sh
 blood pkg add --name tpch --path pkg/tpch github:adonm/blood-data@v0.1.0
