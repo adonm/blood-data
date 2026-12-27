@@ -666,8 +666,14 @@ priv fn apply_commit_update(
                 return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing added-rows for v3 snapshot" })
             }
             let next_rid = match meta.get("next-row-id") { .Some(.Int(v)) => v, _ => 0 }
+            if first_rid < 0 || added_rows < 0 {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot row lineage values must be non-negative" })
+            }
             if first_rid < next_rid {
                 return .Some(MockErr { code: 409, kind: "CommitFailedException", message: "Snapshot row IDs overlap a committed allocation" })
+            }
+            if added_rows > 9223372036854775807i64 - first_rid {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot row lineage exceeds int64 range" })
             }
             meta.set("next-row-id", .Int(first_rid + added_rows))
         } else if snap.has("first-row-id") || snap.has("added-rows") {
