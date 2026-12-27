@@ -18,7 +18,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (zero `unsafe`, zero FFI) Delta
 
 ## Installation
 
-Add `delta` to your Blood package (targets Blood `v0.0.24`):
+Add `delta` to your Blood package (targets Blood `v0.0.25`):
 
 ```sh
 blood pkg add --name delta --path pkg/delta github:adonm/blood-data@v0.1.0

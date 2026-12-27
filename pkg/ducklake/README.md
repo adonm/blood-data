@@ -20,7 +20,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (zero `unsafe`, zero FFI) **Duc
 
 ## Installation
 
-Add `ducklake` to your Blood package (targets Blood `v0.0.24`):
+Add `ducklake` to your Blood package (targets Blood `v0.0.25`):
 
 ```sh
 blood pkg add --name ducklake --path pkg/ducklake github:adonm/blood-data@v0.1.0

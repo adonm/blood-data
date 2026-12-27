@@ -1,6 +1,6 @@
 # blood-data
 
-Pure-[Blood](https://github.com/anomalyco/blood) data & lakehouse monorepo — **zero `unsafe`, zero FFI**, capability-typed across all 8 workspace packages (targets Blood `v0.0.24`).
+Pure-[Blood](https://github.com/anomalyco/blood) data & lakehouse monorepo — **zero `unsafe`, zero FFI**, capability-typed across all 8 workspace packages (targets Blood `v0.0.25`).
 
 ## Packages
 
