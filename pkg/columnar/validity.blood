@@ -1,0 +1,360 @@
+namespace columnar
+
+/// Packed 64-bit validity bitmap (`Vec<u64>`) with a zero-allocation `all_valid` fast path
+/// and word-wise bitwise operations (`and`, `or`, `not`, `and_not`, `popcount`).
+@derive(Eq, Show)
+pub struct ValidityBitmap {
+    pub all_valid: bool = true
+    pub words: Vec<u64> = []
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn bitmap_word_count(len: u64) -> u64 {
+    (len + 63u64) >> 6u64
+}
+
+@inline(always)
+priv fn bitmap_tail_mask(len: u64) -> u64 {
+    let rem = len & 63u64
+    if rem == 0u64 { std.u64.MAX } else { (1u64 << rem) - 1u64 }
+}
+
+pub fn ValidityBitmap.all_valid_mask() -> ValidityBitmap {
+    ValidityBitmap { all_valid: true, words: [] }
+}
+
+pub fn ValidityBitmap.all_null(len: u64) -> ValidityBitmap {
+    let nw = bitmap_word_count(len)
+    ValidityBitmap { all_valid: false, words: Vec.filled(nw, 0u64) }
+}
+
+pub fn ValidityBitmap.with_len_valid(len: u64) -> ValidityBitmap {
+    let nw = bitmap_word_count(len)
+    let ws = Vec.filled(nw, std.u64.MAX)
+    if nw > 0u64 {
+        let rem = len & 63u64
+        if rem != 0u64 {
+            ws[nw - 1u64] = (1u64 << rem) - 1u64
+        }
+    }
+    ValidityBitmap { all_valid: false, words: move ws }
+}
+
+pub fn ValidityBitmap.from_words(move words: Vec<u64>) -> ValidityBitmap {
+    ValidityBitmap { all_valid: false, words: move words }
+}
+
+pub fn ValidityBitmap.from_validity_mask(m: ValidityMask) -> ValidityBitmap {
+    if m.all_valid {
+        return ValidityBitmap.all_valid_mask()
+    }
+    ValidityBitmap { all_valid: false, words: m.bits.clone() }
+}
+
+pub fn ValidityBitmap.to_validity_mask(b: ValidityBitmap) -> ValidityMask {
+    if b.all_valid {
+        return ValidityMask.all_valid_mask()
+    }
+    ValidityMask { all_valid: false, bits: b.words.clone() }
+}
+
+pub fn ValidityBitmap.ensure_allocated(mut b: ValidityBitmap, len: u64) {
+    let want = bitmap_word_count(len)
+    if b.all_valid {
+        b.words = Vec.filled(want, std.u64.MAX)
+        b.all_valid = false
+        return
+    }
+    if want > b.words.len() {
+        b.words.reserve(want - b.words.len())
+        while b.words.len() < want {
+            b.words.push(std.u64.MAX)
+        }
+    }
+}
+
+@inline(always)
+pub fn ValidityBitmap.is_valid(b: ValidityBitmap, row: u64) -> bool {
+    if b.all_valid { return true }
+    let w = row >> 6u64
+    if w >= b.words.len() { return true }
+    ((b.words[w] >> (row & 63u64)) & 1u64) != 0u64
+}
+
+@inline(always)
+pub fn ValidityBitmap.set_valid(mut b: ValidityBitmap, row: u64) {
+    if b.all_valid { return }
+    let w = row >> 6u64
+    if w >= b.words.len() { return }
+    b.words[w] = b.words[w] | (1u64 << (row & 63u64))
+}
+
+@inline(always)
+pub fn ValidityBitmap.set_invalid(mut b: ValidityBitmap, row: u64, total_len: u64) {
+    let cap = std.num.max(total_len, row + 1u64)
+    b.ensure_allocated(cap)
+    let w = row >> 6u64
+    b.words[w] = b.words[w] & (~(1u64 << (row & 63u64)))
+}
+
+@inline(always)
+pub fn ValidityBitmap.set_null(mut b: ValidityBitmap, row: u64, total_len: u64) {
+    b.set_invalid(row, total_len)
+}
+
+@inline(always)
+pub fn ValidityBitmap.word_at(b: ValidityBitmap, w: u64) -> u64 {
+    if b.all_valid || w >= b.words.len() { std.u64.MAX } else { b.words[w] }
+}
+
+/// Word-wise popcount of valid rows in `[0, len)`.
+pub fn ValidityBitmap.count_valid(b: ValidityBitmap, len: u64) -> u64 {
+    if b.all_valid { return len }
+    let full = len >> 6u64
+    let cnt: u64 = 0u64
+    let ws = b.words.view_of()
+    let wn = ws.len()
+    for w in 0..full {
+        cnt += if w < wn { ws[w].popcount() } else { 64u64 }
+    }
+    let rem = len & 63u64
+    if rem > 0u64 {
+        let mask = (1u64 << rem) - 1u64
+        cnt += if full < wn { (ws[full] & mask).popcount() } else { rem }
+    }
+    cnt
+}
+
+/// True if at least one row in `[0, len)` is valid.
+pub fn ValidityBitmap.any_valid(b: ValidityBitmap, len: u64) -> bool {
+    if len == 0u64 { return false }
+    if b.all_valid { return true }
+    let full = len >> 6u64
+    let ws = b.words.view_of()
+    let wn = ws.len()
+    for w in 0..full {
+        if w >= wn || ws[w] != 0u64 { return true }
+    }
+    let rem = len & 63u64
+    if rem > 0u64 {
+        if full >= wn { return true }
+        let mask = (1u64 << rem) - 1u64
+        return (ws[full] & mask) != 0u64
+    }
+    false
+}
+
+/// Word-wise bitwise AND (`a & b`) over `len` rows.
+pub fn ValidityBitmap.and(a: ValidityBitmap, b: ValidityBitmap, len: u64) -> ValidityBitmap {
+    if a.all_valid && b.all_valid { return ValidityBitmap.all_valid_mask() }
+    if a.all_valid { return b.clone() }
+    if b.all_valid { return a.clone() }
+    let nw = bitmap_word_count(len)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.words.view_of()
+    let bw = b.words.view_of()
+    let an = aw.len()
+    let bn = bw.len()
+    for w in 0..nw {
+        let x = if w < an { aw[w] } else { std.u64.MAX }
+        let y = if w < bn { bw[w] } else { std.u64.MAX }
+        dst[w] = x & y
+    }
+    ValidityBitmap { all_valid: false, words: move out }
+}
+
+/// Word-wise bitwise OR (`a | b`) over `len` rows.
+pub fn ValidityBitmap.or(a: ValidityBitmap, b: ValidityBitmap, len: u64) -> ValidityBitmap {
+    if a.all_valid || b.all_valid { return ValidityBitmap.all_valid_mask() }
+    let nw = bitmap_word_count(len)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.words.view_of()
+    let bw = b.words.view_of()
+    let an = aw.len()
+    let bn = bw.len()
+    let all_ones = true
+    let tail = bitmap_tail_mask(len)
+    for w in 0..nw {
+        let x = if w < an { aw[w] } else { std.u64.MAX }
+        let y = if w < bn { bw[w] } else { std.u64.MAX }
+        let r = x | y
+        dst[w] = r
+        let want = if w + 1u64 == nw { tail } else { std.u64.MAX }
+        if (r & want) != want { all_ones = false }
+    }
+    if all_ones { return ValidityBitmap.all_valid_mask() }
+    ValidityBitmap { all_valid: false, words: move out }
+}
+
+/// Word-wise bitwise NOT (`~a`) over `len` rows (trailing bits beyond `len` are cleared).
+pub fn ValidityBitmap.not(a: ValidityBitmap, len: u64) -> ValidityBitmap {
+    let nw = bitmap_word_count(len)
+    if a.all_valid {
+        return ValidityBitmap.all_null(len)
+    }
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.words.view_of()
+    let an = aw.len()
+    for w in 0..nw {
+        let x = if w < an { aw[w] } else { std.u64.MAX }
+        dst[w] = ~x
+    }
+    if nw > 0u64 {
+        dst[nw - 1u64] = dst[nw - 1u64] & bitmap_tail_mask(len)
+    }
+    ValidityBitmap { all_valid: false, words: move out }
+}
+
+/// Word-wise bitwise AND-NOT (`a & ~b`) over `len` rows.
+pub fn ValidityBitmap.and_not(a: ValidityBitmap, b: ValidityBitmap, len: u64) -> ValidityBitmap {
+    if b.all_valid { return ValidityBitmap.all_null(len) }
+    let nw = bitmap_word_count(len)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.words.view_of()
+    let bw = b.words.view_of()
+    let an = aw.len()
+    let bn = bw.len()
+    for w in 0..nw {
+        let x = if a.all_valid || w >= an { std.u64.MAX } else { aw[w] }
+        let y = if w < bn { bw[w] } else { std.u64.MAX }
+        dst[w] = x & (~y)
+    }
+    if nw > 0u64 {
+        dst[nw - 1u64] = dst[nw - 1u64] & bitmap_tail_mask(len)
+    }
+    ValidityBitmap { all_valid: false, words: move out }
+}
+
+/// Compact validity bitmap according to selection vector `sel`.
+pub fn ValidityBitmap.take_sel(b: ValidityBitmap, sel: [u32]) -> ValidityBitmap {
+    if b.all_valid { return ValidityBitmap.all_valid_mask() }
+    let n = sel.len()
+    let nw = bitmap_word_count(n)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let any_null = false
+    for i in 0..n {
+        if b.is_valid(sel[i].to_u64()) {
+            let w = i >> 6u64
+            dst[w] = dst[w] | (1u64 << (i & 63u64))
+        } else {
+            any_null = true
+        }
+    }
+    if !any_null { return ValidityBitmap.all_valid_mask() }
+    ValidityBitmap { all_valid: false, words: move out }
+}
+
+/// Slice validity bitmap for rows `[start, start + count)`.
+pub fn ValidityBitmap.slice_rows(b: ValidityBitmap, start: u64, count: u64) -> ValidityBitmap {
+    if b.all_valid || count == 0u64 { return ValidityBitmap.all_valid_mask() }
+    let nw = bitmap_word_count(count)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let any_null = false
+    for i in 0..count {
+        if b.is_valid(start + i) {
+            let w = i >> 6u64
+            dst[w] = dst[w] | (1u64 << (i & 63u64))
+        } else {
+            any_null = true
+        }
+    }
+    if !any_null { return ValidityBitmap.all_valid_mask() }
+    ValidityBitmap { all_valid: false, words: move out }
+}
+
+/// Count set bits in `mask` across rows `[0, n)`.
+pub fn mask_popcount(mask: [u64], n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let full = n >> 6u64
+    let mn = mask.len()
+    let lim = std.num.min(full, mn)
+    let cnt: u64 = 0u64
+    for w in 0..lim {
+        cnt += mask[w].popcount()
+    }
+    let rem = n & 63u64
+    if rem > 0u64 && full < mn {
+        cnt += (mask[full] & ((1u64 << rem) - 1u64)).popcount()
+    }
+    cnt
+}
+
+/// Unpack set bits from a 64-bit word bitmask `mask` covering `[0, n)` into pre-sized
+/// `out` using hardware `trailing_zeros` and `m & (m - 1)` bit-clearing.
+/// Returns the number of row indices written to `out`.
+@overflow(wrap)
+pub fn mask_to_sel(mask: [u64], n: u64, mut out: [u32]) -> u64 {
+    if n == 0u64 || out.is_empty() { return 0u64 }
+    let nw = std.num.min(bitmap_word_count(n), mask.len())
+    let cap = out.len()
+    let k: u64 = 0u64
+    let last_w = (n - 1u64) >> 6u64
+    let tail_m = bitmap_tail_mask(n)
+    for w in 0..nw {
+        let m = if w == last_w { mask[w] & tail_m } else { mask[w] }
+        let base = (w << 6u64).to_u32()
+        while m != 0u64 && k < cap {
+            let bit = m.trailing_zeros().to_u32()
+            out[k] = base + bit
+            k += 1u64
+            m = m & (m - 1u64)
+        }
+        if k >= cap { break }
+    }
+    k
+}
+
+/// Unpack set bits from `mask & validity` covering `[0, n)` into pre-sized `out`.
+@overflow(wrap)
+pub fn mask_and_validity_to_sel(
+    mask: [u64],
+    validity: ValidityBitmap,
+    n: u64,
+    mut out: [u32],
+) -> u64 {
+    if n == 0u64 || out.is_empty() { return 0u64 }
+    if validity.all_valid {
+        return mask_to_sel(mask, n, mut out)
+    }
+    let nw = std.num.min(bitmap_word_count(n), mask.len())
+    let vw = validity.words.view_of()
+    let vn = vw.len()
+    let cap = out.len()
+    let k: u64 = 0u64
+    let last_w = (n - 1u64) >> 6u64
+    let tail_m = bitmap_tail_mask(n)
+    for w in 0..nw {
+        let vword = if w < vn { vw[w] } else { std.u64.MAX }
+        let m = mask[w] & vword
+        if w == last_w { m = m & tail_m }
+        let base = (w << 6u64).to_u32()
+        while m != 0u64 && k < cap {
+            let bit = m.trailing_zeros().to_u32()
+            out[k] = base + bit
+            k += 1u64
+            m = m & (m - 1u64)
+        }
+        if k >= cap { break }
+    }
+    k
+}
+
+/// Compact a 64-bit word bitmask directly into an exact-sized `SelectionVector`
+/// with a single allocation (popcount pre-size + `mask_to_sel` unpack).
+pub fn mask_to_selection_vector(mask: [u64], n: u64) -> SelectionVector {
+    let cnt = mask_popcount(mask, n)
+    if cnt == 0u64 {
+        return SelectionVector { indices: [] }
+    }
+    let indices: Vec<u32> = Vec.filled(cnt, 0u32)
+    let dst = indices.slice_mut(0u64, cnt)
+    let _ = mask_to_sel(mask, n, mut dst)
+    SelectionVector { indices: move indices }
+}

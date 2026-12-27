@@ -79,6 +79,103 @@ pub fn ValidityMask.count_valid(m: ValidityMask, len: u64) -> u64 {
     count
 }
 
+/// Word-wise bitwise AND (`a & b`) over `len` rows.
+pub fn ValidityMask.and(a: ValidityMask, b: ValidityMask, len: u64) -> ValidityMask {
+    if a.all_valid && b.all_valid { return ValidityMask.all_valid_mask() }
+    if a.all_valid { return b.clone() }
+    if b.all_valid { return a.clone() }
+    let nw = bitmap_word_count(len)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.bits.view_of()
+    let bw = b.bits.view_of()
+    let an = aw.len()
+    let bn = bw.len()
+    for w in 0..nw {
+        let x = if w < an { aw[w] } else { std.u64.MAX }
+        let y = if w < bn { bw[w] } else { std.u64.MAX }
+        dst[w] = x & y
+    }
+    ValidityMask { all_valid: false, bits: move out }
+}
+
+/// Word-wise bitwise OR (`a | b`) over `len` rows.
+pub fn ValidityMask.or(a: ValidityMask, b: ValidityMask, len: u64) -> ValidityMask {
+    if a.all_valid || b.all_valid { return ValidityMask.all_valid_mask() }
+    let nw = bitmap_word_count(len)
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.bits.view_of()
+    let bw = b.bits.view_of()
+    let an = aw.len()
+    let bn = bw.len()
+    for w in 0..nw {
+        let x = if w < an { aw[w] } else { std.u64.MAX }
+        let y = if w < bn { bw[w] } else { std.u64.MAX }
+        dst[w] = x | y
+    }
+    ValidityMask { all_valid: false, bits: move out }
+}
+
+/// Word-wise bitwise NOT (`~a`) over `len` rows.
+pub fn ValidityMask.not(a: ValidityMask, len: u64) -> ValidityMask {
+    let nw = bitmap_word_count(len)
+    if a.all_valid {
+        return ValidityMask { all_valid: false, bits: Vec.filled(nw, 0u64) }
+    }
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.bits.view_of()
+    let an = aw.len()
+    for w in 0..nw {
+        let x = if w < an { aw[w] } else { std.u64.MAX }
+        dst[w] = ~x
+    }
+    if nw > 0u64 {
+        let rem = len & 63u64
+        if rem != 0u64 {
+            dst[nw - 1u64] = dst[nw - 1u64] & ((1u64 << rem) - 1u64)
+        }
+    }
+    ValidityMask { all_valid: false, bits: move out }
+}
+
+/// Word-wise bitwise AND-NOT (`a & ~b`) over `len` rows.
+pub fn ValidityMask.and_not(a: ValidityMask, b: ValidityMask, len: u64) -> ValidityMask {
+    let nw = bitmap_word_count(len)
+    if b.all_valid {
+        return ValidityMask { all_valid: false, bits: Vec.filled(nw, 0u64) }
+    }
+    let out: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = out.slice_mut(0u64, nw)
+    let aw = a.bits.view_of()
+    let bw = b.bits.view_of()
+    let an = aw.len()
+    let bn = bw.len()
+    for w in 0..nw {
+        let x = if a.all_valid || w >= an { std.u64.MAX } else { aw[w] }
+        let y = if w < bn { bw[w] } else { std.u64.MAX }
+        dst[w] = x & (~y)
+    }
+    if nw > 0u64 {
+        let rem = len & 63u64
+        if rem != 0u64 {
+            dst[nw - 1u64] = dst[nw - 1u64] & ((1u64 << rem) - 1u64)
+        }
+    }
+    ValidityMask { all_valid: false, bits: move out }
+}
+
+/// Convert `ValidityMask` into `ValidityBitmap`.
+pub fn ValidityMask.to_bitmap(m: ValidityMask) -> ValidityBitmap {
+    ValidityBitmap.from_validity_mask(m)
+}
+
+/// Convert `ValidityBitmap` into `ValidityMask`.
+pub fn ValidityMask.from_bitmap(b: ValidityBitmap) -> ValidityMask {
+    b.to_validity_mask()
+}
+
 /// Zero-copy row index vector produced by SIMD filter predicates.
 pub struct SelectionVector {
     pub indices: Vec<u32> = []
@@ -108,6 +205,12 @@ pub struct ColumnVector {
     pub floats: Vec<f64> = []
     pub strs: Vec<str> = []
     pub blobs: Vec<Vec<u8>> = []
+    /// True when every row holds the identical `const_val` (enables O(1) short-circuits).
+    pub is_const: bool = false
+    /// Constant scalar value when `is_const` is true.
+    pub const_val: Option<Value> = .None
+    /// Optional 16-byte German `StringViewCol` fast lane for `.Varchar` columns.
+    pub str_views: Option<StringViewCol> = .None
 }
 
 pub fn ColumnVector.with_capacity(ty: LogicalType, cap: u64) -> ColumnVector {
@@ -153,16 +256,210 @@ pub fn ColumnVector.from_timestamp(move vals: Vec<i64>) -> ColumnVector {
     ColumnVector { ty: .Timestamp, len: n, ints: move vals }
 }
 
+/// Construct a true O(1) compact constant `ColumnVector` with ZERO per-row expansion.
+/// Callers that require flat backing arrays can call `materialize_flat()`.
+pub fn ColumnVector.const_vec(val: Value, count: u64) -> ColumnVector {
+    let ty = val.ty()
+    let validity = if val is .Null {
+        ValidityMask { all_valid: false, bits: Vec.filled(bitmap_word_count(count), 0u64) }
+    } else {
+        ValidityMask.all_valid_mask()
+    }
+    ColumnVector {
+        ty
+        len: count
+        validity: move validity
+        is_const: true
+        const_val: .Some(val.clone())
+    }
+}
+
+/// True when `col` carries a constant-value tag (either compact or flat-backed).
+@inline(always)
+pub fn ColumnVector.is_constant(col: ColumnVector) -> bool {
+    col.is_const && col.const_val.is_some()
+}
+
+/// Return the constant scalar `Value` if `col` is a constant vector.
+@inline(always)
+pub fn ColumnVector.constant_value(col: ColumnVector) -> Option<Value> {
+    if col.is_const { col.const_val.clone() } else { .None }
+}
+
+/// True when `col` is a compact O(1) constant without materialized flat backing arrays.
+@inline(always)
+pub fn ColumnVector.is_compact_const(col: ColumnVector) -> bool {
+    if !col.is_const || col.len == 0u64 { return false }
+    match col.ty {
+        .Null => true
+        .Bool => col.bools.is_empty()
+        .Int64 | .Date | .Timestamp => col.ints.is_empty()
+        .Float64 => col.floats.is_empty()
+        .Varchar => col.strs.is_empty() && col.str_views.is_none()
+        .Blob => col.blobs.is_empty()
+    }
+}
+
+/// Construct a `Varchar` `ColumnVector` backed by a 16-byte German `StringViewCol`
+/// without allocating a per-row `Vec<str>`.
+pub fn ColumnVector.from_string_views(move sv: StringViewCol) -> ColumnVector {
+    let n = sv.len()
+    let validity = sv.validity.to_validity_mask()
+    ColumnVector {
+        ty: .Varchar
+        len: n
+        validity: move validity
+        str_views: .Some(move sv)
+    }
+}
+
+/// Return a `StringViewCol` view of a `Varchar` `ColumnVector` (zero-copy when already backed
+/// by `str_views`, O(1) arena entry when constant, single-pass conversion from flat `strs`).
+pub fn ColumnVector.to_string_views(col: ColumnVector) -> StringViewCol {
+    if col.str_views is .Some(sv) {
+        return sv.clone()
+    }
+    if col.is_const && col.const_val is .Some(cv) {
+        match cv {
+            .Varchar(s) => {
+                let arena = StringArena.new()
+                let v = arena.push(s)
+                return StringViewCol {
+                    views: Vec.filled(col.len, v)
+                    arena: move arena
+                    validity: ValidityBitmap.all_valid_mask()
+                }
+            }
+            .Null => {
+                return StringViewCol {
+                    views: Vec.filled(col.len, StringView.empty())
+                    arena: StringArena.new()
+                    validity: ValidityBitmap.all_null(col.len)
+                }
+            }
+            _ => {}
+        }
+    }
+    StringViewCol.from_strs(col.strs.view_of(), col.validity)
+}
+
+/// Materialize a compact constant or `StringViewCol`-backed `ColumnVector` into flat arrays
+/// for callers that index `ints`/`floats`/`strs`/`bools`/`blobs` directly.
+pub fn ColumnVector.materialize_flat(col: ColumnVector) -> ColumnVector {
+    if col.is_compact_const() {
+        if col.const_val is .Some(cv) {
+            return ColumnVector.constant(cv, col.len)
+        }
+    }
+    if col.ty is .Varchar && col.strs.is_empty() && col.len > 0u64 {
+        if col.str_views is .Some(sv) {
+            return ColumnVector {
+                ty: .Varchar
+                len: col.len
+                validity: col.validity.clone()
+                strs: sv.to_strs()
+                is_const: col.is_const
+                const_val: col.const_val.clone()
+                str_views: .Some(sv.clone())
+            }
+        }
+    }
+    col.clone()
+}
+
+/// Construct a constant `ColumnVector` of `count` rows holding `val`.
+/// Uses O(1) bitmap construction for `.Null`, single-fill `Vec.filled` for numeric/bool types,
+/// and tags `is_const: true` so vectorized kernels can short-circuit in O(1) while preserving
+/// backwards-compatible flat backing arrays for legacy direct-indexing callers.
 pub fn ColumnVector.constant(val: Value, count: u64) -> ColumnVector {
     let ty = val.ty()
-    let col = ColumnVector.with_capacity(ty, count)
-    for _i in 0..count {
-        col.push_value(val)
+    if count == 0u64 {
+        return ColumnVector { ty, len: 0u64, is_const: true, const_val: .Some(val.clone()) }
     }
-    col
+    match val {
+        .Null => {
+            ColumnVector {
+                ty: .Null
+                len: count
+                validity: ValidityMask { all_valid: false, bits: Vec.filled(bitmap_word_count(count), 0u64) }
+                is_const: true
+                const_val: .Some(.Null)
+            }
+        }
+        .Bool(b) => {
+            ColumnVector {
+                ty: .Bool
+                len: count
+                bools: Vec.filled(count, if b { 1u8 } else { 0u8 })
+                is_const: true
+                const_val: .Some(.Bool(b))
+            }
+        }
+        .Int64(x) => {
+            ColumnVector {
+                ty: .Int64
+                len: count
+                ints: Vec.filled(count, x)
+                is_const: true
+                const_val: .Some(.Int64(x))
+            }
+        }
+        .Date(d) => {
+            ColumnVector {
+                ty: .Date
+                len: count
+                ints: Vec.filled(count, d)
+                is_const: true
+                const_val: .Some(.Date(d))
+            }
+        }
+        .Timestamp(ts) => {
+            ColumnVector {
+                ty: .Timestamp
+                len: count
+                ints: Vec.filled(count, ts)
+                is_const: true
+                const_val: .Some(.Timestamp(ts))
+            }
+        }
+        .Float64(f) => {
+            ColumnVector {
+                ty: .Float64
+                len: count
+                floats: Vec.filled(count, f)
+                is_const: true
+                const_val: .Some(.Float64(f))
+            }
+        }
+        .Varchar(s) => {
+            let strs: Vec<str> = Vec.with_capacity(count)
+            for _i in 0..count { strs.push(s.clone()) }
+            ColumnVector {
+                ty: .Varchar
+                len: count
+                strs: move strs
+                is_const: true
+                const_val: .Some(.Varchar(s.clone()))
+            }
+        }
+        .Blob(b) => {
+            let blobs: Vec<Vec<u8>> = Vec.with_capacity(count)
+            for _i in 0..count { blobs.push(b.clone()) }
+            ColumnVector {
+                ty: .Blob
+                len: count
+                blobs: move blobs
+                is_const: true
+                const_val: .Some(.Blob(b.clone()))
+            }
+        }
+    }
 }
 
 pub fn ColumnVector.push_null(mut col: ColumnVector) {
+    col.is_const = false
+    col.const_val = .None
+    col.str_views = .None
     let row = col.len
     match col.ty {
         .Null => {}
@@ -177,6 +474,8 @@ pub fn ColumnVector.push_null(mut col: ColumnVector) {
 }
 
 pub fn ColumnVector.push_bool(mut col: ColumnVector, b: bool) {
+    col.is_const = false
+    col.const_val = .None
     col.bools.push(if b { 1u8 } else { 0u8 })
     col.len += 1
     if !col.validity.all_valid {
@@ -186,6 +485,8 @@ pub fn ColumnVector.push_bool(mut col: ColumnVector, b: bool) {
 }
 
 pub fn ColumnVector.push_i64(mut col: ColumnVector, x: i64) {
+    col.is_const = false
+    col.const_val = .None
     if col.ty is .Float64 {
         col.floats.push(x.to_f64())
     } else {
@@ -199,6 +500,8 @@ pub fn ColumnVector.push_i64(mut col: ColumnVector, x: i64) {
 }
 
 pub fn ColumnVector.push_f64(mut col: ColumnVector, x: f64) {
+    col.is_const = false
+    col.const_val = .None
     if col.ty is .Int64 {
         col.ints.push(x.to_i64())
     } else {
@@ -212,6 +515,9 @@ pub fn ColumnVector.push_f64(mut col: ColumnVector, x: f64) {
 }
 
 pub fn ColumnVector.push_str(mut col: ColumnVector, move s: str) {
+    col.is_const = false
+    col.const_val = .None
+    col.str_views = .None
     col.strs.push(move s)
     col.len += 1
     if !col.validity.all_valid {
@@ -221,6 +527,9 @@ pub fn ColumnVector.push_str(mut col: ColumnVector, move s: str) {
 }
 
 pub fn ColumnVector.push_value(mut col: ColumnVector, val: Value) {
+    col.is_const = false
+    col.const_val = .None
+    col.str_views = .None
     if val is .Null {
         col.push_null()
         return
@@ -248,7 +557,15 @@ pub fn ColumnVector.push_value(mut col: ColumnVector, val: Value) {
 }
 
 pub fn ColumnVector.get_value(col: ColumnVector, row: u64) -> Value {
-    if row >= col.len || !col.validity.is_valid(row) {
+    if row >= col.len {
+        return .Null
+    }
+    if col.is_const {
+        if col.const_val is .Some(cv) {
+            return cv.clone()
+        }
+    }
+    if !col.validity.is_valid(row) {
         return .Null
     }
     match col.ty {
@@ -256,7 +573,14 @@ pub fn ColumnVector.get_value(col: ColumnVector, row: u64) -> Value {
         .Bool => .Bool(col.bools[row] != 0u8)
         .Int64 => .Int64(col.ints[row])
         .Float64 => .Float64(col.floats[row])
-        .Varchar => .Varchar(col.strs[row].clone())
+        .Varchar => {
+            if col.strs.is_empty() {
+                if col.str_views is .Some(sv) {
+                    return .Varchar(sv.get_str(row))
+                }
+            }
+            .Varchar(col.strs[row].clone())
+        }
         .Date => .Date(col.ints[row])
         .Timestamp => .Timestamp(col.ints[row])
         .Blob => .Blob(col.blobs[row].clone())
@@ -266,23 +590,63 @@ pub fn ColumnVector.get_value(col: ColumnVector, row: u64) -> Value {
 /// Materialize rows selected by `sel` into a new compact `ColumnVector`.
 pub fn ColumnVector.take_sel(col: ColumnVector, sel: SelectionVector) -> ColumnVector {
     let n = sel.indices.len()
-    let out = ColumnVector.with_capacity(col.ty, n)
+    if col.is_const {
+        if col.const_val is .Some(cv) {
+            if col.is_compact_const() {
+                return ColumnVector.const_vec(cv, n)
+            }
+            return ColumnVector.constant(cv, n)
+        }
+    }
+    if col.ty is .Varchar && col.strs.is_empty() {
+        if col.str_views is .Some(sv) {
+            return ColumnVector.from_string_views(sv.take_sel(sel.indices.view_of()))
+        }
+    }
+    let idx = sel.indices.view_of()
     if col.validity.all_valid {
         match col.ty {
-            .Null => {}
-            .Bool => { for i in 0..n { out.bools.push(col.bools[sel.indices[i].to_u64()]) } }
-            .Int64 | .Date | .Timestamp => {
-                for i in 0..n { out.ints.push(col.ints[sel.indices[i].to_u64()]) }
+            .Null => return ColumnVector.constant(.Null, n)
+            .Bool => {
+                let out: Vec<u8> = Vec.filled(n, 0u8)
+                let dst = out.slice_mut(0u64, n)
+                let src = col.bools.view_of()
+                for i in 0..n { dst[i] = src[idx[i].to_u64()] }
+                return ColumnVector.from_bool(move out)
             }
-            .Float64 => { for i in 0..n { out.floats.push(col.floats[sel.indices[i].to_u64()]) } }
-            .Varchar => { for i in 0..n { out.strs.push(col.strs[sel.indices[i].to_u64()].clone()) } }
-            .Blob => { for i in 0..n { out.blobs.push(col.blobs[sel.indices[i].to_u64()].clone()) } }
+            .Int64 | .Date | .Timestamp => {
+                let out: Vec<i64> = Vec.filled(n, 0i64)
+                let dst = out.slice_mut(0u64, n)
+                let src = col.ints.view_of()
+                for i in 0..n { dst[i] = src[idx[i].to_u64()] }
+                return ColumnVector { ty: col.ty, len: n, ints: move out }
+            }
+            .Float64 => {
+                let out: Vec<f64> = Vec.filled(n, 0.0)
+                let dst = out.slice_mut(0u64, n)
+                let src = col.floats.view_of()
+                for i in 0..n { dst[i] = src[idx[i].to_u64()] }
+                return ColumnVector.from_f64(move out)
+            }
+            .Varchar => {
+                let out = ColumnVector.with_capacity(.Varchar, n)
+                let src = col.strs.view_of()
+                for i in 0..n { out.strs.push(src[idx[i].to_u64()].clone()) }
+                out.len = n
+                return out
+            }
+            .Blob => {
+                let out = ColumnVector.with_capacity(.Blob, n)
+                let src = col.blobs.view_of()
+                for i in 0..n { out.blobs.push(src[idx[i].to_u64()].clone()) }
+                out.len = n
+                return out
+            }
         }
-        out.len = n
-        return out
     }
+    let out = ColumnVector.with_capacity(col.ty, n)
     for i in 0..n {
-        let r = sel.indices[i].to_u64()
+        let r = idx[i].to_u64()
         out.push_value(col.get_value(r))
     }
     out
@@ -291,20 +655,61 @@ pub fn ColumnVector.take_sel(col: ColumnVector, sel: SelectionVector) -> ColumnV
 /// Slice rows `[start, start + count)` from `col`.
 pub fn ColumnVector.slice_rows(col: ColumnVector, start: u64, count: u64) -> ColumnVector {
     let end = std.num.min(start + count, col.len)
-    let actual = if end > start { end - start } else { 0 }
-    let out = ColumnVector.with_capacity(col.ty, actual)
+    let actual = if end > start { end - start } else { 0u64 }
+    if col.is_const {
+        if col.const_val is .Some(cv) {
+            if col.is_compact_const() {
+                return ColumnVector.const_vec(cv, actual)
+            }
+            return ColumnVector.constant(cv, actual)
+        }
+    }
+    if col.ty is .Varchar && col.strs.is_empty() {
+        if col.str_views is .Some(sv) {
+            return ColumnVector.from_string_views(sv.slice_rows(start, actual))
+        }
+    }
     if col.validity.all_valid {
         match col.ty {
-            .Null => {}
-            .Bool => { for i in start..end { out.bools.push(col.bools[i]) } }
-            .Int64 | .Date | .Timestamp => { for i in start..end { out.ints.push(col.ints[i]) } }
-            .Float64 => { for i in start..end { out.floats.push(col.floats[i]) } }
-            .Varchar => { for i in start..end { out.strs.push(col.strs[i].clone()) } }
-            .Blob => { for i in start..end { out.blobs.push(col.blobs[i].clone()) } }
+            .Null => return ColumnVector.constant(.Null, actual)
+            .Bool => {
+                let out: Vec<u8> = Vec.filled(actual, 0u8)
+                let dst = out.slice_mut(0u64, actual)
+                let src = col.bools.view_of()
+                for i in 0..actual { dst[i] = src[start + i] }
+                return ColumnVector.from_bool(move out)
+            }
+            .Int64 | .Date | .Timestamp => {
+                let out: Vec<i64> = Vec.filled(actual, 0i64)
+                let dst = out.slice_mut(0u64, actual)
+                let src = col.ints.view_of()
+                for i in 0..actual { dst[i] = src[start + i] }
+                return ColumnVector { ty: col.ty, len: actual, ints: move out }
+            }
+            .Float64 => {
+                let out: Vec<f64> = Vec.filled(actual, 0.0)
+                let dst = out.slice_mut(0u64, actual)
+                let src = col.floats.view_of()
+                for i in 0..actual { dst[i] = src[start + i] }
+                return ColumnVector.from_f64(move out)
+            }
+            .Varchar => {
+                let out = ColumnVector.with_capacity(.Varchar, actual)
+                let src = col.strs.view_of()
+                for i in start..end { out.strs.push(src[i].clone()) }
+                out.len = actual
+                return out
+            }
+            .Blob => {
+                let out = ColumnVector.with_capacity(.Blob, actual)
+                let src = col.blobs.view_of()
+                for i in start..end { out.blobs.push(src[i].clone()) }
+                out.len = actual
+                return out
+            }
         }
-        out.len = actual
-        return out
     }
+    let out = ColumnVector.with_capacity(col.ty, actual)
     for i in start..end {
         out.push_value(col.get_value(i))
     }
@@ -313,8 +718,17 @@ pub fn ColumnVector.slice_rows(col: ColumnVector, start: u64, count: u64) -> Col
 
 /// Append all rows of `other` into `col`.
 pub fn ColumnVector.append(mut col: ColumnVector, other: ColumnVector) {
-    if other.len == 0 { return }
-    if col.validity.all_valid && other.validity.all_valid && col.ty == other.ty {
+    if other.len == 0u64 { return }
+    if col.is_compact_const() {
+        col = col.materialize_flat()
+    }
+    col.is_const = false
+    col.const_val = .None
+    col.str_views = .None
+    if !other.is_compact_const()
+        && !(other.ty is .Varchar && other.strs.is_empty() && other.str_views.is_some())
+        && col.validity.all_valid && other.validity.all_valid && col.ty == other.ty
+    {
         match col.ty {
             .Null => {}
             .Bool => { for i in 0..other.len { col.bools.push(other.bools[i]) } }
