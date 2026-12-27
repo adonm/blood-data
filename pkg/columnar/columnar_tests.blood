@@ -170,3 +170,168 @@ test "total ordering casts schema lookup filters and column hashing" {
     hash_column_into(c_f, mut hashes, true)
     assert hashes[0] != h0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mask_to_sel_check(mask: [u64], n: u64, mut out: [u32]) -> u64 {
+    mask_to_sel(mask, n, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sv_char_len_check(col: StringViewCol, mut out: [i64]) {
+    col.char_len_into(mut out)
+}
+
+test "ValidityBitmap word ops, mask_to_sel trailing_zeros, and zero-alloc budget" {
+    let n: u64 = 130u64
+    let a = ValidityBitmap.all_valid_mask()
+    assert a.count_valid(n) == n
+    assert a.any_valid(n)
+    a.set_invalid(0u64, n)
+    a.set_invalid(64u64, n)
+    a.set_invalid(129u64, n)
+    assert !a.is_valid(0u64) && a.is_valid(1u64) && !a.is_valid(64u64) && !a.is_valid(129u64)
+    assert a.count_valid(n) == 127u64
+
+    let b = ValidityBitmap.all_valid_mask()
+    b.set_invalid(1u64, n)
+    b.set_invalid(64u64, n)
+    let ab = a.and(b, n)
+    assert ab.count_valid(n) == 126u64
+    assert !ab.is_valid(0u64) && !ab.is_valid(1u64) && !ab.is_valid(64u64) && !ab.is_valid(129u64)
+
+    let aob = a.or(b, n)
+    assert aob.count_valid(n) == 129u64
+    assert aob.is_valid(0u64) && aob.is_valid(1u64) && !aob.is_valid(64u64)
+
+    let na = a.not(n)
+    assert na.count_valid(n) == 3u64
+    assert na.is_valid(0u64) && na.is_valid(64u64) && na.is_valid(129u64) && !na.is_valid(1u64)
+
+    let anb = a.and_not(b, n)
+    assert anb.count_valid(n) == 1u64
+    assert anb.is_valid(1u64)
+
+    // mask_to_sel with zero heap allocations
+    let mask_words: Vec<u64> = [0b10101u64, 1u64 << 3u64, 1u64 << 1u64]
+    let out_buf: Vec<u32> = Vec.filled(16u64, 0u32)
+    let out_slice = out_buf.slice_mut(0u64, 16u64)
+    let written = zero_alloc_mask_to_sel_check(mask_words.view_of(), n, mut out_slice)
+    assert written == 5u64
+    assert out_buf[0] == 0u32 && out_buf[1] == 2u32 && out_buf[2] == 4u32
+    assert out_buf[3] == 67u32 && out_buf[4] == 129u32
+
+    let sel = mask_to_selection_vector(mask_words.view_of(), n)
+    assert sel.len() == 5u64
+    assert sel.indices[3] == 67u32 && sel.indices[4] == 129u32
+}
+
+test "German StringViewCol inline vs arena, prefix ops, ASCII case, take_sel, and hash" {
+    let col = StringViewCol.with_capacity(6u64)
+    col.push_str("")
+    col.push_str("abc")
+    col.push_str("twelve_chars")
+    col.push_str("item_42_long_suffix_payload")
+    col.push_null()
+    col.push_str("item_99_OTHER_Case")
+
+    assert col.len() == 6u64
+    assert col.views[0].is_inline()
+    assert col.views[1].is_inline()
+    assert col.views[2].is_inline()
+    assert !col.views[3].is_inline()
+    assert !col.views[5].is_inline()
+    assert col.arena.total_bytes == 27u64 + 18u64
+
+    assert col.get_str(0u64) == ""
+    assert col.get_str(1u64) == "abc"
+    assert col.get_str(2u64) == "twelve_chars"
+    assert col.get_str(3u64) == "item_42_long_suffix_payload"
+    assert !col.validity.is_valid(4u64)
+    assert col.get_str(5u64) == "item_99_OTHER_Case"
+
+    // Prefix, suffix, contains, eq, cmp bitmasks
+    let sw = col.starts_with_mask("item_42")
+    let sw_sel = mask_to_selection_vector(sw.view_of(), col.len())
+    assert sw_sel.len() == 1u64 && sw_sel.indices[0] == 3u32
+
+    let ew = col.ends_with_mask("Case")
+    let ew_sel = mask_to_selection_vector(ew.view_of(), col.len())
+    assert ew_sel.len() == 1u64 && ew_sel.indices[0] == 5u32
+
+    let ct = col.contains_mask("long_suffix")
+    let ct_sel = mask_to_selection_vector(ct.view_of(), col.len())
+    assert ct_sel.len() == 1u64 && ct_sel.indices[0] == 3u32
+
+    let eqm = col.eq_const_mask("twelve_chars")
+    let eq_sel = mask_to_selection_vector(eqm.view_of(), col.len())
+    assert eq_sel.len() == 1u64 && eq_sel.indices[0] == 2u32
+
+    let ltm = col.cmp_const_mask("item_50", .Lt)
+    let lt_sel = mask_to_selection_vector(ltm.view_of(), col.len())
+    // "", "abc", "item_42_long_suffix_payload" are < "item_50"
+    assert lt_sel.len() == 3u64
+
+    // Zero-alloc char_len_into
+    let lens: Vec<i64> = Vec.filled(6u64, -1i64)
+    let lslice = lens.slice_mut(0u64, 6u64)
+    zero_alloc_sv_char_len_check(col, mut lslice)
+    assert lens[0] == 0i64 && lens[1] == 3i64 && lens[2] == 12i64 && lens[3] == 27i64 && lens[4] == -1i64 && lens[5] == 18i64
+
+    // ASCII lower / upper
+    let .Some(low) = col.ascii_lower() else { assert false; return }
+    assert low.get_str(5u64) == "item_99_other_case"
+    assert !low.validity.is_valid(4u64)
+    let .Some(up) = col.ascii_upper() else { assert false; return }
+    assert up.get_str(1u64) == "ABC"
+    assert up.get_str(2u64) == "TWELVE_CHARS"
+
+    // take_sel copies only 16B headers
+    let taken = col.take_sel([2u32, 3u32, 4u32])
+    assert taken.len() == 3u64
+    assert taken.get_str(0u64) == "twelve_chars"
+    assert taken.get_str(1u64) == "item_42_long_suffix_payload"
+    assert !taken.validity.is_valid(2u64)
+
+    // Hash parity with flat ColumnVector
+    let flat_strs = col.to_strs()
+    let flat_col = ColumnVector {
+        ty: .Varchar
+        len: 6u64
+        validity: col.validity.to_validity_mask()
+        strs: move flat_strs
+    }
+    let sv_col = ColumnVector.from_string_views(move col)
+    let h_flat: Vec<u64> = []
+    let h_sv: Vec<u64> = []
+    hash_column_into(flat_col, mut h_flat, false)
+    hash_column_into(sv_col, mut h_sv, false)
+    for i in 0u64..6u64 {
+        assert h_flat[i] == h_sv[i]
+    }
+}
+
+test "compact ColumnVector.const_vec avoids 2048-copy expansion and materializes cleanly" {
+    let cv = ColumnVector.const_vec(.Varchar("hello_constant_world"), STANDARD_VECTOR_SIZE)
+    assert cv.len == STANDARD_VECTOR_SIZE
+    assert cv.is_constant()
+    assert cv.is_compact_const()
+    assert cv.strs.is_empty()
+    assert cv.get_value(0u64).key_eq(.Varchar("hello_constant_world"))
+    assert cv.get_value(2047u64).key_eq(.Varchar("hello_constant_world"))
+
+    // take_sel & slice_rows stay compact O(1)
+    let sel = SelectionVector { indices: [5u32, 100u32, 2000u32] }
+    let sub = cv.take_sel(sel)
+    assert sub.len == 3u64 && sub.is_compact_const() && sub.strs.is_empty()
+    assert sub.get_value(2u64).key_eq(.Varchar("hello_constant_world"))
+
+    // materialize_flat produces flat array when needed
+    let flat = sub.materialize_flat()
+    assert flat.strs.len() == 3u64 && flat.strs[1] == "hello_constant_world"
+
+    // Null constant is O(1)
+    let nc = ColumnVector.constant(.Null, STANDARD_VECTOR_SIZE)
+    assert nc.len == STANDARD_VECTOR_SIZE && nc.is_constant()
+    assert nc.get_value(1000u64) is .Null
+    assert nc.validity.count_valid(STANDARD_VECTOR_SIZE) == 0u64
+}
