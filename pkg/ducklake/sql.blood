@@ -1,0 +1,325 @@
+namespace ducklake
+
+/// Target SQL dialect for portable DuckLake metadata catalog queries and DDL.
+@derive(Eq, Show)
+pub enum SqlDialect {
+    Memory
+    Sqlite
+    Postgres
+    DuckDb
+}
+
+/// Typed SQL parameter or result cell value for the uniform `CatalogConn` interface.
+@derive(Eq, Show)
+pub enum SqlVal {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Bool(bool)
+}
+
+pub fn SqlVal.as_str(v: SqlVal) -> str {
+    match v {
+        .Null => ""
+        .Int(x) => "$x"
+        .Real(f) => columnar.format_f64_clean(f)
+        .Text(s) => s.clone()
+        .Bool(b) => if b { "true" } else { "false" }
+    }
+}
+
+pub fn SqlVal.as_opt_str(v: SqlVal) -> Option<str> {
+    match v {
+        .Null => .None
+        _ => .Some(v.as_str())
+    }
+}
+
+pub fn SqlVal.as_i64(v: SqlVal, fallback: i64) -> i64 {
+    match v {
+        .Int(x) => x
+        .Real(f) => f.to_i64()
+        .Bool(b) => if b { 1 } else { 0 }
+        .Text(s) => (try std.num.parse_i64(s.trim())).ok() ?? fallback
+        .Null => fallback
+    }
+}
+
+pub fn SqlVal.as_opt_i64(v: SqlVal) -> Option<i64> {
+    match v {
+        .Null => .None
+        .Int(x) => .Some(x)
+        .Real(f) => .Some(f.to_i64())
+        .Bool(b) => .Some(if b { 1 } else { 0 })
+        .Text(s) => (try std.num.parse_i64(s.trim())).ok()
+    }
+}
+
+pub fn SqlVal.as_bool(v: SqlVal, fallback: bool) -> bool {
+    match v {
+        .Bool(b) => b
+        .Int(x) => x != 0
+        .Text(s) => {
+            let up = to_upper_ascii(s.trim())
+            if up.is_empty() { fallback } else { up == "1" || up == "TRUE" || up == "T" || up == "YES" }
+        }
+        _ => fallback
+    }
+}
+
+/// One row returned by `CatalogConn.query`.
+@derive(Eq, Show)
+pub struct SqlRow {
+    pub cols: Vec<SqlVal>
+}
+
+/// Tabular result returned by `CatalogConn.query`.
+@derive(Eq, Show)
+pub struct SqlRows {
+    pub columns: Vec<str>
+    pub rows: Vec<SqlRow>
+}
+
+/// Execution summary returned by `CatalogConn.exec`.
+@derive(Eq, Show)
+pub struct ExecInfo {
+    pub rows_affected: u64 = 0
+}
+
+/// Dialect properties controlling portable SQL rendering across SQLite, Postgres, DuckDB, and Memory.
+@derive(Eq, Show)
+pub struct DialectInfo {
+    pub dialect: SqlDialect
+    pub supports_on_conflict: bool
+    pub supports_alter_if_not_exists: bool
+    pub uses_dollar_placeholders: bool
+}
+
+pub fn SqlDialect.info(d: SqlDialect) -> DialectInfo {
+    match d {
+        .Sqlite => DialectInfo {
+            dialect: .Sqlite
+            supports_on_conflict: true
+            supports_alter_if_not_exists: false
+            uses_dollar_placeholders: false
+        }
+        .Postgres => DialectInfo {
+            dialect: .Postgres
+            supports_on_conflict: true
+            supports_alter_if_not_exists: true
+            uses_dollar_placeholders: true
+        }
+        .DuckDb => DialectInfo {
+            dialect: .DuckDb
+            supports_on_conflict: true
+            supports_alter_if_not_exists: true
+            uses_dollar_placeholders: false
+        }
+        .Memory => DialectInfo {
+            dialect: .Memory
+            supports_on_conflict: true
+            supports_alter_if_not_exists: true
+            uses_dollar_placeholders: false
+        }
+    }
+}
+
+pub fn sql_quote_ident(ident: str) -> str {
+    let esc = ident.replace("\"", "\"\"")
+    "\"$esc\""
+}
+
+pub fn sql_quote_str(s: str) -> str {
+    let esc = s.replace("'", "''")
+    "'$esc'"
+}
+
+pub fn sql_format_val(d: SqlDialect, v: SqlVal) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(x) => "$x"
+        .Real(f) => columnar.format_f64_clean(f)
+        .Text(s) => sql_quote_str(s)
+        .Bool(b) => match d {
+            .Sqlite => if b { "1" } else { "0" }
+            _ => if b { "TRUE" } else { "FALSE" }
+        }
+    }
+}
+
+pub fn sql_placeholder(d: SqlDialect, one_based_idx: u64) -> str {
+    match d {
+        .Postgres => "$$${one_based_idx}"
+        _ => "?"
+    }
+}
+
+/// Portable snapshot visibility SQL predicate: `begin_snapshot <= S AND (end_snapshot IS NULL OR S < end_snapshot)`.
+pub fn active_at_sql_predicate(snap_id: i64) -> str {
+    "begin_snapshot <= $snap_id AND (end_snapshot IS NULL OR $snap_id < end_snapshot)"
+}
+
+/// Dialect-appropriate column type mapping for official DuckLake metadata DDL.
+pub fn ddl_type(d: SqlDialect, logical: str) -> str {
+    let u = to_upper_ascii(logical.trim())
+    match d {
+        .Sqlite => {
+            if u == "BIGINT" || u == "INTEGER" || u == "BOOLEAN" || u == "TIMESTAMPTZ" {
+                "INTEGER"
+            } else {
+                "TEXT"
+            }
+        }
+        .Postgres => {
+            if u == "TIMESTAMPTZ" { "TIMESTAMPTZ" }
+            else if u == "UUID" { "VARCHAR" }
+            else if u == "BOOLEAN" { "BOOLEAN" }
+            else if u == "BIGINT" { "BIGINT" }
+            else { "VARCHAR" }
+        }
+        .DuckDb | .Memory => {
+            if u == "TIMESTAMPTZ" { "TIMESTAMPTZ" }
+            else if u == "UUID" { "VARCHAR" }
+            else if u == "BOOLEAN" { "BOOLEAN" }
+            else if u == "BIGINT" { "BIGINT" }
+            else { "VARCHAR" }
+        }
+    }
+}
+
+/// Format an upsert into `ducklake_metadata(key, value, scope, scope_id)` for Postgres/DuckDB/SQLite.
+pub fn sql_upsert_metadata(d: SqlDialect, row: MetadataRow) -> str {
+    let k = sql_quote_str(row.key)
+    let v = sql_quote_str(row.value)
+    let sc = match row.scope {
+        .Some(s) => sql_quote_str(s)
+        .None => "NULL"
+    }
+    let sid = match row.scope_id {
+        .Some(id) => "$id"
+        .None => "NULL"
+    }
+    match d {
+        .Sqlite => "INSERT OR REPLACE INTO ducklake_metadata (key, value, scope, scope_id) VALUES ($k, $v, $sc, $sid)"
+        .Postgres | .DuckDb | .Memory =>
+            "INSERT INTO ducklake_metadata (key, value, scope, scope_id) VALUES ($k, $v, $sc, $sid) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, scope = EXCLUDED.scope, scope_id = EXCLUDED.scope_id"
+    }
+}
+
+/// Build a full transactional SQL sync script for PostgreSQL (`app/pg_ducklake.blood`) covering
+/// all official DuckLake v1.0-2.0 metadata tables in one atomic `BEGIN ... COMMIT` batch.
+pub fn build_pg_sync_sql(cat: RelationalCatalog) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BEGIN;\n")
+    for m in cat.metadata {
+        out.push_str(sql_upsert_metadata(.Postgres, m))
+        out.push_str(";\n")
+    }
+    for s in cat.snapshots {
+        out.push_str(
+            "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id, branch_id) VALUES (${s.snapshot_id}, to_timestamp(${s.snapshot_time_us} / 1000000.0), ${s.schema_version}, ${s.next_catalog_id}, ${s.next_file_id}, ${s.branch_id}) ON CONFLICT (snapshot_id) DO NOTHING;\n",
+        )
+    }
+    for sc in cat.snapshot_changes {
+        let auth = match sc.author { .Some(a) => sql_quote_str(a), .None => "NULL" }
+        let msg = match sc.commit_message { .Some(m) => sql_quote_str(m), .None => "NULL" }
+        let ext = match sc.commit_extra_info { .Some(x) => sql_quote_str(x), .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_snapshot_changes (snapshot_id, changes_made, author, commit_message, commit_extra_info, branch_id) VALUES (${sc.snapshot_id}, ${sql_quote_str(sc.changes_made)}, $auth, $msg, $ext, ${sc.branch_id}) ON CONFLICT (snapshot_id) DO UPDATE SET changes_made = EXCLUDED.changes_made;\n",
+        )
+    }
+    for sch in cat.schemas {
+        let es = match sch.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        let ps = match sch.parent_schema_id { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_schema (schema_id, schema_uuid, begin_snapshot, end_snapshot, schema_name, path, path_is_relative, parent_schema_id, branch_id) VALUES (${sch.schema_id}, ${sql_quote_str(sch.schema_uuid)}, ${sch.begin_snapshot}, $es, ${sql_quote_str(sch.schema_name)}, ${sql_quote_str(sch.path)}, ${sql_format_val(.Postgres, .Bool(sch.path_is_relative))}, $ps, ${sch.branch_id}) ON CONFLICT (schema_id) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot, schema_name = EXCLUDED.schema_name;\n",
+        )
+    }
+    for tbl in cat.tables {
+        let es = match tbl.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_table (table_id, table_uuid, begin_snapshot, end_snapshot, schema_id, table_name, path, path_is_relative, branch_id) VALUES (${tbl.table_id}, ${sql_quote_str(tbl.table_uuid)}, ${tbl.begin_snapshot}, $es, ${tbl.schema_id}, ${sql_quote_str(tbl.table_name)}, ${sql_quote_str(tbl.path)}, ${sql_format_val(.Postgres, .Bool(tbl.path_is_relative))}, ${tbl.branch_id}) ON CONFLICT (table_id, begin_snapshot) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot, table_name = EXCLUDED.table_name;\n",
+        )
+    }
+    for vw in cat.views {
+        let es = match vw.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_view (view_id, view_uuid, begin_snapshot, end_snapshot, schema_id, view_name, dialect, sql, column_aliases, branch_id) VALUES (${vw.view_id}, ${sql_quote_str(vw.view_uuid)}, ${vw.begin_snapshot}, $es, ${vw.schema_id}, ${sql_quote_str(vw.view_name)}, ${sql_quote_str(vw.dialect)}, ${sql_quote_str(vw.sql)}, ${sql_quote_str(vw.column_aliases)}, ${vw.branch_id}) ON CONFLICT (view_id, begin_snapshot) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot;\n",
+        )
+    }
+    for col in cat.columns {
+        let es = match col.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        let idf = match col.initial_default { .Some(s) => sql_quote_str(s), .None => "NULL" }
+        let dv = match col.default_value { .Some(s) => sql_quote_str(s), .None => "NULL" }
+        let pc = match col.parent_column { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_column (column_id, begin_snapshot, end_snapshot, table_id, column_order, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column, branch_id) VALUES (${col.column_id}, ${col.begin_snapshot}, $es, ${col.table_id}, ${col.column_order}, ${sql_quote_str(col.column_name)}, ${sql_quote_str(col.column_type)}, $idf, $dv, ${sql_format_val(.Postgres, .Bool(col.nulls_allowed))}, $pc, ${col.branch_id}) ON CONFLICT (column_id, begin_snapshot) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot, column_name = EXCLUDED.column_name, column_type = EXCLUDED.column_type;\n",
+        )
+    }
+    for df in cat.data_files {
+        let es = match df.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        let pid = match df.partition_id { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_data_file (data_file_id, table_id, begin_snapshot, end_snapshot, file_order, path, path_is_relative, file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id, encryption_key, branch_id) VALUES (${df.data_file_id}, ${df.table_id}, ${df.begin_snapshot}, $es, ${df.file_order}, ${sql_quote_str(df.path)}, ${sql_format_val(.Postgres, .Bool(df.path_is_relative))}, ${sql_quote_str(df.file_format)}, ${df.record_count}, ${df.file_size_bytes}, ${df.footer_size}, ${df.row_id_start}, $pid, ${sql_quote_str(df.encryption_key)}, ${df.branch_id}) ON CONFLICT (data_file_id) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot;\n",
+        )
+    }
+    for del in cat.delete_files {
+        let es = match del.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_delete_file (delete_file_id, table_id, begin_snapshot, end_snapshot, data_file_id, path, path_is_relative, format, delete_count, file_size_bytes, footer_size, encryption_key, branch_id) VALUES (${del.delete_file_id}, ${del.table_id}, ${del.begin_snapshot}, $es, ${del.data_file_id}, ${sql_quote_str(del.path)}, ${sql_format_val(.Postgres, .Bool(del.path_is_relative))}, ${sql_quote_str(del.format)}, ${del.delete_count}, ${del.file_size_bytes}, ${del.footer_size}, ${sql_quote_str(del.encryption_key)}, ${del.branch_id}) ON CONFLICT (delete_file_id) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot;\n",
+        )
+    }
+    for fcs in cat.file_column_stats {
+        let mn = match fcs.min_value { .Some(s) => sql_quote_str(s), .None => "NULL" }
+        let mx = match fcs.max_value { .Some(s) => sql_quote_str(s), .None => "NULL" }
+        let cn = match fcs.contains_nan { .Some(b) => sql_format_val(.Postgres, .Bool(b)), .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_file_column_stats (data_file_id, table_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan) VALUES (${fcs.data_file_id}, ${fcs.table_id}, ${fcs.column_id}, ${fcs.column_size_bytes}, ${fcs.value_count}, ${fcs.null_count}, $mn, $mx, $cn) ON CONFLICT (data_file_id, column_id) DO NOTHING;\n",
+        )
+    }
+    for ts in cat.table_stats {
+        out.push_str(
+            "INSERT INTO ducklake_table_stats (table_id, record_count, next_row_id, file_size_bytes) VALUES (${ts.table_id}, ${ts.record_count}, ${ts.next_row_id}, ${ts.file_size_bytes}) ON CONFLICT (table_id) DO UPDATE SET record_count = EXCLUDED.record_count, next_row_id = EXCLUDED.next_row_id, file_size_bytes = EXCLUDED.file_size_bytes;\n",
+        )
+    }
+    for tcs in cat.table_column_stats {
+        let mn = match tcs.min_value { .Some(s) => sql_quote_str(s), .None => "NULL" }
+        let mx = match tcs.max_value { .Some(s) => sql_quote_str(s), .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_table_column_stats (table_id, column_id, contains_null, contains_nan, min_value, max_value) VALUES (${tcs.table_id}, ${tcs.column_id}, ${sql_format_val(.Postgres, .Bool(tcs.contains_null))}, ${sql_format_val(.Postgres, .Bool(tcs.contains_nan))}, $mn, $mx) ON CONFLICT (table_id, column_id) DO UPDATE SET contains_null = EXCLUDED.contains_null, contains_nan = EXCLUDED.contains_nan, min_value = EXCLUDED.min_value, max_value = EXCLUDED.max_value;\n",
+        )
+    }
+    for sv in cat.schema_versions {
+        let tid = match sv.table_id { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id, branch_id) VALUES (${sv.begin_snapshot}, ${sv.schema_version}, $tid, ${sv.branch_id}) ON CONFLICT DO NOTHING;\n",
+        )
+    }
+    for sd in cat.scheduled_deletions {
+        out.push_str(
+            "INSERT INTO ducklake_files_scheduled_for_deletion (data_file_id, path, path_is_relative, schedule_start, file_size_bytes) VALUES (${sd.data_file_id}, ${sql_quote_str(sd.path)}, ${sql_format_val(.Postgres, .Bool(sd.path_is_relative))}, to_timestamp(${sd.schedule_start_us} / 1000000.0), ${sd.file_size_bytes}) ON CONFLICT DO NOTHING;\n",
+        )
+    }
+    for tg in cat.tags {
+        let es = match tg.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value, branch_id) VALUES (${tg.object_id}, ${tg.begin_snapshot}, $es, ${sql_quote_str(tg.key)}, ${sql_quote_str(tg.value)}, ${tg.branch_id}) ON CONFLICT DO NOTHING;\n",
+        )
+    }
+    for ctg in cat.column_tags {
+        let es = match ctg.end_snapshot { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_column_tag (table_id, column_id, begin_snapshot, end_snapshot, key, value, branch_id) VALUES (${ctg.table_id}, ${ctg.column_id}, ${ctg.begin_snapshot}, $es, ${sql_quote_str(ctg.key)}, ${sql_quote_str(ctg.value)}, ${ctg.branch_id}) ON CONFLICT DO NOTHING;\n",
+        )
+    }
+    for br in cat.branches {
+        let pid = match br.parent_id { .Some(v) => "$v", .None => "NULL" }
+        let psnap = match br.parent_branch_snapshot { .Some(v) => "$v", .None => "NULL" }
+        out.push_str(
+            "INSERT INTO ducklake_branch (branch_id, branch_name, parent_id, parent_branch_snapshot) VALUES (${br.branch_id}, ${sql_quote_str(br.branch_name)}, $pid, $psnap) ON CONFLICT (branch_id) DO NOTHING;\n",
+        )
+    }
+    out.push_str("COMMIT;")
+    out.to_str() ?? "COMMIT;"
+}

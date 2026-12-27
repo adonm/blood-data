@@ -1,0 +1,808 @@
+namespace iceberg
+
+// ============================================================================
+// Pure-Blood Local Mock REST Transport for Apache Iceberg Native Catalog Tests
+// Faithful port of DuckDB `test/native_catalog/{catalog_router,catalog_model}`:
+//   - `ICEBERG_TEST_CATALOG_INIT` / `ICEBERG_TEST_CATALOG_REQUEST`
+//   - `POST/DELETE /__test/response`, `POST /__test/fail-commit-response`
+//   - `/v1/config`, namespaces CRUD + properties (422 overlap check)
+//   - tables CRUD + `stage-create` + format-version 2/3 + ETag/304
+//   - commit `requirements` & `updates` validation + atomic multi-table commit
+// Zero `unsafe`, zero FFI, zero sockets!
+// ============================================================================
+
+/// Recursive dynamic JSON AST for lossless Iceberg REST catalog metadata manipulation.
+pub enum RJson {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Arr(Vec<RJson>)
+    Obj(Vec<(str, RJson)>)
+}
+
+priv fn rjson_eq(a: RJson, b: RJson) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => b is .Bool(y) && x == y
+        .Int(x) => b is .Int(y) && x == y
+        .Float(x) => b is .Float(y) && x == y
+        .Str(x) => b is .Str(y) && x == y
+        .Arr(xs) => match b {
+            .Arr(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !rjson_eq(xs[i], ys[i]) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Obj(xs) => match b {
+            .Obj(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if xs[i].0 != ys[i].0 || !rjson_eq(xs[i].1, ys[i].1) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+impl std.Eq for RJson {
+    fn eq(a: Self, b: Self) -> bool { rjson_eq(a, b) }
+}
+
+pub fn RJson.is_null(j: RJson) -> bool {
+    j is .Null
+}
+
+pub fn RJson.is_object(j: RJson) -> bool {
+    j is .Obj(_)
+}
+
+pub fn RJson.as_str(j: RJson) -> Option<str> {
+    match j {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn RJson.as_i64(j: RJson) -> Option<i64> {
+    match j {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn RJson.as_bool(j: RJson) -> Option<bool> {
+    match j {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn RJson.get(j: RJson, key: str) -> Option<RJson> {
+    match j {
+        .Obj(pairs) => {
+            for p in pairs {
+                if p.0 == key { return .Some(p.1.clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn RJson.has(j: RJson, key: str) -> bool {
+    j.get(key).is_some()
+}
+
+pub fn RJson.set(mut j: RJson, key: str, val: RJson) {
+    match j {
+        .Obj(pairs) => {
+            let next: Vec<(str, RJson)> = pairs.clone()
+            let replaced = false
+            for i in 0..next.len() {
+                if next[i].0 == key {
+                    next[i].1 = val.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { next.push((key.clone(), val.clone())) }
+            j = .Obj(move next)
+        }
+        _ => {}
+    }
+}
+
+pub fn RJson.erase(mut j: RJson, key: str) {
+    match j {
+        .Obj(pairs) => {
+            let kept: Vec<(str, RJson)> = []
+            for p in pairs {
+                if p.0 != key { kept.push(p.clone()) }
+            }
+            j = .Obj(move kept)
+        }
+        _ => {}
+    }
+}
+
+priv fn rjson_encode_into(j: RJson, mut out: std.bytes.Bytes) {
+    match j {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .Float(f) => out.push_str(columnar.format_f64_clean(f))
+        .Str(s) => std.json.push_str(mut out, s)
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                rjson_encode_into(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(pairs) => {
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, pairs[i].0)
+                out.push_byte(':')
+                rjson_encode_into(pairs[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn RJson.encode(j: RJson) -> str {
+    let out = std.bytes.Bytes.new()
+    rjson_encode_into(j, mut out)
+    out.to_str() ?? "null"
+}
+
+priv fn parse_rjson_cursor(cur: std.json.Cursor) -> RJson fails { Error } {
+    let k = try { cur.kind()? } catch { e => fail .Metadata { message: e.format() } }
+    match k {
+        .Null => .Null
+        .Bool => .Bool(try { cur.as_bool()? } catch { e => fail .Metadata { message: e.format() } })
+        .Number => {
+            let i_try = try cur.as_i64()
+            if i_try is .Ok(iv) {
+                .Int(iv)
+            } else {
+                let f = try { cur.as_f64()? } catch { e => fail .Metadata { message: e.format() } }
+                .Float(f)
+            }
+        }
+        .Str => .Str(try { cur.as_str()? } catch { e => fail .Metadata { message: e.format() } })
+        .Array => {
+            let items: Vec<RJson> = []
+            let mc = cur
+            loop {
+                let nx = try { mc.next_elem()? } catch { e => fail .Metadata { message: e.format() } }
+                let .Some(el) = nx else { break }
+                items.push(parse_rjson_cursor(el)?)
+            }
+            .Arr(move items)
+        }
+        .Object => {
+            let pairs: Vec<(str, RJson)> = []
+            let mc = cur
+            loop {
+                let nx = try { mc.next_field()? } catch { e => fail .Metadata { message: e.format() } }
+                let .Some(fld) = nx else { break }
+                let fk = try { fld.key_str()? } catch { e => fail .Metadata { message: e.format() } }
+                let parsed_v = parse_rjson_cursor(fld.value)?
+                let replaced = false
+                for i in 0..pairs.len() {
+                    if pairs[i].0 == fk {
+                        pairs[i].1 = parsed_v.clone()
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced { pairs.push((fk, move parsed_v)) }
+            }
+            .Obj(move pairs)
+        }
+    }
+}
+
+pub fn RJson.parse(raw: str) -> RJson fails { Error } {
+    let bs: [u8] = raw
+    let cur = std.json.Cursor.new(bs)
+    parse_rjson_cursor(cur)?
+}
+
+// ============================================================================
+
+priv struct MockErr {
+    code: i32
+    kind: str
+    message: str
+}
+
+priv fn mock_err_reply(code: i32, kind: str, msg: str) -> RestResponse {
+    let body = RJson.Obj([
+        (
+            "error",
+            RJson.Obj([
+                ("message", .Str(msg.clone())),
+                ("type", .Str(kind.clone())),
+                ("code", .Int(code.to_i64())),
+            ]),
+        ),
+    ])
+    RestResponse { status: code, body: body.encode() }
+}
+
+// ============================================================================
+// Schema / Layout / Commit Validation Helpers (faithful to catalog_model.cpp)
+// ============================================================================
+
+priv fn collect_field_ids(ty_j: RJson, mut ids: Set<i64>) {
+    match ty_j {
+        .Obj(_) => {
+            let tname = match ty_j.get("type") { .Some(.Str(s)) => s, _ => "" }
+            if tname == "struct" {
+                if ty_j.get("fields") is .Some(.Arr(fields)) {
+                    for f in fields {
+                        if f.get("id") is .Some(.Int(fid)) { let _ = ids.insert(fid) }
+                        if f.get("type") is .Some(ft) { collect_field_ids(ft, mut ids) }
+                    }
+                }
+            } else if tname == "list" {
+                if ty_j.get("element-id") is .Some(.Int(eid)) { let _ = ids.insert(eid) }
+                if ty_j.get("element") is .Some(et) { collect_field_ids(et, mut ids) }
+            } else if tname == "map" {
+                if ty_j.get("key-id") is .Some(.Int(kid)) { let _ = ids.insert(kid) }
+                if ty_j.get("value-id") is .Some(.Int(vid)) { let _ = ids.insert(vid) }
+                if ty_j.get("key") is .Some(kt) { collect_field_ids(kt, mut ids) }
+                if ty_j.get("value") is .Some(vt) { collect_field_ids(vt, mut ids) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn max_field_id(schema_j: RJson) -> i64 {
+    let ids: Set<i64> = Set.new()
+    collect_field_ids(schema_j, mut ids)
+    let best: i64 = 0
+    for id in ids.items_view() {
+        if id > best { best = id }
+    }
+    best
+}
+
+priv fn max_partition_id(spec_j: RJson) -> i64 {
+    let best: i64 = 999
+    if spec_j.get("fields") is .Some(.Arr(fields)) {
+        for f in fields {
+            if f.get("field-id") is .Some(.Int(fid)) && fid > best { best = fid }
+        }
+    }
+    best
+}
+
+priv fn validate_type_version(ty_j: RJson, version: i64) -> Option<MockErr> {
+    match ty_j {
+        .Str(s) => {
+            let base = s.split("(")[0]
+            if version < 3 && (base == "unknown" || base == "variant" || base == "timestamp_ns"
+                || base == "timestamptz_ns" || base == "geometry" || base == "geography")
+            {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Type $base requires format-version 3" })
+            }
+            .None
+        }
+        .Obj(_) => {
+            let t = match ty_j.get("type") {
+                .Some(.Str(s)) => s
+                _ => return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing type field" })
+            }
+            if t == "struct" {
+                let .Some(.Arr(fields)) = ty_j.get("fields") else {
+                    return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing struct fields" })
+                }
+                for f in fields {
+                    let .Some(ft) = f.get("type") else {
+                        return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing field type" })
+                    }
+                    if validate_type_version(ft, version) is .Some(e) { return .Some(e) }
+                    let has_def = (f.get("initial-default") is .Some(idv) && !idv.is_null())
+                        || (f.get("write-default") is .Some(wdv) && !wdv.is_null())
+                    if version < 3 && has_def {
+                        return .Some(MockErr { code: 400, kind: "ValidationException", message: "Non-null column defaults require format-version 3" })
+                    }
+                    if ft is .Str(fts) && has_def {
+                        let base = fts.split("(")[0]
+                        if base == "unknown" || base == "variant" || base == "geometry" || base == "geography" {
+                            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Non-null defaults are not supported for $base" })
+                        }
+                    }
+                }
+            } else if t == "list" {
+                if ty_j.get("element") is .Some(et) { return validate_type_version(et, version) }
+            } else if t == "map" {
+                if ty_j.get("key") is .Some(kt) {
+                    if validate_type_version(kt, version) is .Some(e) { return .Some(e) }
+                }
+                if ty_j.get("value") is .Some(vt) {
+                    if validate_type_version(vt, version) is .Some(e) { return .Some(e) }
+                }
+            }
+            .None
+        }
+        _ => .Some(MockErr { code: 400, kind: "ValidationException", message: "Invalid Iceberg type" })
+    }
+}
+
+priv fn find_item_by_id(arr_j: RJson, id_key: str, target_id: i64) -> Option<RJson> {
+    if arr_j is .Arr(items) {
+        for it in items {
+            if it.get(id_key) is .Some(.Int(v)) && v == target_id {
+                return .Some(it.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_metadata_obj(meta: RJson) -> Option<MockErr> {
+    let .Some(.Int(ver)) = meta.get("format-version") else {
+        return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing format-version" })
+    }
+    if meta.get("schemas") is .Some(.Arr(schemas)) {
+        for sc in schemas {
+            if validate_type_version(sc, ver) is .Some(e) { return .Some(e) }
+        }
+    }
+    if ver == 3 {
+        match meta.get("next-row-id") {
+            .Some(.Int(nr)) => if nr < 0 {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Row IDs must be nonnegative 64-bit integers" })
+            }
+            _ => return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing next-row-id for format-version 3" })
+        }
+    }
+    let cur_sid = match meta.get("current-schema-id") {
+        .Some(.Int(x)) => x
+        _ => return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing current-schema-id" })
+    }
+    let cur_schema = match meta.get("schemas") {
+        .Some(sa) => match find_item_by_id(sa, "schema-id", cur_sid) {
+            .Some(s) => s
+            .None => return .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown schema-id: $cur_sid" })
+        }
+        .None => return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing schemas" })
+    }
+    let field_ids: Set<i64> = Set.new()
+    collect_field_ids(cur_schema, mut field_ids)
+
+    let layouts: [(str, str, str); 2] = [
+        ("partition-specs", "spec-id", "default-spec-id"),
+        ("sort-orders", "order-id", "default-sort-order-id"),
+    ]
+    for lay in layouts {
+        if meta.get(lay.0) is .Some(arr) && meta.get(lay.2) is .Some(.Int(did)) {
+            let .Some(cur_l) = find_item_by_id(arr, lay.1, did) else {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown ${lay.1}: $did" })
+            }
+            if cur_l.get("fields") is .Some(.Arr(lfields)) {
+                for lf in lfields {
+                    let tr = match lf.get("transform") { .Some(.Str(s)) => s, _ => "" }
+                    if tr != "void" {
+                        if lf.get("source-id") is .Some(.Int(src_id)) && !field_ids.contains(src_id) {
+                            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Current layout references missing schema field" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_ns_arr(val: RJson) -> Result<Vec<str>, MockErr> {
+    let .Arr(items) = val else {
+        return .Err(MockErr { code: 400, kind: "ValidationException", message: "Namespace must be an array of strings" })
+    }
+    let out: Vec<str> = []
+    for it in items {
+        let .Str(s) = it else {
+            return .Err(MockErr { code: 400, kind: "ValidationException", message: "Namespace must contain nonempty strings" })
+        }
+        if s.is_empty() {
+            return .Err(MockErr { code: 400, kind: "ValidationException", message: "Namespace must contain nonempty strings" })
+        }
+        out.push(s.clone())
+    }
+    if out.is_empty() {
+        return .Err(MockErr { code: 400, kind: "ValidationException", message: "Namespace must contain nonempty strings" })
+    }
+    .Ok(move out)
+}
+
+priv fn ns_to_rjson(parts: [str]) -> RJson {
+    let items: Vec<RJson> = Vec.with_capacity(parts.len())
+    for p in parts { items.push(.Str(p.clone())) }
+    .Arr(move items)
+}
+
+priv fn parse_ident_obj(val: RJson) -> Result<(Vec<str>, str), MockErr> {
+    let .Some(.Str(name)) = val.get("name") else {
+        return .Err(MockErr { code: 400, kind: "ValidationException", message: "Table identifier must contain a nonempty name" })
+    }
+    if name.is_empty() {
+        return .Err(MockErr { code: 400, kind: "ValidationException", message: "Table identifier must contain a nonempty name" })
+    }
+    let .Some(ns_j) = val.get("namespace") else {
+        return .Err(MockErr { code: 400, kind: "ValidationException", message: "Missing namespace in table identifier" })
+    }
+    match parse_ns_arr(ns_j) {
+        .Ok(ns) => .Ok((ns, name))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn validate_string_props(val: RJson) -> Result<RJson, MockErr> {
+    let .Obj(pairs) = val else {
+        return .Err(MockErr { code: 400, kind: "ValidationException", message: "Properties must be a JSON object" })
+    }
+    for p in pairs {
+        if !(p.1 is .Str(_)) {
+            return .Err(MockErr { code: 400, kind: "ValidationException", message: "Property values must be strings" })
+        }
+    }
+    .Ok(.Obj(pairs.clone()))
+}
+
+priv fn check_commit_requirement(meta_opt: Option<RJson>, req: RJson) -> Option<MockErr> {
+    let .Some(.Str(kind)) = req.get("type") else {
+        return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing requirement type" })
+    }
+    let valid = if kind == "assert-create" {
+        meta_opt.is_none()
+    } else if kind == "assert-ref-snapshot-id" {
+        match meta_opt {
+            .None => false
+            .Some(meta) => {
+                let ref_name = match req.get("ref") { .Some(.Str(s)) => s, _ => "main" }
+                let req_sid = req.get("snapshot-id") ?? .Null
+                let cur_sid: RJson = match meta.get("refs") {
+                    .Some(refs_j) => match refs_j.get(ref_name) {
+                        .Some(rj) => rj.get("snapshot-id") ?? RJson.Null
+                        .None => RJson.Null
+                    }
+                    .None => RJson.Null
+                }
+                cur_sid == req_sid
+            }
+        }
+    } else if kind == "assert-table-uuid" {
+        meta_opt is .Some(m) && m.get("table-uuid") == req.get("uuid")
+    } else if kind == "assert-current-schema-id" {
+        meta_opt is .Some(m) && m.get("current-schema-id") == req.get("current-schema-id")
+    } else if kind == "assert-last-assigned-field-id" {
+        meta_opt is .Some(m) && m.get("last-column-id") == req.get("last-assigned-field-id")
+    } else if kind == "assert-last-assigned-partition-id" {
+        meta_opt is .Some(m) && m.get("last-partition-id") == req.get("last-assigned-partition-id")
+    } else if kind == "assert-default-spec-id" {
+        meta_opt is .Some(m) && m.get("default-spec-id") == req.get("default-spec-id")
+    } else if kind == "assert-default-sort-order-id" {
+        meta_opt is .Some(m) && m.get("default-sort-order-id") == req.get("default-sort-order-id")
+    } else {
+        return .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown requirement: $kind" })
+    }
+    if !valid {
+        return .Some(MockErr { code: 409, kind: "CommitFailedException", message: "Requirement failed: $kind" })
+    }
+    .None
+}
+
+priv fn apply_commit_update(
+    mut meta: RJson,
+    upd: RJson,
+    mut last_added: Map<str, i64>,
+    mut added_snaps: Vec<i64>,
+    now_ms: i64,
+) -> Option<MockErr> {
+    let .Some(.Str(action)) = upd.get("action") else {
+        return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing update action" })
+    }
+    if action == "assign-uuid" {
+        if upd.get("uuid") != meta.get("table-uuid") {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Cannot replace table UUID" })
+        }
+        return .None
+    }
+    if action == "upgrade-format-version" {
+        let .Some(.Int(ver)) = upd.get("format-version") else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing format-version" })
+        }
+        if ver != 2 && ver != 3 {
+            return .Some(MockErr { code: 501, kind: "UnsupportedOperationException", message: "The mock implements format-version 2 and 3" })
+        }
+        let old_ver = match meta.get("format-version") { .Some(.Int(v)) => v, _ => 2 }
+        if ver < old_ver {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Cannot downgrade a table's format-version" })
+        }
+        if old_ver == 2 && ver == 3 { meta.set("next-row-id", .Int(0)) }
+        meta.set("format-version", .Int(ver))
+        return .None
+    }
+    if action == "set-location" {
+        if upd.get("location") != meta.get("location") {
+            return .Some(MockErr { code: 501, kind: "UnsupportedOperationException", message: "Relocating tables is not implemented" })
+        }
+        return .None
+    }
+    if action == "add-schema" || action == "add-spec" || action == "add-sort-order" {
+        let (arg_k, coll_k, id_k) = if action == "add-schema" { ("schema", "schemas", "schema-id") }
+            else if action == "add-spec" { ("spec", "partition-specs", "spec-id") }
+            else { ("sort-order", "sort-orders", "order-id") }
+        let .Some(item) = upd.get(arg_k) else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing $arg_k in $action" })
+        }
+        let .Some(.Int(ident)) = item.get(id_k) else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing $id_k" })
+        }
+        if ident < 0 {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Invalid metadata ID" })
+        }
+        let arr = match meta.get(coll_k) { .Some(.Arr(xs)) => xs, _ => [] }
+        let found = false
+        for ex in arr {
+            if ex.get(id_k) == .Some(.Int(ident)) {
+                if ex != item {
+                    return .Some(MockErr { code: 400, kind: "ValidationException", message: "Conflicting $id_k" })
+                }
+                found = true
+            }
+        }
+        if !found { arr.push(item.clone()) }
+        meta.set(coll_k, .Arr(move arr))
+        last_added.insert(coll_k, ident)
+        if action == "add-schema" {
+            let cur_lc = match meta.get("last-column-id") { .Some(.Int(v)) => v, _ => 0 }
+            let upd_lc = match upd.get("last-column-id") { .Some(.Int(v)) => v, _ => 0 }
+            let mf = max_field_id(item)
+            let mx = std.num.max(cur_lc, std.num.max(mf, upd_lc))
+            meta.set("last-column-id", .Int(mx))
+        } else if action == "add-spec" {
+            let cur_lp = match meta.get("last-partition-id") { .Some(.Int(v)) => v, _ => 999 }
+            meta.set("last-partition-id", .Int(std.num.max(cur_lp, max_partition_id(item))))
+        }
+        return .None
+    }
+    if action == "set-current-schema" || action == "set-default-spec" || action == "set-default-sort-order" {
+        let (arg_k, coll_k, target_k, id_k) = if action == "set-current-schema" {
+            ("schema-id", "schemas", "current-schema-id", "schema-id")
+        } else if action == "set-default-spec" {
+            ("spec-id", "partition-specs", "default-spec-id", "spec-id")
+        } else {
+            ("sort-order-id", "sort-orders", "default-sort-order-id", "order-id")
+        }
+        let .Some(.Int(raw_id)) = upd.get(arg_k) else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing $arg_k" })
+        }
+        let eff_id = if raw_id == -1 {
+            match last_added.lookup(coll_k) {
+                .Some(lid) => lid
+                .None => return .Some(MockErr { code: 400, kind: "ValidationException", message: "No last added $coll_k in this commit" })
+            }
+        } else {
+            raw_id
+        }
+        let coll = meta.get(coll_k) ?? .Arr([])
+        if find_item_by_id(coll, id_k, eff_id).is_none() {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown $id_k: $eff_id" })
+        }
+        meta.set(target_k, .Int(eff_id))
+        return .None
+    }
+    if action == "set-properties" {
+        let .Some(upds_j) = upd.get("updates") else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing updates in set-properties" })
+        }
+        if upds_j.has("format-version") {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Use upgrade-format-version instead of a property update" })
+        }
+        let .Ok(.Obj(entries)) = validate_string_props(upds_j) else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Property values must be strings" })
+        }
+        let props = meta.get("properties") ?? .Obj([])
+        for e in entries { props.set(e.0, e.1) }
+        meta.set("properties", props)
+        return .None
+    }
+    if action == "remove-properties" {
+        let props = meta.get("properties") ?? .Obj([])
+        if upd.get("removals") is .Some(.Arr(rems)) {
+            for r in rems {
+                if r is .Str(k) { props.erase(k) }
+            }
+        }
+        meta.set("properties", props)
+        return .None
+    }
+    if action == "add-snapshot" {
+        let .Some(snap) = upd.get("snapshot") else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing snapshot" })
+        }
+        let .Some(.Int(sid)) = snap.get("snapshot-id") else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing snapshot-id" })
+        }
+        let snaps = match meta.get("snapshots") { .Some(.Arr(xs)) => xs, _ => [] }
+        for ex in snaps {
+            if ex.get("snapshot-id") == .Some(.Int(sid)) {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot ID already exists" })
+            }
+        }
+        let seq = match snap.get("sequence-number") { .Some(.Int(v)) => v, _ => 0 }
+        let last_seq = match meta.get("last-sequence-number") { .Some(.Int(v)) => v, _ => 0 }
+        if seq <= last_seq {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot sequence number must increase" })
+        }
+        if snap.get("parent-snapshot-id") is .Some(.Int(psid)) {
+            if find_item_by_id(.Arr(snaps.clone()), "snapshot-id", psid).is_none() {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown snapshot-id: $psid" })
+            }
+        }
+        let ver = match meta.get("format-version") { .Some(.Int(v)) => v, _ => 2 }
+        if ver == 3 {
+            let .Some(.Int(first_rid)) = snap.get("first-row-id") else {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing first-row-id for v3 snapshot" })
+            }
+            let .Some(.Int(added_rows)) = snap.get("added-rows") else {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing added-rows for v3 snapshot" })
+            }
+            let next_rid = match meta.get("next-row-id") { .Some(.Int(v)) => v, _ => 0 }
+            if first_rid < 0 || added_rows < 0 {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot row lineage values must be non-negative" })
+            }
+            if first_rid < next_rid {
+                return .Some(MockErr { code: 409, kind: "CommitFailedException", message: "Snapshot row IDs overlap a committed allocation" })
+            }
+            if added_rows > 9223372036854775807i64 - first_rid {
+                return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot row lineage exceeds int64 range" })
+            }
+            meta.set("next-row-id", .Int(first_rid + added_rows))
+        } else if snap.has("first-row-id") || snap.has("added-rows") {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Snapshot row lineage requires format-version 3" })
+        }
+        meta.set("last-sequence-number", .Int(seq))
+        snaps.push(snap)
+        meta.set("snapshots", .Arr(move snaps))
+        added_snaps.push(sid)
+        return .None
+    }
+    if action == "remove-snapshots" {
+        let rem_set: Set<i64> = Set.new()
+        if upd.get("snapshot-ids") is .Some(.Arr(sids)) {
+            for s in sids {
+                if s is .Int(id) { let _ = rem_set.insert(id) }
+            }
+        }
+        let snaps = match meta.get("snapshots") { .Some(.Arr(xs)) => xs, _ => [] }
+        let kept: Vec<RJson> = []
+        let retained: Set<i64> = Set.new()
+        for s in move snaps {
+            let id = match s.get("snapshot-id") { .Some(.Int(v)) => v, _ => -1 }
+            if !rem_set.contains(id) {
+                let _ = retained.insert(id)
+                kept.push(move s)
+            }
+        }
+        meta.set("snapshots", .Arr(move kept))
+        let new_refs: Vec<(str, RJson)> = []
+        if meta.get("refs") is .Some(.Obj(rpairs)) {
+            for rp in rpairs {
+                let rsid = match rp.1.get("snapshot-id") { .Some(.Int(v)) => v, _ => -1 }
+                if retained.contains(rsid) {
+                    new_refs.push(rp.clone())
+                } else if rp.0 == "main" {
+                    meta.erase("current-snapshot-id")
+                }
+            }
+        }
+        meta.set("refs", .Obj(move new_refs))
+        let new_hist: Vec<RJson> = []
+        if meta.get("snapshot-log") is .Some(.Arr(hitems)) {
+            for hi in hitems {
+                let hsid = match hi.get("snapshot-id") { .Some(.Int(v)) => v, _ => -1 }
+                if retained.contains(hsid) {
+                    new_hist.push(hi.clone())
+                } else {
+                    new_hist.clear()
+                }
+            }
+        }
+        meta.set("snapshot-log", .Arr(move new_hist))
+        return .None
+    }
+    if action == "set-snapshot-ref" {
+        let .Some(.Int(sid)) = upd.get("snapshot-id") else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Missing snapshot-id" })
+        }
+        let snaps_j = meta.get("snapshots") ?? .Arr([])
+        let .Some(snap_obj) = find_item_by_id(snaps_j, "snapshot-id", sid) else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown snapshot-id: $sid" })
+        }
+        let rname = match upd.get("ref-name") { .Some(.Str(s)) => s, _ => "" }
+        let rtype = match upd.get("type") { .Some(.Str(s)) => s, _ => "" }
+        if rname != "main" || rtype != "branch" {
+            return .Some(MockErr { code: 501, kind: "UnsupportedOperationException", message: "Only the main branch is implemented" })
+        }
+        let ref_obj = upd.clone()
+        ref_obj.erase("action")
+        ref_obj.erase("ref-name")
+        let refs = meta.get("refs") ?? .Obj([])
+        refs.set("main", ref_obj)
+        meta.set("refs", refs)
+        if meta.get("current-snapshot-id") != .Some(.Int(sid)) {
+            let log_ts = now_ms
+            for asid in added_snaps {
+                if asid == sid {
+                    if snap_obj.get("timestamp-ms") is .Some(.Int(stms)) { log_ts = stms }
+                }
+            }
+            let slog = match meta.get("snapshot-log") { .Some(.Arr(xs)) => xs, _ => [] }
+            slog.push(.Obj([("snapshot-id", .Int(sid)), ("timestamp-ms", .Int(log_ts))]))
+            meta.set("snapshot-log", .Arr(move slog))
+            meta.set("current-snapshot-id", .Int(sid))
+        }
+        return .None
+    }
+    if action == "remove-snapshot-ref" {
+        let rname = match upd.get("ref-name") { .Some(.Str(s)) => s, _ => "" }
+        if rname != "main" {
+            return .Some(MockErr { code: 501, kind: "UnsupportedOperationException", message: "Only the main branch is implemented" })
+        }
+        let refs = meta.get("refs") ?? .Obj([])
+        refs.erase("main")
+        meta.set("refs", refs)
+        meta.erase("current-snapshot-id")
+        return .None
+    }
+    if action == "set-statistics" || action == "set-partition-statistics" {
+        let is_part = action == "set-partition-statistics"
+        let list_k = if is_part { "partition-statistics" } else { "statistics" }
+        let req_k = if is_part { "file-size-in-bytes" } else { "blob-metadata" }
+        let .Some(file_j) = upd.get(list_k) else {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "$action requires $list_k object" })
+        }
+        if !file_j.is_object() || !file_j.has("snapshot-id") || !file_j.has("statistics-path") || !file_j.has(req_k) {
+            return .Some(MockErr { code: 400, kind: "ValidationException", message: "$action requires a file with snapshot-id, statistics-path and $req_k" })
+        }
+        let fsid = match file_j.get("snapshot-id") { .Some(.Int(v)) => v, _ => -1 }
+        let files = match meta.get(list_k) { .Some(.Arr(xs)) => xs, _ => [] }
+        let kept: Vec<RJson> = []
+        for f in move files {
+            if f.get("snapshot-id") != .Some(.Int(fsid)) { kept.push(move f) }
+        }
+        kept.push(file_j)
+        meta.set(list_k, .Arr(move kept))
+        return .None
+    }
+    if action == "remove-statistics" || action == "remove-partition-statistics" {
+        let list_k = if action == "remove-partition-statistics" { "partition-statistics" } else { "statistics" }
+        let fsid = match upd.get("snapshot-id") { .Some(.Int(v)) => v, _ => -1 }
+        let files = match meta.get(list_k) { .Some(.Arr(xs)) => xs, _ => [] }
+        let kept: Vec<RJson> = []
+        for f in move files {
+            if f.get("snapshot-id") != .Some(.Int(fsid)) { kept.push(move f) }
+        }
+        meta.set(list_k, .Arr(move kept))
+        return .None
+    }
+    .Some(MockErr { code: 400, kind: "ValidationException", message: "Unknown update action: $action" })
+}

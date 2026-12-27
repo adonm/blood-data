@@ -1,0 +1,750 @@
+namespace ducklake
+
+// ============================================================================
+// DuckLake Transactional Overlay (`DuckLakeTx`)
+// - Pinned read snapshot (`BEGIN`)
+// - Uncommitted schema/table/view/file/tag mutations isolated inside overlay
+// - Atomic single-snapshot `COMMIT` advancing `snapshot_id` by 1 and recording
+//   `ducklake_snapshot_changes`, `ducklake_schema_versions`, and table stats
+// - Optimistic conflict detection + `max_retry_count` retry/abort semantics
+// - Clean `ROLLBACK` returning staged orphan file URIs for cleanup
+// ============================================================================
+
+/// Staged catalog mutation operation inside a `DuckLakeTx`.
+@derive(Eq, Show)
+pub enum TxOp {
+    CreateSchema { schema_name: str, path: str }
+    DropSchema { schema_name: str }
+    CreateTable { schema_name: str, table_name: str, columns: Vec<(str, str, bool)> }
+    DropTable { schema_name: str, table_name: str }
+    RenameTable { schema_name: str, old_name: str, new_name: str }
+    AddColumn { schema_name: str, table_name: str, col_name: str, col_type: str, default_value: Option<str>, nulls_allowed: bool }
+    DropColumn { schema_name: str, table_name: str, col_name: str }
+    RenameColumn { schema_name: str, table_name: str, old_col: str, new_col: str }
+    AlterColumnType { schema_name: str, table_name: str, col_name: str, new_type: str }
+    CreateView { schema_name: str, view_name: str, sql: str, dialect: str }
+    DropView { schema_name: str, view_name: str }
+    AddDataFile { table_id: i64, path: str, path_is_relative: bool, record_count: i64, file_size_bytes: i64, footer_size: i64, stats: Vec<FileColumnStatsRow> }
+    RemoveDataFile { data_file_id: i64, schedule_deletion: bool }
+    AddDeleteFile { table_id: i64, data_file_id: i64, path: str, path_is_relative: bool, delete_count: i64, file_size_bytes: i64 }
+    SetMetadata { key: str, value: str, scope: Option<str>, scope_id: Option<i64> }
+    SetTag { object_id: i64, key: str, value: str }
+    SetColumnTag { table_id: i64, column_id: i64, key: str, value: str }
+    SetCommitInfo { author: Option<str>, commit_message: Option<str>, extra_info: Option<str> }
+}
+
+/// Active DuckLake transaction owning a pinned read snapshot and isolated mutation overlay.
+@derive(Eq, Show)
+pub struct DuckLakeTx {
+    pub base_snapshot: i64
+    pub branch_id: i64 = 0
+    pub pending_snapshot_id: i64
+    pub base_schema_version: i64
+    pub next_catalog_id: i64
+    pub next_file_id: i64
+    pub aborted: bool = false
+    pub committed: bool = false
+    pub has_schema_change: bool = false
+    pub ops: Vec<TxOp> = []
+    pub change_tokens: Vec<str> = []
+    pub touched_table_ids: Vec<i64> = []
+    pub staged_files: Vec<str> = []
+    pub commit_author: Option<str> = .None
+    pub commit_message: Option<str> = .None
+    pub commit_extra_info: Option<str> = .None
+    pub overlay: RelationalCatalog
+}
+
+/// Result of committing a `DuckLakeTx`.
+@derive(Eq, Show)
+pub struct TxCommitResult {
+    pub new_snapshot_id: i64
+    pub retries_used: u64
+    pub did_write: bool
+    pub changes_made: str
+}
+
+/// Start a new snapshot-pinned transaction against `base`.
+pub fn DuckLakeTx.begin_from_snapshot(base: RelationalCatalog, branch_id: i64) -> DuckLakeTx {
+    let head = base.head_snapshot()
+    DuckLakeTx {
+        base_snapshot: head
+        branch_id
+        pending_snapshot_id: head + 1
+        base_schema_version: base.head_schema_version()
+        next_catalog_id: base.next_catalog_id()
+        next_file_id: base.next_file_id()
+        overlay: base.clone()
+    }
+}
+
+/// Start a new snapshot-pinned transaction against an authoritative `CatalogConn`.
+pub fn DuckLakeTx.begin(conn: CatalogConn, branch_id: i64) -> DuckLakeTx {
+    DuckLakeTx.begin_from_snapshot(conn.snapshot(), branch_id)
+}
+
+/// Return the effective snapshot ID for reads inside this transaction (sees own uncommitted writes).
+pub fn DuckLakeTx.read_snapshot_id(tx: DuckLakeTx) -> i64 {
+    if tx.ops.is_empty() { tx.base_snapshot } else { tx.pending_snapshot_id }
+}
+
+priv fn tx_touch_table(mut tx: DuckLakeTx, table_id: i64) {
+    for tid in tx.touched_table_ids {
+        if tid == table_id { return }
+    }
+    tx.touched_table_ids.push(table_id)
+}
+
+priv fn tx_apply_op_inner(mut tx: DuckLakeTx, op: TxOp, snap_id: i64, now_us: i64) fails { Error } {
+    match op {
+        .CreateSchema { schema_name, path } => {
+            if tx.overlay.find_schema_at(schema_name, snap_id).is_some() {
+                fail .Catalog { message: "Schema with name \"$schema_name\" already exists!" }
+            }
+            let sid = tx.next_catalog_id
+            tx.next_catalog_id += 1
+            let eff_path = if path.is_empty() { "$schema_name/" } else { path.clone() }
+            tx.overlay.schemas.push(SchemaRow {
+                schema_id: sid
+                schema_uuid: make_deterministic_uuid("schema", sid)
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                schema_name: schema_name.clone()
+                path: move eff_path
+                path_is_relative: true
+                branch_id: tx.branch_id
+            })
+            tx.has_schema_change = true
+            tx.change_tokens.push("created_schema:\"$schema_name\"")
+        }
+        .DropSchema { schema_name } => {
+            let .Some(sch) = tx.overlay.find_schema_at(schema_name, snap_id) else {
+                fail .Catalog { message: "Schema with name \"$schema_name\" does not exist!" }
+            }
+            for i in 0..tx.overlay.schemas.len() {
+                if tx.overlay.schemas[i].schema_id == sch.schema_id && tx.overlay.schemas[i].end_snapshot.is_none() {
+                    tx.overlay.schemas[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.has_schema_change = true
+            tx.change_tokens.push("dropped_schema:${sch.schema_id}")
+        }
+        .CreateTable { schema_name, table_name, columns } => {
+            let .Some(sch) = tx.overlay.find_schema_at(schema_name, snap_id) else {
+                fail .Catalog { message: "Schema with name \"$schema_name\" does not exist!" }
+            }
+            if tx.overlay.find_table_at("$schema_name.$table_name", snap_id).is_some() {
+                fail .Catalog { message: "Table with name \"$table_name\" already exists!" }
+            }
+            let tid = tx.next_catalog_id
+            tx.next_catalog_id += 1
+            tx.overlay.tables.push(TableRow {
+                table_id: tid
+                table_uuid: make_deterministic_uuid("table", tid)
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                schema_id: sch.schema_id
+                table_name: table_name.clone()
+                path: "$schema_name/$table_name/"
+                path_is_relative: true
+                branch_id: tx.branch_id
+            })
+            for ci in 0..columns.len() {
+                let cid = tx.next_catalog_id
+                tx.next_catalog_id += 1
+                let cdef = columns[ci]
+                tx.overlay.columns.push(ColumnRow {
+                    column_id: cid
+                    begin_snapshot: snap_id
+                    end_snapshot: .None
+                    table_id: tid
+                    column_order: ci.to_i64()
+                    column_name: cdef.0.clone()
+                    column_type: cdef.1.clone()
+                    nulls_allowed: cdef.2
+                    branch_id: tx.branch_id
+                })
+            }
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tid)
+            tx.change_tokens.push("created_table:\"$schema_name\".\"$table_name\"")
+        }
+        .DropTable { schema_name, table_name } => {
+            let .Some(tbl) = tx.overlay.find_table_at("$schema_name.$table_name", snap_id) else {
+                fail .Catalog { message: "Table with name \"$table_name\" does not exist!" }
+            }
+            for i in 0..tx.overlay.tables.len() {
+                if tx.overlay.tables[i].table_id == tbl.table_id && tx.overlay.tables[i].end_snapshot.is_none() {
+                    tx.overlay.tables[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            for i in 0..tx.overlay.columns.len() {
+                if tx.overlay.columns[i].table_id == tbl.table_id && tx.overlay.columns[i].end_snapshot.is_none() {
+                    tx.overlay.columns[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tbl.table_id)
+            tx.change_tokens.push("dropped_table:${tbl.table_id}")
+        }
+        .RenameTable { schema_name, old_name, new_name } => {
+            let .Some(tbl) = tx.overlay.find_table_at("$schema_name.$old_name", snap_id) else {
+                fail .Catalog { message: "Table with name \"$old_name\" does not exist!" }
+            }
+            if tx.overlay.find_table_at("$schema_name.$new_name", snap_id).is_some() {
+                fail .Catalog { message: "Table with name \"$new_name\" already exists!" }
+            }
+            for i in 0..tx.overlay.tables.len() {
+                if tx.overlay.tables[i].table_id == tbl.table_id && tx.overlay.tables[i].end_snapshot.is_none() {
+                    tx.overlay.tables[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.overlay.tables.push(TableRow {
+                table_id: tbl.table_id
+                table_uuid: tbl.table_uuid.clone()
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                schema_id: tbl.schema_id
+                table_name: new_name.clone()
+                path: tbl.path.clone()
+                path_is_relative: tbl.path_is_relative
+                branch_id: tx.branch_id
+            })
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tbl.table_id)
+            tx.change_tokens.push("altered_table:${tbl.table_id}")
+        }
+        .AddColumn { schema_name, table_name, col_name, col_type, default_value, nulls_allowed } => {
+            let .Some(tbl) = tx.overlay.find_table_at("$schema_name.$table_name", snap_id) else {
+                fail .Catalog { message: "Table with name \"$table_name\" does not exist!" }
+            }
+            let cur_cols = tx.overlay.active_columns_at(tbl.table_id, snap_id)
+            let want_u = to_upper_ascii(col_name)
+            let max_ord: i64 = -1
+            for c in cur_cols {
+                if to_upper_ascii(c.column_name) == want_u {
+                    fail .Catalog { message: "Column with name \"$col_name\" already exists!" }
+                }
+                if c.column_order > max_ord { max_ord = c.column_order }
+            }
+            let cid = tx.next_catalog_id
+            tx.next_catalog_id += 1
+            tx.overlay.columns.push(ColumnRow {
+                column_id: cid
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                table_id: tbl.table_id
+                column_order: max_ord + 1
+                column_name: col_name.clone()
+                column_type: col_type.clone()
+                initial_default: default_value.clone()
+                default_value: default_value.clone()
+                nulls_allowed
+                branch_id: tx.branch_id
+            })
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tbl.table_id)
+            tx.change_tokens.push("altered_table:${tbl.table_id}")
+        }
+        .DropColumn { schema_name, table_name, col_name } => {
+            let .Some(tbl) = tx.overlay.find_table_at("$schema_name.$table_name", snap_id) else {
+                fail .Catalog { message: "Table with name \"$table_name\" does not exist!" }
+            }
+            let want_u = to_upper_ascii(col_name)
+            let found = false
+            for i in 0..tx.overlay.columns.len() {
+                if tx.overlay.columns[i].table_id == tbl.table_id
+                    && tx.overlay.columns[i].end_snapshot.is_none()
+                    && to_upper_ascii(tx.overlay.columns[i].column_name) == want_u
+                {
+                    tx.overlay.columns[i].end_snapshot = .Some(snap_id)
+                    found = true
+                }
+            }
+            if !found {
+                fail .Catalog { message: "Column with name \"$col_name\" does not exist!" }
+            }
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tbl.table_id)
+            tx.change_tokens.push("altered_table:${tbl.table_id}")
+        }
+        .RenameColumn { schema_name, table_name, old_col, new_col } => {
+            let .Some(tbl) = tx.overlay.find_table_at("$schema_name.$table_name", snap_id) else {
+                fail .Catalog { message: "Table with name \"$table_name\" does not exist!" }
+            }
+            let old_u = to_upper_ascii(old_col)
+            let new_u = to_upper_ascii(new_col)
+            let cur_cols = tx.overlay.active_columns_at(tbl.table_id, snap_id)
+            let target_opt: Option<ColumnRow> = .None
+            for c in cur_cols {
+                if to_upper_ascii(c.column_name) == new_u {
+                    fail .Catalog { message: "Column with name \"$new_col\" already exists!" }
+                }
+                if to_upper_ascii(c.column_name) == old_u { target_opt = .Some(c.clone()) }
+            }
+            let .Some(old_c) = move target_opt else {
+                fail .Catalog { message: "Column with name \"$old_col\" does not exist!" }
+            }
+            for i in 0..tx.overlay.columns.len() {
+                if tx.overlay.columns[i].table_id == tbl.table_id
+                    && tx.overlay.columns[i].column_id == old_c.column_id
+                    && tx.overlay.columns[i].end_snapshot.is_none()
+                {
+                    tx.overlay.columns[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.overlay.columns.push(ColumnRow {
+                column_id: old_c.column_id
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                table_id: tbl.table_id
+                column_order: old_c.column_order
+                column_name: new_col.clone()
+                column_type: old_c.column_type.clone()
+                initial_default: old_c.initial_default.clone()
+                default_value: old_c.default_value.clone()
+                nulls_allowed: old_c.nulls_allowed
+                parent_column: old_c.parent_column
+                branch_id: tx.branch_id
+            })
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tbl.table_id)
+            tx.change_tokens.push("altered_table:${tbl.table_id}")
+        }
+        .AlterColumnType { schema_name, table_name, col_name, new_type } => {
+            let .Some(tbl) = tx.overlay.find_table_at("$schema_name.$table_name", snap_id) else {
+                fail .Catalog { message: "Table with name \"$table_name\" does not exist!" }
+            }
+            let want_u = to_upper_ascii(col_name)
+            let cur_cols = tx.overlay.active_columns_at(tbl.table_id, snap_id)
+            let target_opt: Option<ColumnRow> = for c in cur_cols {
+                if to_upper_ascii(c.column_name) == want_u { break .Some(c.clone()) }
+            } else { .None }
+            let .Some(old_c) = move target_opt else {
+                fail .Catalog { message: "Column with name \"$col_name\" does not exist!" }
+            }
+            for i in 0..tx.overlay.columns.len() {
+                if tx.overlay.columns[i].table_id == tbl.table_id
+                    && tx.overlay.columns[i].column_id == old_c.column_id
+                    && tx.overlay.columns[i].end_snapshot.is_none()
+                {
+                    tx.overlay.columns[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.overlay.columns.push(ColumnRow {
+                column_id: old_c.column_id
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                table_id: tbl.table_id
+                column_order: old_c.column_order
+                column_name: old_c.column_name.clone()
+                column_type: new_type.clone()
+                initial_default: old_c.initial_default.clone()
+                default_value: old_c.default_value.clone()
+                nulls_allowed: old_c.nulls_allowed
+                parent_column: old_c.parent_column
+                branch_id: tx.branch_id
+            })
+            tx.has_schema_change = true
+            tx_touch_table(mut tx, tbl.table_id)
+            tx.change_tokens.push("altered_table:${tbl.table_id}")
+        }
+        .CreateView { schema_name, view_name, sql, dialect } => {
+            let .Some(sch) = tx.overlay.find_schema_at(schema_name, snap_id) else {
+                fail .Catalog { message: "Schema with name \"$schema_name\" does not exist!" }
+            }
+            let vid = tx.next_catalog_id
+            tx.next_catalog_id += 1
+            tx.overlay.views.push(ViewRow {
+                view_id: vid
+                view_uuid: make_deterministic_uuid("view", vid)
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                schema_id: sch.schema_id
+                view_name: view_name.clone()
+                dialect: dialect.clone()
+                sql: sql.clone()
+                branch_id: tx.branch_id
+            })
+            tx.has_schema_change = true
+            tx.change_tokens.push("created_view:\"$schema_name\".\"$view_name\"")
+        }
+        .DropView { schema_name, view_name } => {
+            let want_u = to_upper_ascii(view_name)
+            let found_id: Option<i64> = .None
+            for i in 0..tx.overlay.views.len() {
+                if tx.overlay.views[i].end_snapshot.is_none()
+                    && to_upper_ascii(tx.overlay.views[i].view_name) == want_u
+                    && to_upper_ascii(tx.overlay.schema_name_for_id(tx.overlay.views[i].schema_id, snap_id)) == to_upper_ascii(schema_name)
+                {
+                    tx.overlay.views[i].end_snapshot = .Some(snap_id)
+                    found_id = .Some(tx.overlay.views[i].view_id)
+                }
+            }
+            let .Some(vid) = found_id else {
+                fail .Catalog { message: "View with name \"$view_name\" does not exist!" }
+            }
+            tx.has_schema_change = true
+            tx.change_tokens.push("dropped_view:$vid")
+        }
+        .AddDataFile { table_id, path, path_is_relative, record_count, file_size_bytes, footer_size, stats } => {
+            let fid = tx.next_file_id
+            tx.next_file_id += 1
+            let row_start: i64 = 0
+            for ts in tx.overlay.table_stats {
+                if ts.table_id == table_id { row_start = ts.next_row_id }
+            }
+            tx.overlay.data_files.push(DataFileRow {
+                data_file_id: fid
+                table_id
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                path: path.clone()
+                path_is_relative
+                record_count
+                file_size_bytes
+                footer_size
+                row_id_start: row_start
+                branch_id: tx.branch_id
+            })
+            for st in stats {
+                let row = st.clone()
+                row.data_file_id = fid
+                row.table_id = table_id
+                tx.overlay.file_column_stats.push(move row)
+            }
+            tx.staged_files.push(path.clone())
+            tx_touch_table(mut tx, table_id)
+            tx.overlay.recompute_table_stats(table_id, snap_id)
+            tx.change_tokens.push("inserted_into_table:$table_id")
+        }
+        .RemoveDataFile { data_file_id, schedule_deletion } => {
+            let found_tbl: Option<i64> = .None
+            for i in 0..tx.overlay.data_files.len() {
+                if tx.overlay.data_files[i].data_file_id == data_file_id && tx.overlay.data_files[i].end_snapshot.is_none() {
+                    tx.overlay.data_files[i].end_snapshot = .Some(snap_id)
+                    found_tbl = .Some(tx.overlay.data_files[i].table_id)
+                    if schedule_deletion {
+                        tx.overlay.scheduled_deletions.push(ScheduledDeletionRow {
+                            data_file_id
+                            path: tx.overlay.data_files[i].path.clone()
+                            path_is_relative: tx.overlay.data_files[i].path_is_relative
+                            schedule_start_us: now_us
+                            file_size_bytes: tx.overlay.data_files[i].file_size_bytes
+                        })
+                    }
+                }
+            }
+            if found_tbl is .Some(tid) {
+                tx_touch_table(mut tx, tid)
+                tx.overlay.recompute_table_stats(tid, snap_id)
+                tx.change_tokens.push("compacted_table:$tid")
+            }
+        }
+        .AddDeleteFile { table_id, data_file_id, path, path_is_relative, delete_count, file_size_bytes } => {
+            let did = tx.next_file_id
+            tx.next_file_id += 1
+            tx.overlay.delete_files.push(DeleteFileRow {
+                delete_file_id: did
+                table_id
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                data_file_id
+                path: path.clone()
+                path_is_relative
+                delete_count
+                file_size_bytes
+                branch_id: tx.branch_id
+            })
+            tx.staged_files.push(path.clone())
+            tx_touch_table(mut tx, table_id)
+            tx.overlay.recompute_table_stats(table_id, snap_id)
+            tx.change_tokens.push("deleted_from_table:$table_id")
+        }
+        .SetMetadata { key, value, scope, scope_id } => {
+            let updated: Vec<MetadataRow> = []
+            let replaced = false
+            for m in tx.overlay.metadata {
+                if m.key == key && m.scope == scope && m.scope_id == scope_id {
+                    updated.push(MetadataRow { key: key.clone(), value: value.clone(), scope: scope.clone(), scope_id })
+                    replaced = true
+                } else {
+                    updated.push(m.clone())
+                }
+            }
+            if !replaced {
+                updated.push(MetadataRow { key: key.clone(), value: value.clone(), scope: scope.clone(), scope_id })
+            }
+            tx.overlay.metadata = move updated
+        }
+        .SetTag { object_id, key, value } => {
+            for i in 0..tx.overlay.tags.len() {
+                if tx.overlay.tags[i].object_id == object_id && tx.overlay.tags[i].key == key && tx.overlay.tags[i].end_snapshot.is_none() {
+                    tx.overlay.tags[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.overlay.tags.push(TagRow {
+                object_id
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                key: key.clone()
+                value: value.clone()
+                branch_id: tx.branch_id
+            })
+        }
+        .SetColumnTag { table_id, column_id, key, value } => {
+            for i in 0..tx.overlay.column_tags.len() {
+                if tx.overlay.column_tags[i].table_id == table_id
+                    && tx.overlay.column_tags[i].column_id == column_id
+                    && tx.overlay.column_tags[i].key == key
+                    && tx.overlay.column_tags[i].end_snapshot.is_none()
+                {
+                    tx.overlay.column_tags[i].end_snapshot = .Some(snap_id)
+                }
+            }
+            tx.overlay.column_tags.push(ColumnTagRow {
+                table_id
+                column_id
+                begin_snapshot: snap_id
+                end_snapshot: .None
+                key: key.clone()
+                value: value.clone()
+                branch_id: tx.branch_id
+            })
+        }
+        .SetCommitInfo { author, commit_message, extra_info } => {
+            tx.commit_author = author.clone()
+            tx.commit_message = commit_message.clone()
+            tx.commit_extra_info = extra_info.clone()
+        }
+    }
+}
+
+/// Apply a single mutation inside the transaction overlay. On failure, poisons `tx.aborted = true`
+/// so subsequent statements and `COMMIT` reject cleanly until `ROLLBACK`.
+pub fn DuckLakeTx.apply(mut tx: DuckLakeTx, op: TxOp, now_us: i64) fails { Error } {
+    if tx.aborted {
+        fail .Catalog { message: "TransactionContext Error: Current transaction is aborted (please ROLLBACK)" }
+    }
+    if tx.committed {
+        fail .Catalog { message: "TransactionContext Error: Transaction is already committed" }
+    }
+    let res = try tx_apply_op_inner(mut tx, op.clone(), tx.pending_snapshot_id, now_us)
+    if res is .Err(e) {
+        tx.aborted = true
+        fail e
+    }
+    tx.ops.push(op.clone())
+}
+
+/// Check whether concurrent commits between `base_snapshot` and `latest` conflict with `ops`.
+priv fn detect_commit_conflict(
+    latest: RelationalCatalog,
+    base_snapshot: i64,
+    ops: [TxOp],
+) -> Option<str> {
+    let head = latest.head_snapshot()
+    if head <= base_snapshot { return .None }
+
+    // Collect schemas/tables/files modified concurrently after `base_snapshot`
+    let concurrent_schema_names: Set<str> = Set.new()
+    let concurrent_table_names: Set<str> = Set.new()
+    let concurrent_altered_tids: Set<i64> = Set.new()
+    let concurrent_deleted_fids: Set<i64> = Set.new()
+    for s in latest.schemas {
+        if s.begin_snapshot > base_snapshot || (s.end_snapshot is .Some(es) && es > base_snapshot) {
+            let _ = concurrent_schema_names.insert(to_upper_ascii(s.schema_name))
+        }
+    }
+    for t in latest.tables {
+        if t.begin_snapshot > base_snapshot || (t.end_snapshot is .Some(es) && es > base_snapshot) {
+            let sn = latest.schema_name_for_id(t.schema_id, head)
+            let _ = concurrent_table_names.insert("${to_upper_ascii(sn)}.${to_upper_ascii(t.table_name)}")
+            let _ = concurrent_altered_tids.insert(t.table_id)
+        }
+    }
+    for c in latest.columns {
+        if c.begin_snapshot > base_snapshot || (c.end_snapshot is .Some(es) && es > base_snapshot) {
+            let _ = concurrent_altered_tids.insert(c.table_id)
+        }
+    }
+    for dl in latest.delete_files {
+        if dl.begin_snapshot > base_snapshot {
+            let _ = concurrent_deleted_fids.insert(dl.data_file_id)
+        }
+    }
+
+    for op in ops {
+        match op {
+            .CreateSchema { schema_name, .. } => {
+                if concurrent_schema_names.contains(to_upper_ascii(schema_name)) {
+                    return .Some("Transaction conflict - schema \"$schema_name\" was concurrently created or modified")
+                }
+            }
+            .CreateTable { schema_name, table_name, .. } => {
+                let k = "${to_upper_ascii(schema_name)}.${to_upper_ascii(table_name)}"
+                if concurrent_table_names.contains(k) {
+                    return .Some("Transaction conflict - table \"$table_name\" was concurrently created or dropped")
+                }
+            }
+            .DropTable { schema_name, table_name } | .RenameTable { schema_name, old_name: table_name, .. } => {
+                let k = "${to_upper_ascii(schema_name)}.${to_upper_ascii(table_name)}"
+                if concurrent_table_names.contains(k) {
+                    return .Some("Transaction conflict - table \"$table_name\" was concurrently altered or dropped")
+                }
+            }
+            .AddColumn { schema_name, table_name, .. }
+            | .DropColumn { schema_name, table_name, .. }
+            | .RenameColumn { schema_name, table_name, .. }
+            | .AlterColumnType { schema_name, table_name, .. } => {
+                if latest.find_table_at("$schema_name.$table_name", head) is .Some(t) {
+                    if concurrent_altered_tids.contains(t.table_id) {
+                        return .Some("Transaction conflict - schema of table \"$table_name\" was concurrently altered")
+                    }
+                } else {
+                    return .Some("Transaction conflict - table \"$table_name\" was concurrently dropped")
+                }
+            }
+            .AddDataFile { table_id, .. } => {
+                // Concurrent appends to the same table are conflict-safe unless the table schema was altered or dropped!
+                if concurrent_altered_tids.contains(table_id) {
+                    return .Some("Transaction conflict - table $table_id was concurrently altered or dropped")
+                }
+            }
+            .AddDeleteFile { data_file_id, table_id, .. } => {
+                if concurrent_altered_tids.contains(table_id) || concurrent_deleted_fids.contains(data_file_id) {
+                    return .Some("Transaction conflict - concurrent delete or schema change on file $data_file_id")
+                }
+            }
+            .RemoveDataFile { data_file_id, .. } => {
+                if concurrent_deleted_fids.contains(data_file_id) {
+                    return .Some("Transaction conflict - file $data_file_id was concurrently modified")
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Atomically commit `tx` to `conn` as a SINGLE new DuckLake snapshot, with optimistic conflict
+/// detection and bounded retry (`max_retry_count`) for conflict-safe concurrent appends.
+pub fn DuckLakeTx.commit(
+    mut tx: DuckLakeTx,
+    mut conn: CatalogConn,
+    max_retry_count: u64,
+    now_us: i64,
+) -> TxCommitResult needs { std.sys.Fs } fails { Error } {
+    if tx.aborted {
+        fail .Catalog { message: "TransactionContext Error: Current transaction is aborted (please ROLLBACK)" }
+    }
+    if tx.committed {
+        fail .Catalog { message: "TransactionContext Error: Transaction is already committed" }
+    }
+    if tx.ops.is_empty() {
+        tx.committed = true
+        return TxCommitResult {
+            new_snapshot_id: tx.base_snapshot
+            retries_used: 0
+            did_write: false
+            changes_made: ""
+        }
+    }
+
+    let attempt: u64 = 0
+    loop {
+        let latest = conn.reload_snapshot()?
+        let latest_head = latest.head_snapshot()
+        if latest_head > tx.base_snapshot {
+            if detect_commit_conflict(latest, tx.base_snapshot, tx.ops.view_of()) is .Some(msg) {
+                tx.aborted = true
+                fail .Catalog { message: "TransactionContext Error: $msg" }
+            }
+            if attempt >= max_retry_count {
+                tx.aborted = true
+                fail .Catalog {
+                    message: "TransactionContext Error: Transaction conflict - exceeded max_retry_count ($max_retry_count)"
+                }
+            }
+            // Rebase conflict-safe operations cleanly onto `latest` and allocate a single new snapshot
+            let rebased = DuckLakeTx.begin_from_snapshot(latest, tx.branch_id)
+            rebased.commit_author = tx.commit_author.clone()
+            rebased.commit_message = tx.commit_message.clone()
+            rebased.commit_extra_info = tx.commit_extra_info.clone()
+            for op in tx.ops {
+                tx_apply_op_inner(mut rebased, op.clone(), rebased.pending_snapshot_id, now_us)?
+            }
+            rebased.ops = tx.ops.clone()
+            tx = move rebased
+            attempt += 1
+        }
+
+        let new_snap_id = tx.pending_snapshot_id
+        let new_sv = if tx.has_schema_change { tx.base_schema_version + 1 } else { tx.base_schema_version }
+        let changes_str = std.text.join(tx.change_tokens, ",")
+
+        tx.overlay.snapshots.push(SnapshotRow {
+            snapshot_id: new_snap_id
+            snapshot_time_us: now_us
+            schema_version: new_sv
+            next_catalog_id: tx.next_catalog_id
+            next_file_id: tx.next_file_id
+            branch_id: tx.branch_id
+        })
+        tx.overlay.snapshot_changes.push(SnapshotChangesRow {
+            snapshot_id: new_snap_id
+            changes_made: changes_str.clone()
+            author: tx.commit_author.clone()
+            commit_message: tx.commit_message.clone()
+            commit_extra_info: tx.commit_extra_info.clone()
+            branch_id: tx.branch_id
+        })
+        if tx.has_schema_change {
+            let tid_opt: Option<i64> = if tx.touched_table_ids.len() == 1 {
+                .Some(tx.touched_table_ids[0])
+            } else {
+                .None
+            }
+            tx.overlay.schema_versions.push(SchemaVersionRow {
+                begin_snapshot: new_snap_id
+                schema_version: new_sv
+                table_id: tid_opt
+                branch_id: tx.branch_id
+            })
+        }
+        for tid in tx.touched_table_ids {
+            tx.overlay.recompute_table_stats(tid, new_snap_id)
+        }
+
+        let save_res = try conn.save_snapshot(tx.overlay.clone())
+        match save_res {
+            .Ok(_) => {
+                tx.committed = true
+                return TxCommitResult {
+                    new_snapshot_id: new_snap_id
+                    retries_used: attempt
+                    did_write: true
+                    changes_made: move changes_str
+                }
+            }
+            .Err(e) => {
+                if attempt >= max_retry_count {
+                    tx.aborted = true
+                    fail e
+                }
+                attempt += 1
+            }
+        }
+    }
+}
+
+/// Roll back `tx`, discarding all uncommitted catalog overlay mutations and returning staged file
+/// paths written during the transaction so the caller can delete them cleanly.
+pub fn DuckLakeTx.rollback(mut tx: DuckLakeTx) -> Vec<str> {
+    let orphans = tx.staged_files.clone()
+    tx.ops.clear()
+    tx.change_tokens.clear()
+    tx.staged_files.clear()
+    tx.aborted = true
+    orphans
+}

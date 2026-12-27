@@ -1,0 +1,523 @@
+namespace iceberg
+
+// ============================================================================
+// Pure-Blood Apache Iceberg Native REST Catalog Client (`IcebergRestCatalog`)
+// Orchestrates `/v1/config` handshake, prefix/separator/override resolution,
+// ETag/304 metadata caching, namespace & table CRUD, staged create, atomic
+// single-table & multi-table commit, credential vending, and HTTP request logs.
+// ============================================================================
+
+/// High-level pure-Blood Iceberg REST catalog client backed by `MockRestCatalog` (in-process)
+/// or external REST transport.
+pub struct IcebergRestCatalog {
+    pub config: RestCatalogConfig
+    pub etag_cache: Map<str, EtagCacheEntry> = Map.new()
+    pub http_logs: Vec<RestHttpLogEntry> = []
+}
+
+/// Extract a human-readable error message from a REST error response envelope.
+priv fn rest_error_message(resp: RestResponse, ctx: str) -> str {
+    if (try RJson.parse(resp.body)).ok() is .Some(j) {
+        if j.get("error") is .Some(err_j) {
+            let etype = match err_j.get("type") { .Some(.Str(s)) => s, _ => "RestCatalogError" }
+            let emsg = match err_j.get("message") { .Some(.Str(s)) => s, _ => resp.body.clone() }
+            return "Iceberg REST $ctx failed (HTTP ${resp.status} $etype): $emsg"
+        }
+    }
+    "Iceberg REST $ctx failed (HTTP ${resp.status}): ${resp.body}"
+}
+
+priv fn parse_load_table_response_json(body: str, req_url: str, etag: Option<str>) -> LoadTableResponse fails { Error } {
+    let j = RJson.parse(body)?
+    let mloc = match j.get("metadata-location") { .Some(.Str(s)) => s, _ => "" }
+    let meta_json = match j.get("metadata") {
+        .Some(mj) => mj.encode()
+        .None => "{}"
+    }
+    let cfg_map: Map<str, str> = Map.new()
+    if j.get("config") is .Some(.Obj(cpairs)) {
+        for p in cpairs {
+            if p.1 is .Str(vs) { cfg_map.insert(p.0.clone(), vs.clone()) }
+        }
+    }
+    let creds: Vec<StorageCredential> = []
+    if j.get("storage-credentials") is .Some(.Arr(citems)) {
+        for ci in citems {
+            let pfx = match ci.get("prefix") { .Some(.Str(s)) => s, _ => "" }
+            let cmap: Map<str, str> = Map.new()
+            if ci.get("config") is .Some(.Obj(kpairs)) {
+                for kp in kpairs {
+                    if kp.1 is .Str(vs) { cmap.insert(kp.0.clone(), vs.clone()) }
+                }
+            }
+            creds.push(StorageCredential { prefix: move pfx, config: move cmap })
+        }
+    }
+    LoadTableResponse {
+        metadata_location: move mloc
+        metadata_json: move meta_json
+        config: move cfg_map
+        storage_credentials: move creds
+        etag: etag.clone()
+        request_url: req_url.clone()
+    }
+}
+
+/// Dispatch one request from `client` through `mock`, recording a structured `RestHttpLogEntry`.
+pub fn IcebergRestCatalog.send_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    method: str,
+    path: str,
+    body: str,
+    is_table_endpoint: bool,
+    if_none_match: Option<str>,
+) -> RestResponse fails { Error } {
+    let url = client.config.full_url(path)
+    if !mock.accepts_origin(url) {
+        let (orig, _) = split_http_origin_and_base_path(url)
+        fail .Metadata { message: "Native Iceberg test catalog only accepts registered origins, got '$orig'" }
+    }
+    let req_hdrs = client.config.build_headers(is_table_endpoint, if_none_match)
+    let resp = mock.request(method, path, body, req_hdrs)
+    client.http_logs.push(RestHttpLogEntry {
+        method: rest_to_upper(method)
+        url
+        request_headers: move req_hdrs
+        status: resp.status
+        response_headers: resp.headers.clone()
+    })
+    if resp.disconnect {
+        fail .Metadata { message: "HTTP Error: Connection reset by peer during Iceberg REST request" }
+    }
+    resp
+}
+
+/// Perform `GET /v1/config` handshake against `mock`, apply `defaults`/`overrides` with exact
+/// precedence, and validate `default_schema` if configured.
+pub fn IcebergRestCatalog.attach_mock(
+    cfg: RestCatalogConfig,
+    mut mock: MockRestCatalog,
+) -> IcebergRestCatalog fails { Error } {
+    let client = IcebergRestCatalog { config: cfg.clone() }
+    let (_, base_p) = split_http_origin_and_base_path(client.config.uri)
+    let cfg_path = if client.config.warehouse.is_empty() {
+        "${base_p}/v1/config"
+    } else {
+        "${base_p}/v1/config?warehouse=${url_encode_component(client.config.warehouse, false)}"
+    }
+    let resp = client.send_mock(mut mock, "GET", cfg_path, "", false, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "GET /v1/config") }
+    }
+    if (try RJson.parse(resp.body)).ok() is .Some(j) {
+        let defs: Map<str, str> = Map.new()
+        let ovrs: Map<str, str> = Map.new()
+        let eps: Vec<str> = []
+        if j.get("defaults") is .Some(.Obj(dp)) {
+            for p in dp {
+                if p.1 is .Str(s) { defs.insert(p.0.clone(), s.clone()) }
+            }
+        }
+        if j.get("overrides") is .Some(.Obj(op)) {
+            for p in op {
+                if p.1 is .Str(s) { ovrs.insert(p.0.clone(), s.clone()) }
+            }
+        }
+        if j.get("endpoints") is .Some(.Arr(ea)) {
+            for e in ea {
+                if e is .Str(s) { eps.push(s.clone()) }
+            }
+        }
+        apply_server_config_map(mut client.config, defs, ovrs, eps)
+    }
+
+    // If `default_schema` is configured (via ATTACH or /v1/config), probe its namespace endpoint
+    // exactly as DuckDB's `IcebergCatalog::Initialize` does!
+    if !client.config.default_schema.trim().is_empty() {
+        let ds_parts = client.config.default_schema.split(".")
+        let enc_ns = encode_rest_namespace(ds_parts.view_of(), client.config.namespace_separator)
+        let ns_path = client.config.api_path("/namespaces/$enc_ns")
+        let ns_resp = client.send_mock(mut mock, "GET", ns_path, "", false, .None)?
+        if ns_resp.status == 404 {
+            fail .Metadata { message: "Catalog Error: Default schema '${client.config.default_schema}' does not exist" }
+        }
+        if ns_resp.status < 200 || ns_resp.status >= 300 {
+            fail .Metadata { message: rest_error_message(ns_resp, "GET default_schema") }
+        }
+    }
+    client
+}
+
+/// List namespaces (optionally under `parent`).
+pub fn IcebergRestCatalog.list_namespaces_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    parent: [str],
+) -> Vec<Vec<str>> fails { Error } {
+    let base_path = client.config.api_path("/namespaces")
+    let full_p = if parent.is_empty() {
+        base_path
+    } else {
+        let p_enc = encode_rest_namespace(parent, client.config.namespace_separator)
+        "$base_path?parent=$p_enc"
+    }
+    let resp = client.send_mock(mut mock, "GET", full_p, "", false, .None)?
+    if resp.status != 200 {
+        fail .Metadata { message: rest_error_message(resp, "list_namespaces") }
+    }
+    let j = RJson.parse(resp.body)?
+    let out: Vec<Vec<str>> = []
+    if j.get("namespaces") is .Some(.Arr(items)) {
+        for it in items {
+            if it is .Arr(parts) {
+                let ns: Vec<str> = []
+                for p in parts {
+                    if p is .Str(s) { ns.push(s.clone()) }
+                }
+                if !ns.is_empty() { out.push(move ns) }
+            }
+        }
+    }
+    out
+}
+
+/// Create a namespace (with optional properties).
+pub fn IcebergRestCatalog.create_namespace_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+    properties: Map<str, str>,
+) fails { Error } {
+    let path = client.config.api_path("/namespaces")
+    let ns_items: Vec<RJson> = Vec.with_capacity(ns.len())
+    for p in ns { ns_items.push(.Str(p.clone())) }
+    let ppairs: Vec<(str, RJson)> = []
+    for k in properties.keys_view() {
+        if properties.lookup(k) is .Some(v) { ppairs.push((k.clone(), .Str(v))) }
+    }
+    let body = RJson.Obj([("namespace", .Arr(move ns_items)), ("properties", .Obj(move ppairs))]).encode()
+    let resp = client.send_mock(mut mock, "POST", path, body, false, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "create_namespace") }
+    }
+}
+
+/// Drop an empty namespace.
+pub fn IcebergRestCatalog.drop_namespace_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+) fails { Error } {
+    let enc_ns = encode_rest_namespace(ns, client.config.namespace_separator)
+    let path = client.config.api_path("/namespaces/$enc_ns")
+    let resp = client.send_mock(mut mock, "DELETE", path, "", false, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "drop_namespace") }
+    }
+}
+
+/// List tables in a namespace.
+pub fn IcebergRestCatalog.list_tables_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+) -> Vec<str> fails { Error } {
+    let enc_ns = encode_rest_namespace(ns, client.config.namespace_separator)
+    let path = client.config.api_path("/namespaces/$enc_ns/tables")
+    let resp = client.send_mock(mut mock, "GET", path, "", false, .None)?
+    if resp.status != 200 {
+        fail .Metadata { message: rest_error_message(resp, "list_tables") }
+    }
+    let j = RJson.parse(resp.body)?
+    let out: Vec<str> = []
+    if j.get("identifiers") is .Some(.Arr(ids)) {
+        for id in ids {
+            if id.get("name") is .Some(.Str(n)) { out.push(n) }
+        }
+    }
+    out
+}
+
+/// Load a table's full REST response with ETag / `If-None-Match` -> HTTP 304 cache reuse!
+pub fn IcebergRestCatalog.load_table_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+    table_name: str,
+) -> LoadTableResponse fails { Error } {
+    let enc_ns = encode_rest_namespace(ns, client.config.namespace_separator)
+    let enc_tbl = url_encode_component(table_name, false)
+    let path = client.config.api_path("/namespaces/$enc_ns/tables/$enc_tbl")
+    let full_url = client.config.full_url(path)
+    let cache_key = "${full_url}|${rest_to_lower(client.config.access_delegation_mode)}"
+    let cached_etag: Option<str> = match client.etag_cache.get_view(cache_key) {
+        .Some(ent) => .Some(ent.etag.clone())
+        .None => .None
+    }
+    let resp = client.send_mock(mut mock, "GET", path, "", true, cached_etag)?
+    if resp.status == 304 {
+        if client.etag_cache.get_cloned(cache_key) is .Some(hit) {
+            return hit.response
+        }
+        fail .Metadata { message: "Iceberg REST load_table received HTTP 304 without cached entry" }
+    }
+    if resp.status != 200 {
+        fail .Metadata { message: rest_error_message(resp, "load_table") }
+    }
+    let etag_opt: Option<str> = match resp.headers.lookup("ETag") {
+        .Some(v) => .Some(v)
+        .None => resp.headers.lookup("etag")
+    }
+    let parsed = parse_load_table_response_json(resp.body, full_url, etag_opt.clone())?
+    if etag_opt is .Some(et) && !et.is_empty() {
+        client.etag_cache.insert(cache_key, EtagCacheEntry { etag: et, response: parsed.clone() })
+    }
+    parsed
+}
+
+/// Create a table in `ns` (supports direct create OR `stage-create: true` followed by `assert-create` commit).
+pub fn IcebergRestCatalog.create_table_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+    table_name: str,
+    schema: columnar.Schema,
+    properties: Map<str, str>,
+) -> LoadTableResponse fails { Error } {
+    let enc_ns = encode_rest_namespace(ns, client.config.namespace_separator)
+    let path = client.config.api_path("/namespaces/$enc_ns/tables")
+    let fields: Vec<RJson> = Vec.with_capacity(schema.len())
+    for i in 0..schema.len() {
+        let col = schema.columns[i]
+        let itype = match col.ty {
+            .Bool => "boolean"
+            .Int64 => "long"
+            .Float64 => "double"
+            .Date => "date"
+            .Timestamp => "timestamp"
+            .Blob => "binary"
+            .Varchar | .Null => "string"
+        }
+        fields.push(.Obj([
+            ("id", .Int((i + 1).to_i64())),
+            ("name", .Str(col.name.clone())),
+            ("required", .Bool(false)),
+            ("type", .Str(itype)),
+        ]))
+    }
+    let ppairs: Vec<(str, RJson)> = []
+    for k in properties.keys_view() {
+        if properties.lookup(k) is .Some(v) { ppairs.push((k.clone(), .Str(v))) }
+    }
+    let req_j = RJson.Obj([
+        ("name", .Str(table_name.clone())),
+        ("schema", .Obj([("type", .Str("struct")), ("schema-id", .Int(0)), ("fields", .Arr(move fields))])),
+        ("properties", .Obj(move ppairs)),
+        ("stage-create", .Bool(client.config.stage_create_tables)),
+    ])
+    let resp = client.send_mock(mut mock, "POST", path, req_j.encode(), true, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "create_table") }
+    }
+    if client.config.stage_create_tables {
+        let staged_j = RJson.parse(resp.body)?
+        let uuid = match staged_j.get("metadata") {
+            .Some(m) => match m.get("table-uuid") { .Some(.Str(u)) => u, _ => "" }
+            .None => ""
+        }
+        let commit_req = RJson.Obj([
+            ("requirements", .Arr([.Obj([("type", .Str("assert-create"))])])),
+            ("updates", .Arr([.Obj([("action", .Str("assign-uuid")), ("uuid", .Str(uuid))])])),
+        ])
+        return client.commit_table_mock(mut mock, ns, table_name, commit_req.encode())?
+    }
+    let full_url = client.config.full_url("$path/${url_encode_component(table_name, false)}")
+    let etag_opt: Option<str> = match resp.headers.lookup("ETag") {
+        .Some(v) => .Some(v)
+        .None => resp.headers.lookup("etag")
+    }
+    parse_load_table_response_json(resp.body, full_url, etag_opt)?
+}
+
+/// Commit table updates via single-table `POST /v1/{prefix}/namespaces/{ns}/tables/{table}` OR
+/// multi-table `POST /v1/{prefix}/transactions/commit` (controlled by `disable_multi_table_commit`).
+pub fn IcebergRestCatalog.commit_table_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+    table_name: str,
+    commit_json: str,
+) -> LoadTableResponse fails { Error } {
+    let enc_ns = encode_rest_namespace(ns, client.config.namespace_separator)
+    let enc_tbl = url_encode_component(table_name, false)
+    let tbl_path = client.config.api_path("/namespaces/$enc_ns/tables/$enc_tbl")
+    let full_url = client.config.full_url(tbl_path)
+    // Invalidate ETag cache on commit
+    let cache_key = "${full_url}|${rest_to_lower(client.config.access_delegation_mode)}"
+    let _ = client.etag_cache.remove(cache_key)
+
+    if !client.config.disable_multi_table_commit {
+        let inner = RJson.parse(commit_json)?
+        let ns_arr: Vec<RJson> = Vec.with_capacity(ns.len())
+        for p in ns { ns_arr.push(.Str(p.clone())) }
+        let change = inner
+        change.set("identifier", .Obj([("namespace", .Arr(move ns_arr)), ("name", .Str(table_name.clone()))]))
+        let tx_body = RJson.Obj([("table-changes", .Arr([move change]))]).encode()
+        let tx_path = client.config.api_path("/transactions/commit")
+        let resp = client.send_mock(mut mock, "POST", tx_path, tx_body, true, .None)?
+        if resp.status < 200 || resp.status >= 300 {
+            fail .Metadata { message: rest_error_message(resp, "transactions/commit") }
+        }
+        return client.load_table_mock(mut mock, ns, table_name)?
+    }
+    let resp = client.send_mock(mut mock, "POST", tbl_path, commit_json, true, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "commit_table") }
+    }
+    let etag_opt: Option<str> = match resp.headers.lookup("ETag") {
+        .Some(v) => .Some(v)
+        .None => resp.headers.lookup("etag")
+    }
+    parse_load_table_response_json(resp.body, full_url, etag_opt)?
+}
+
+/// Drop a table from the REST catalog.
+pub fn IcebergRestCatalog.drop_table_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    ns: [str],
+    table_name: str,
+) fails { Error } {
+    let enc_ns = encode_rest_namespace(ns, client.config.namespace_separator)
+    let enc_tbl = url_encode_component(table_name, false)
+    let path = client.config.api_path("/namespaces/$enc_ns/tables/$enc_tbl")
+    let full_url = client.config.full_url(path)
+    let _ = client.etag_cache.remove("${full_url}|${rest_to_lower(client.config.access_delegation_mode)}")
+    let resp = client.send_mock(mut mock, "DELETE", path, "", true, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "drop_table") }
+    }
+}
+
+/// Rename a table via `POST /v1/{prefix}/tables/rename`.
+pub fn IcebergRestCatalog.rename_table_mock(
+    mut client: IcebergRestCatalog,
+    mut mock: MockRestCatalog,
+    src_ns: [str],
+    src_name: str,
+    dst_ns: [str],
+    dst_name: str,
+) fails { Error } {
+    let path = client.config.api_path("/tables/rename")
+    let sn: Vec<RJson> = Vec.with_capacity(src_ns.len())
+    for p in src_ns { sn.push(.Str(p.clone())) }
+    let dn: Vec<RJson> = Vec.with_capacity(dst_ns.len())
+    for p in dst_ns { dn.push(.Str(p.clone())) }
+    let body = RJson.Obj([
+        ("source", .Obj([("namespace", .Arr(move sn)), ("name", .Str(src_name.clone()))])),
+        ("destination", .Obj([("namespace", .Arr(move dn)), ("name", .Str(dst_name.clone()))])),
+    ]).encode()
+    let resp = client.send_mock(mut mock, "POST", path, body, false, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: rest_error_message(resp, "rename_table") }
+    }
+}
+
+/// Serialize `IcebergRestCatalog` config + ETag cache to JSON for session storage.
+pub fn IcebergRestCatalog.encode_state_json(client: IcebergRestCatalog) -> str {
+    let eh: Vec<(str, RJson)> = []
+    for k in client.config.extra_http_headers.keys_view() {
+        if client.config.extra_http_headers.lookup(k) is .Some(v) { eh.push((k.clone(), .Str(v))) }
+    }
+    let eps: Vec<RJson> = []
+    for e in client.config.endpoints { eps.push(.Str(e.clone())) }
+    let ek: Vec<RJson> = []
+    for k in client.config.explicit_keys.items_view() { ek.push(.Str(k.clone())) }
+    let cache_arr: Vec<RJson> = []
+    for ck in client.etag_cache.keys_view() {
+        if client.etag_cache.get_cloned(ck) is .Some(ent) {
+            cache_arr.push(.Obj([
+                ("key", .Str(ck.clone())),
+                ("etag", .Str(ent.etag)),
+                ("metadata_location", .Str(ent.response.metadata_location)),
+                ("metadata_json", .Str(ent.response.metadata_json)),
+                ("request_url", .Str(ent.response.request_url)),
+            ]))
+        }
+    }
+    RJson.Obj([
+        ("catalog_name", .Str(client.config.catalog_name.clone())),
+        ("uri", .Str(client.config.uri.clone())),
+        ("warehouse", .Str(client.config.warehouse.clone())),
+        ("prefix", .Str(client.config.prefix.clone())),
+        ("default_schema", .Str(client.config.default_schema.clone())),
+        ("namespace_separator", .Str(client.config.namespace_separator.clone())),
+        ("encode_entire_prefix", .Bool(client.config.encode_entire_prefix)),
+        ("authorization_type", .Str(client.config.authorization_type.clone())),
+        ("access_delegation_mode", .Str(client.config.access_delegation_mode.clone())),
+        ("stage_create_tables", .Bool(client.config.stage_create_tables)),
+        ("disable_multi_table_commit", .Bool(client.config.disable_multi_table_commit)),
+        ("sigv4_region", .Str(client.config.sigv4_region.clone())),
+        ("sigv4_service", .Str(client.config.sigv4_service.clone())),
+        ("extra_http_headers", .Obj(move eh)),
+        ("endpoints", .Arr(move eps)),
+        ("explicit_keys", .Arr(move ek)),
+        ("etag_cache", .Arr(move cache_arr)),
+    ]).encode()
+}
+
+/// Restore `IcebergRestCatalog` config + ETag cache from JSON.
+pub fn IcebergRestCatalog.decode_state_json(raw: str) -> IcebergRestCatalog fails { Error } {
+    let j = RJson.parse(raw)?
+    let eh: Map<str, str> = Map.new()
+    if j.get("extra_http_headers") is .Some(.Obj(pairs)) {
+        for p in pairs { if p.1 is .Str(v) { eh.insert(p.0.clone(), v.clone()) } }
+    }
+    let eps: Vec<str> = []
+    if j.get("endpoints") is .Some(.Arr(items)) {
+        for it in items { if it is .Str(s) { eps.push(s.clone()) } }
+    }
+    let ek: Set<str> = Set.new()
+    if j.get("explicit_keys") is .Some(.Arr(items)) {
+        for it in items { if it is .Str(s) { let _ = ek.insert(s.clone()) } }
+    }
+    let cache: Map<str, EtagCacheEntry> = Map.new()
+    if j.get("etag_cache") is .Some(.Arr(items)) {
+        for it in items {
+            let ck = match it.get("key") { .Some(.Str(s)) => s, _ => "" }
+            let et = match it.get("etag") { .Some(.Str(s)) => s, _ => "" }
+            if ck.is_empty() || et.is_empty() { continue }
+            cache.insert(ck, EtagCacheEntry {
+                etag: et.clone()
+                response: LoadTableResponse {
+                    metadata_location: match it.get("metadata_location") { .Some(.Str(s)) => s, _ => "" }
+                    metadata_json: match it.get("metadata_json") { .Some(.Str(s)) => s, _ => "{}" }
+                    etag: .Some(et)
+                    request_url: match it.get("request_url") { .Some(.Str(s)) => s, _ => "" }
+                }
+            })
+        }
+    }
+    IcebergRestCatalog {
+        config: RestCatalogConfig {
+            catalog_name: match j.get("catalog_name") { .Some(.Str(s)) => s, _ => "" }
+            uri: match j.get("uri") { .Some(.Str(s)) => s, _ => "" }
+            warehouse: match j.get("warehouse") { .Some(.Str(s)) => s, _ => "" }
+            prefix: match j.get("prefix") { .Some(.Str(s)) => s, _ => "" }
+            default_schema: match j.get("default_schema") { .Some(.Str(s)) => s, _ => "" }
+            namespace_separator: match j.get("namespace_separator") { .Some(.Str(s)) => s, _ => "%1F" }
+            encode_entire_prefix: j.get("encode_entire_prefix") == .Some(.Bool(true))
+            authorization_type: match j.get("authorization_type") { .Some(.Str(s)) => s, _ => "none" }
+            access_delegation_mode: match j.get("access_delegation_mode") { .Some(.Str(s)) => s, _ => "vended_credentials" }
+            stage_create_tables: j.get("stage_create_tables") == .Some(.Bool(true))
+            disable_multi_table_commit: j.get("disable_multi_table_commit") == .Some(.Bool(true))
+            sigv4_region: match j.get("sigv4_region") { .Some(.Str(s)) => s, _ => "" }
+            sigv4_service: match j.get("sigv4_service") { .Some(.Str(s)) => s, _ => "iceberg" }
+            extra_http_headers: move eh
+            endpoints: move eps
+            explicit_keys: move ek
+        }
+        etag_cache: move cache
+    }
+}

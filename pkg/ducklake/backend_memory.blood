@@ -1,0 +1,282 @@
+namespace ducklake
+
+/// In-memory authoritative relational DuckLake catalog backend (`:memory:` / unit tests / temp).
+/// Maintains all 18+ official DuckLake metadata tables in relational rows with PK checks and
+/// ACID `begin` / `commit` / `rollback` transaction isolation.
+pub struct MemoryCatalog {
+    pub state: RelationalCatalog
+    pub tx_backup: Option<RelationalCatalog> = .None
+}
+
+pub fn MemoryCatalog.open(
+    catalog_name: str,
+    catalog_uri: str,
+    data_path: str,
+    version: DuckLakeVersion,
+    now_us: i64,
+) -> MemoryCatalog {
+    MemoryCatalog {
+        state: init_relational_catalog(catalog_name, catalog_uri, data_path, version, now_us)
+        tx_backup: .None
+    }
+}
+
+pub fn MemoryCatalog.from_relational(cat: RelationalCatalog) -> MemoryCatalog {
+    MemoryCatalog {
+        state: cat.clone()
+        tx_backup: .None
+    }
+}
+
+pub fn MemoryCatalog.in_transaction(m: MemoryCatalog) -> bool {
+    m.tx_backup.is_some()
+}
+
+pub fn MemoryCatalog.begin(mut m: MemoryCatalog) fails { Error } {
+    if m.tx_backup.is_some() {
+        fail .Catalog { message: "MemoryCatalog transaction already active" }
+    }
+    m.tx_backup = .Some(m.state.clone())
+}
+
+pub fn MemoryCatalog.commit(mut m: MemoryCatalog) fails { Error } {
+    if m.tx_backup.is_none() {
+        fail .Catalog { message: "MemoryCatalog commit with no active transaction" }
+    }
+    m.tx_backup = .None
+}
+
+pub fn MemoryCatalog.rollback(mut m: MemoryCatalog) fails { Error } {
+    let .Some(saved) = m.tx_backup.clone() else {
+        fail .Catalog { message: "MemoryCatalog rollback with no active transaction" }
+    }
+    m.state = move saved
+    m.tx_backup = .None
+}
+
+pub fn MemoryCatalog.detect_version(m: MemoryCatalog) -> Option<str> {
+    detect_version_from_metadata(m.state.metadata.view_of())
+}
+
+/// Migrate the in-memory relational catalog to `target_version` if `automatic_migration` permits.
+pub fn MemoryCatalog.migrate_to(
+    mut m: MemoryCatalog,
+    target_version: str,
+    automatic_migration: bool,
+) -> MigrationReport fails { Error } {
+    let found = m.detect_version() ?? DEFAULT_TARGET_VERSION
+    let needs_mig = check_version_compatibility(found, target_version, automatic_migration)?
+    if !needs_mig {
+        return MigrationReport {
+            detected_version: found
+            target_version: target_version.clone()
+            migrated: false
+            steps_applied: []
+            from_sqlite: false
+        }
+    }
+    let steps = planned_migration_steps(found, target_version)
+    let updated_meta: Vec<MetadataRow> = []
+    let saw_ver = false
+    for r in m.state.metadata {
+        if to_lower_ascii(r.key) == "version" {
+            updated_meta.push(MetadataRow {
+                key: "version"
+                value: target_version.clone()
+                scope: r.scope.clone()
+                scope_id: r.scope_id
+            })
+            saw_ver = true
+        } else {
+            updated_meta.push(r.clone())
+        }
+    }
+    if !saw_ver {
+        updated_meta.push(MetadataRow { key: "version", value: target_version.clone() })
+    }
+    m.state.metadata = move updated_meta
+    if DuckLakeVersion.parse(target_version) is .Some(tv) {
+        m.state.version = tv
+    }
+    if m.state.schema_versions.is_empty() {
+        let head = m.state.head_snapshot()
+        let sv = m.state.head_schema_version()
+        m.state.schema_versions.push(SchemaVersionRow {
+            begin_snapshot: if head > 0 { 1 } else { 0 }
+            schema_version: if sv > 0 { sv } else { 0 }
+            table_id: .None
+            branch_id: 0
+        })
+    }
+    if m.state.branches.is_empty() {
+        m.state.branches.push(BranchRow {
+            branch_id: 0
+            branch_name: "main"
+            parent_id: .None
+            parent_branch_snapshot: .None
+        })
+    }
+    MigrationReport {
+        detected_version: found
+        target_version: target_version.clone()
+        migrated: true
+        steps_applied: move steps
+        from_sqlite: false
+    }
+}
+
+/// Validate primary-key uniqueness invariants on a `RelationalCatalog` before committing.
+pub fn validate_relational_invariants(cat: RelationalCatalog) fails { Error } {
+    let seen_snaps: Set<i64> = Set.new()
+    for s in cat.snapshots {
+        if !seen_snaps.insert(s.snapshot_id) {
+            fail .Catalog { message: "Duplicate snapshot_id ${s.snapshot_id} in ducklake_snapshot" }
+        }
+    }
+    let seen_fids: Set<i64> = Set.new()
+    for df in cat.data_files {
+        if !seen_fids.insert(df.data_file_id) {
+            fail .Catalog { message: "Duplicate data_file_id ${df.data_file_id} in ducklake_data_file" }
+        }
+    }
+    let seen_dids: Set<i64> = Set.new()
+    for dl in cat.delete_files {
+        if !seen_dids.insert(dl.delete_file_id) {
+            fail .Catalog { message: "Duplicate delete_file_id ${dl.delete_file_id} in ducklake_delete_file" }
+        }
+    }
+}
+
+/// Replace the in-memory catalog state atomically after validating PK invariants.
+pub fn MemoryCatalog.save_relational(mut m: MemoryCatalog, next: RelationalCatalog) fails { Error } {
+    validate_relational_invariants(next)?
+    m.state = next.clone()
+}
+
+/// Read basic table projections via a lightweight SQL query interface for `CatalogConn.query`.
+pub fn MemoryCatalog.query_table(m: MemoryCatalog, table_name: str) -> SqlRows fails { Error } {
+    let t = to_lower_ascii(table_name.trim())
+    if t == "ducklake_metadata" {
+        let rows: Vec<SqlRow> = []
+        for r in m.state.metadata {
+            rows.push(SqlRow {
+                cols: [
+                    .Text(r.key.clone()),
+                    .Text(r.value.clone()),
+                    match r.scope { .Some(s) => .Text(s.clone()), .None => .Null },
+                    match r.scope_id { .Some(id) => .Int(id), .None => .Null },
+                ]
+            })
+        }
+        return SqlRows { columns: ["key", "value", "scope", "scope_id"], rows }
+    }
+    if t == "ducklake_snapshot" {
+        let rows: Vec<SqlRow> = []
+        for s in m.state.snapshots {
+            rows.push(SqlRow {
+                cols: [
+                    .Int(s.snapshot_id),
+                    .Int(s.snapshot_time_us),
+                    .Int(s.schema_version),
+                    .Int(s.next_catalog_id),
+                    .Int(s.next_file_id),
+                    .Int(s.branch_id),
+                ]
+            })
+        }
+        return SqlRows {
+            columns: ["snapshot_id", "snapshot_time", "schema_version", "next_catalog_id", "next_file_id", "branch_id"],
+            rows,
+        }
+    }
+    if t == "ducklake_snapshot_changes" {
+        let rows: Vec<SqlRow> = []
+        for sc in m.state.snapshot_changes {
+            rows.push(SqlRow {
+                cols: [
+                    .Int(sc.snapshot_id),
+                    .Text(sc.changes_made.clone()),
+                    match sc.author { .Some(a) => .Text(a.clone()), .None => .Null },
+                    match sc.commit_message { .Some(cm) => .Text(cm.clone()), .None => .Null },
+                    match sc.commit_extra_info { .Some(ex) => .Text(ex.clone()), .None => .Null },
+                    .Int(sc.branch_id),
+                ]
+            })
+        }
+        return SqlRows {
+            columns: ["snapshot_id", "changes_made", "author", "commit_message", "commit_extra_info", "branch_id"],
+            rows,
+        }
+    }
+    if t == "ducklake_schema" {
+        let rows: Vec<SqlRow> = []
+        for sch in m.state.schemas {
+            rows.push(SqlRow {
+                cols: [
+                    .Int(sch.schema_id),
+                    .Text(sch.schema_uuid.clone()),
+                    .Int(sch.begin_snapshot),
+                    match sch.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                    .Text(sch.schema_name.clone()),
+                    .Text(sch.path.clone()),
+                    .Bool(sch.path_is_relative),
+                ]
+            })
+        }
+        return SqlRows {
+            columns: ["schema_id", "schema_uuid", "begin_snapshot", "end_snapshot", "schema_name", "path", "path_is_relative"],
+            rows,
+        }
+    }
+    if t == "ducklake_table" {
+        let rows: Vec<SqlRow> = []
+        for tb in m.state.tables {
+            rows.push(SqlRow {
+                cols: [
+                    .Int(tb.table_id),
+                    .Text(tb.table_uuid.clone()),
+                    .Int(tb.begin_snapshot),
+                    match tb.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                    .Int(tb.schema_id),
+                    .Text(tb.table_name.clone()),
+                    .Text(tb.path.clone()),
+                    .Bool(tb.path_is_relative),
+                ]
+            })
+        }
+        return SqlRows {
+            columns: ["table_id", "table_uuid", "begin_snapshot", "end_snapshot", "schema_id", "table_name", "path", "path_is_relative"],
+            rows,
+        }
+    }
+    if t == "ducklake_schema_versions" {
+        let rows: Vec<SqlRow> = []
+        for sv in m.state.schema_versions {
+            rows.push(SqlRow {
+                cols: [
+                    .Int(sv.begin_snapshot),
+                    .Int(sv.schema_version),
+                    match sv.table_id { .Some(v) => .Int(v), .None => .Null },
+                    .Int(sv.branch_id),
+                ]
+            })
+        }
+        return SqlRows {
+            columns: ["begin_snapshot", "schema_version", "table_id", "branch_id"],
+            rows,
+        }
+    }
+    if t == "ducklake_table_stats" {
+        let rows: Vec<SqlRow> = []
+        for ts in m.state.table_stats {
+            rows.push(SqlRow {
+                cols: [.Int(ts.table_id), .Int(ts.record_count), .Int(ts.next_row_id), .Int(ts.file_size_bytes)]
+            })
+        }
+        return SqlRows {
+            columns: ["table_id", "record_count", "next_row_id", "file_size_bytes"],
+            rows,
+        }
+    }
+    fail .Catalog { message: "Unknown MemoryCatalog metadata table '$table_name'" }
+}
