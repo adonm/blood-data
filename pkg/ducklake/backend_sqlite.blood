@@ -91,43 +91,6 @@ priv fn lake_val_str(v: bsqlite.OwnedVal) -> str {
     }
 }
 
-priv fn lake_val_opt_str(v: bsqlite.OwnedVal) -> Option<str> {
-    match v {
-        .Null => .None
-        _ => .Some(lake_val_str(v))
-    }
-}
-
-priv fn lake_val_i64(v: bsqlite.OwnedVal, fallback: i64) -> i64 {
-    match v {
-        .Int(x) => x
-        .Real(f) => f.to_i64()
-        .Text(bs) => (try std.num.parse_i64(std.text.from_utf8_lossy(bs.view_of()).trim())).ok() ?? fallback
-        _ => fallback
-    }
-}
-
-priv fn lake_val_opt_i64(v: bsqlite.OwnedVal) -> Option<i64> {
-    match v {
-        .Null => .None
-        .Int(x) => .Some(x)
-        .Real(f) => .Some(f.to_i64())
-        .Text(bs) => (try std.num.parse_i64(std.text.from_utf8_lossy(bs.view_of()).trim())).ok()
-        _ => .None
-    }
-}
-
-priv fn lake_val_bool(v: bsqlite.OwnedVal, fallback: bool) -> bool {
-    match v {
-        .Int(x) => x != 0
-        .Text(bs) => {
-            let s = to_upper_ascii(std.text.from_utf8_lossy(bs.view_of()).trim())
-            if s.is_empty() { fallback } else { s == "1" || s == "TRUE" || s == "T" || s == "YES" }
-        }
-        _ => fallback
-    }
-}
-
 priv fn lake_val_to_sql(v: bsqlite.OwnedVal) -> SqlVal {
     match v {
         .Null => .Null
