@@ -8,7 +8,6 @@ Package {
     deps: [
         Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
         Dep { name: "columnar" }
-        Dep { name: "csv", source: .Blood }
         Dep { name: "snappy", source: .Blood }
         Dep { name: "lz4", source: .Blood }
         Dep { name: "arrow", source: .Blood }

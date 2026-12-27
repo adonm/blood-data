@@ -1,0 +1,27 @@
+public_packages = [
+  "columnar",
+  "delta",
+  "ducklake",
+  "formats",
+  "iceberg",
+  "s3fifo",
+  "slt",
+  "tpch",
+]
+
+layers = [
+  "delta",
+  "ducklake",
+  "iceberg",
+  "slt",
+  "tpch",
+  "formats",
+  "columnar",
+  "s3fifo",
+]
+
+[rules]
+new-access = "warn"
+untested-change = "warn"
+unused-variant = "warn"
+missing-suppression-reason = "warn"
