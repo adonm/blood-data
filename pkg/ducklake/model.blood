@@ -1,0 +1,555 @@
+namespace ducklake
+
+/// Error type for DuckLake catalog, snapshot, transaction, migration, and file operations.
+@derive(Eq, Show)
+pub enum Error {
+    Vfs(s3fifo.Error)
+    Format(formats.Error)
+    Catalog { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Vfs(ve) => ve.message()
+        .Format(fe) => fe.message()
+        .Catalog { message } => "DuckLake catalog error: $message"
+    }
+}
+
+/// Official DuckLake metadata schema version.
+@derive(Eq, Show)
+pub enum DuckLakeVersion {
+    V0_1
+    V0_2
+    V0_3
+    V0_4
+    V1_0
+    V1_1
+    V2_0
+}
+
+pub fn DuckLakeVersion.parse(raw: str) -> Option<DuckLakeVersion> {
+    let s = raw.trim()
+    if s == "0.1" || s == "v0.1" || s == "v01" { return .Some(.V0_1) }
+    if s == "0.2" || s == "v0.2" || s == "v02" { return .Some(.V0_2) }
+    if s == "0.3" || s == "0.3-dev1" || s == "v0.3" || s == "v03" || s == "v03-dev1" { return .Some(.V0_3) }
+    if s == "0.4" || s == "0.4-dev1" || s == "v0.4" || s == "v04" || s == "v04-dev1" { return .Some(.V0_4) }
+    if s == "1.0" || s == "v1.0" { return .Some(.V1_0) }
+    if s == "1.1" || s == "v1.1" { return .Some(.V1_1) }
+    if s == "2.0" || s == "2.0-dev1" || s == "v2.0" { return .Some(.V2_0) }
+    .None
+}
+
+pub fn DuckLakeVersion.label(v: DuckLakeVersion) -> str {
+    match v {
+        .V0_1 => "0.1"
+        .V0_2 => "0.2"
+        .V0_3 => "0.3"
+        .V0_4 => "0.4"
+        .V1_0 => "1.0"
+        .V1_1 => "1.1"
+        .V2_0 => "2.0-dev1"
+    }
+}
+
+pub fn DuckLakeVersion.rank(v: DuckLakeVersion) -> i64 {
+    match v {
+        .V0_1 => 1
+        .V0_2 => 2
+        .V0_3 => 3
+        .V0_4 => 4
+        .V1_0 => 10
+        .V1_1 => 11
+        .V2_0 => 20
+    }
+}
+
+pub fn DuckLakeVersion.supports_snapshot_changes(v: DuckLakeVersion) -> bool {
+    v.rank() >= 2
+}
+
+pub fn DuckLakeVersion.supports_schema_versions(v: DuckLakeVersion) -> bool {
+    v.rank() >= 3
+}
+
+pub fn DuckLakeVersion.supports_v1_1_metadata(v: DuckLakeVersion) -> bool {
+    v.rank() >= 11
+}
+
+pub fn DuckLakeVersion.supports_branching(v: DuckLakeVersion) -> bool {
+    v.rank() >= 20
+}
+
+pub fn DuckLakeVersion.supports_row_visibility(v: DuckLakeVersion) -> bool {
+    v.rank() >= 20
+}
+
+// ============================================================================
+// Backwards-Compatible Public Model Types (preserved for all existing callers)
+// ============================================================================
+
+/// Official DuckLake `ducklake_snapshot` row (backwards-compatible facade).
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub snapshot_id: i64
+    pub timestamp_ns: u64
+    pub schema_version: i64
+    pub changes: str
+}
+
+/// Official DuckLake `ducklake_column` row (backwards-compatible facade).
+@derive(Eq, Show)
+pub struct LakeColumn {
+    pub column_id: i64
+    pub name: str
+    pub ty: columnar.LogicalType
+    pub nullable: bool = true
+}
+
+/// Official DuckLake `ducklake_table` row (backwards-compatible facade).
+@derive(Eq, Show)
+pub struct LakeTable {
+    pub table_id: i64
+    pub schema_name: str
+    pub table_name: str
+    pub begin_snapshot: i64
+    pub end_snapshot: i64 // -1 = active
+    pub rel_path: str
+    pub columns: Vec<LakeColumn>
+}
+
+pub fn LakeTable.schema(t: LakeTable) -> columnar.Schema {
+    let cols: Vec<columnar.ColumnDef> = Vec.with_capacity(t.columns.len())
+    for c in t.columns {
+        cols.push(columnar.ColumnDef { name: c.name.clone(), ty: c.ty })
+    }
+    columnar.Schema.new(move cols)
+}
+
+/// Official DuckLake `ducklake_file_column_stats` row for file-level pruning before opening Parquet.
+@derive(Eq, Show)
+pub struct FileColStat {
+    pub column_id: i64
+    pub col_name: str
+    pub null_count: u64
+    pub min_val: str
+    pub max_val: str
+    pub has_min_max: bool
+}
+
+/// Official DuckLake `ducklake_data_file` row.
+@derive(Eq, Show)
+pub struct DataFile {
+    pub file_id: i64
+    pub table_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: i64 // -1 = active
+    pub path: str
+    pub path_is_relative: bool
+    pub record_count: u64
+    pub file_size_bytes: u64
+    pub footer_size: u64
+    pub stats: Vec<FileColStat> = []
+}
+
+/// Official DuckLake `ducklake_delete_file` row.
+@derive(Eq, Show)
+pub struct DeleteFile {
+    pub delete_file_id: i64
+    pub table_id: i64
+    pub data_file_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: i64 // -1 = active
+    pub path: str
+    pub path_is_relative: bool
+    pub delete_count: u64
+}
+
+/// Complete DuckLake catalog state (preserved public facade over the relational catalog).
+@derive(Eq, Show)
+pub struct CatalogState {
+    pub catalog_name: str
+    pub catalog_uri: str
+    pub data_path: str
+    pub current_snapshot: i64 = 0
+    pub schema_version: i64 = 0
+    pub next_catalog_id: i64 = 1
+    pub next_file_id: i64 = 1
+    pub snapshots: Vec<Snapshot> = []
+    pub tables: Vec<LakeTable> = []
+    pub data_files: Vec<DataFile> = []
+    pub delete_files: Vec<DeleteFile> = []
+}
+
+/// Result of scanning a DuckLake table at a snapshot, with file + row-group pruning stats.
+pub struct LakeScanResult {
+    pub schema: columnar.Schema
+    pub chunks: Vec<columnar.DataChunk>
+    pub snapshot_id: i64
+    pub data_files_total: u64
+    pub data_files_pruned: u64
+    pub rows_deleted: u64
+    pub row_groups_total: u64
+    pub row_groups_pruned: u64
+}
+
+// ============================================================================
+// Official DuckLake v1.0 - 2.0 Normalized Relational Metadata Row Structs
+// ============================================================================
+
+/// Row in `ducklake_metadata(key, value, scope, scope_id)`.
+@derive(Eq, Show)
+pub struct MetadataRow {
+    pub key: str
+    pub value: str
+    pub scope: Option<str> = .None
+    pub scope_id: Option<i64> = .None
+}
+
+/// Row in `ducklake_snapshot(snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id, branch_id)`.
+@derive(Eq, Show)
+pub struct SnapshotRow {
+    pub snapshot_id: i64
+    pub snapshot_time_us: i64
+    pub schema_version: i64
+    pub next_catalog_id: i64
+    pub next_file_id: i64
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_snapshot_changes(snapshot_id, changes_made, author, commit_message, commit_extra_info, branch_id)`.
+@derive(Eq, Show)
+pub struct SnapshotChangesRow {
+    pub snapshot_id: i64
+    pub changes_made: str
+    pub author: Option<str> = .None
+    pub commit_message: Option<str> = .None
+    pub commit_extra_info: Option<str> = .None
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_schema`.
+@derive(Eq, Show)
+pub struct SchemaRow {
+    pub schema_id: i64
+    pub schema_uuid: str
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub schema_name: str
+    pub path: str
+    pub path_is_relative: bool = true
+    pub parent_schema_id: Option<i64> = .None
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_table`.
+@derive(Eq, Show)
+pub struct TableRow {
+    pub table_id: i64
+    pub table_uuid: str
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub schema_id: i64
+    pub table_name: str
+    pub path: str
+    pub path_is_relative: bool = true
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_view`.
+@derive(Eq, Show)
+pub struct ViewRow {
+    pub view_id: i64
+    pub view_uuid: str
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub schema_id: i64
+    pub view_name: str
+    pub dialect: str = "duckdb"
+    pub sql: str
+    pub column_aliases: str = ""
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_column`.
+@derive(Eq, Show)
+pub struct ColumnRow {
+    pub column_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub table_id: i64
+    pub column_order: i64
+    pub column_name: str
+    pub column_type: str
+    pub initial_default: Option<str> = .None
+    pub default_value: Option<str> = .None
+    pub nulls_allowed: bool = true
+    pub parent_column: Option<i64> = .None
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_data_file` (extended official columns).
+@derive(Eq, Show)
+pub struct DataFileRow {
+    pub data_file_id: i64
+    pub table_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub file_order: i64 = 0
+    pub path: str
+    pub path_is_relative: bool = true
+    pub file_format: str = "parquet"
+    pub record_count: i64 = 0
+    pub file_size_bytes: i64 = 0
+    pub footer_size: i64 = 0
+    pub row_id_start: i64 = 0
+    pub partition_id: Option<i64> = .None
+    pub mapping_id: Option<i64> = .None
+    pub partial_file_info: Option<str> = .None
+    pub encryption_key: str = ""
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_delete_file` (extended official columns).
+@derive(Eq, Show)
+pub struct DeleteFileRow {
+    pub delete_file_id: i64
+    pub table_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub data_file_id: i64
+    pub path: str
+    pub path_is_relative: bool = true
+    pub format: str = "parquet"
+    pub delete_count: i64 = 0
+    pub file_size_bytes: i64 = 0
+    pub footer_size: i64 = 0
+    pub encryption_key: str = ""
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_file_column_stats` (and legacy `ducklake_file_column_statistics`).
+@derive(Eq, Show)
+pub struct FileColumnStatsRow {
+    pub data_file_id: i64
+    pub table_id: i64
+    pub column_id: i64
+    pub column_size_bytes: i64 = 0
+    pub value_count: i64 = 0
+    pub null_count: i64 = 0
+    pub min_value: Option<str> = .None
+    pub max_value: Option<str> = .None
+    pub contains_nan: Option<bool> = .None
+    pub extra_stats: Option<str> = .None
+}
+
+/// Row in `ducklake_table_stats`.
+@derive(Eq, Show)
+pub struct TableStatsRow {
+    pub table_id: i64
+    pub record_count: i64 = 0
+    pub next_row_id: i64 = 0
+    pub file_size_bytes: i64 = 0
+}
+
+/// Row in `ducklake_table_column_stats`.
+@derive(Eq, Show)
+pub struct TableColumnStatsRow {
+    pub table_id: i64
+    pub column_id: i64
+    pub contains_null: bool = false
+    pub has_contains_null: bool = false
+    pub contains_nan: bool = false
+    pub has_contains_nan: bool = false
+    pub min_value: Option<str> = .None
+    pub max_value: Option<str> = .None
+    pub extra_stats: Option<str> = .None
+}
+
+/// Row in `ducklake_partition_info`.
+@derive(Eq, Show)
+pub struct PartitionInfoRow {
+    pub partition_id: i64
+    pub table_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_partition_column`.
+@derive(Eq, Show)
+pub struct PartitionColumnRow {
+    pub partition_id: i64
+    pub table_id: i64
+    pub partition_key_index: i64
+    pub column_id: i64
+    pub transform: str
+}
+
+/// Row in `ducklake_schema_versions`.
+@derive(Eq, Show)
+pub struct SchemaVersionRow {
+    pub begin_snapshot: i64
+    pub schema_version: i64
+    pub table_id: Option<i64> = .None
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_files_scheduled_for_deletion`.
+@derive(Eq, Show)
+pub struct ScheduledDeletionRow {
+    pub data_file_id: i64
+    pub path: str
+    pub path_is_relative: bool = true
+    pub schedule_start_us: i64 = 0
+    pub file_size_bytes: i64 = 0
+}
+
+/// Row in `ducklake_tag`.
+@derive(Eq, Show)
+pub struct TagRow {
+    pub object_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub key: str
+    pub value: str
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_column_tag`.
+@derive(Eq, Show)
+pub struct ColumnTagRow {
+    pub table_id: i64
+    pub column_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: Option<i64> = .None
+    pub key: str
+    pub value: str
+    pub branch_id: i64 = 0
+}
+
+/// Row in `ducklake_branch`.
+@derive(Eq, Show)
+pub struct BranchRow {
+    pub branch_id: i64
+    pub branch_name: str
+    pub parent_id: Option<i64> = .None
+    pub parent_branch_snapshot: Option<i64> = .None
+}
+
+/// Complete normalized 18-table relational snapshot of a DuckLake catalog.
+@derive(Eq, Show)
+pub struct RelationalCatalog {
+    pub catalog_name: str = "ducklake"
+    pub catalog_uri: str = ""
+    pub data_path: str = ""
+    pub version: DuckLakeVersion = .V1_0
+    pub metadata: Vec<MetadataRow> = []
+    pub snapshots: Vec<SnapshotRow> = []
+    pub snapshot_changes: Vec<SnapshotChangesRow> = []
+    pub schemas: Vec<SchemaRow> = []
+    pub tables: Vec<TableRow> = []
+    pub views: Vec<ViewRow> = []
+    pub columns: Vec<ColumnRow> = []
+    pub data_files: Vec<DataFileRow> = []
+    pub delete_files: Vec<DeleteFileRow> = []
+    pub file_column_stats: Vec<FileColumnStatsRow> = []
+    pub table_stats: Vec<TableStatsRow> = []
+    pub table_column_stats: Vec<TableColumnStatsRow> = []
+    pub partition_infos: Vec<PartitionInfoRow> = []
+    pub partition_columns: Vec<PartitionColumnRow> = []
+    pub schema_versions: Vec<SchemaVersionRow> = []
+    pub scheduled_deletions: Vec<ScheduledDeletionRow> = []
+    pub tags: Vec<TagRow> = []
+    pub column_tags: Vec<ColumnTagRow> = []
+    pub branches: Vec<BranchRow> = []
+}
+
+/// Result of inspecting or migrating a DuckLake catalog database.
+@derive(Eq, Show)
+pub struct MigrationReport {
+    pub detected_version: str
+    pub target_version: str
+    pub migrated: bool
+    pub steps_applied: Vec<str>
+    pub from_sqlite: bool
+}
+
+/// Shared string utilities internal to `pkg/ducklake`.
+pub fn trim_slash(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") && t.len() > 1 {
+        let v: view str = t[0..(t.len() - 1)]
+        v.to_owned()
+    } else {
+        t
+    }
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn split_schema_table(name: str) -> (str, str) {
+    let parts = name.split(".")
+    if parts.len() >= 2 {
+        return (parts[0].clone(), parts[1].clone())
+    }
+    ("main", name.clone())
+}
+
+@overflow(wrap)
+priv fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3u64
+}
+
+@overflow(wrap)
+priv fn mix_uuid_hi(h1: u64, id: i64) -> u64 {
+    h1 * 0x9e3779b97f4a7c15u64 + id.to_u64() + 1u64
+}
+
+pub fn make_deterministic_uuid(prefix: str, id: i64) -> str {
+    // 36-char RFC4122-shaped deterministic UUID for schema/table/view metadata rows.
+    let h1: u64 = 0xcbf29ce484222325u64
+    let raw = "$prefix:$id"
+    let bs: [u8] = raw
+    for i in 0..bs.len() {
+        h1 = fnv1a_step(h1, bs[i])
+    }
+    let h2: u64 = mix_uuid_hi(h1, id)
+    let hex_digits = "0123456789abcdef"
+    let hd: [u8] = hex_digits
+    let out = std.bytes.Bytes.with_capacity(36)
+    let nibs: Vec<u8> = Vec.with_capacity(32)
+    for i in 0u64..16 {
+        let sh = (15u64 - i) * 4u64
+        nibs.push(hd[((h1 >> sh) & 0xfu64)])
+    }
+    for i in 0u64..16 {
+        let sh = (15u64 - i) * 4u64
+        nibs.push(hd[((h2 >> sh) & 0xfu64)])
+    }
+    nibs[12] = '4'
+    nibs[16] = '8'
+    for i in 0u64..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push_byte('-') }
+        out.push_byte(nibs[i])
+    }
+    out.to_str() ?? "00000000-0000-4000-8000-000000000000"
+}

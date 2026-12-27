@@ -1,0 +1,1205 @@
+namespace ducklake
+
+// ============================================================================
+// Authoritative SQLite-Backed ACID WAL DuckLake Metadata Catalog (`bsqlite`)
+// Full official DuckLake v1.0-2.0 schema (18+ tables) + real legacy .db
+// version detection and automatic migration. Zero `unsafe`, zero FFI.
+// ============================================================================
+
+priv const SQLITE3_MAGIC: [u8; 16] = [
+    0x53u8, 0x51u8, 0x4Cu8, 0x69u8, 0x74u8, 0x65u8, 0x20u8, 0x66u8,
+    0x6Fu8, 0x72u8, 0x6Du8, 0x61u8, 0x74u8, 0x20u8, 0x33u8, 0x00u8,
+]
+
+/// Returns `true` when `bytes` begins with the canonical 16-byte SQLite 3 magic header
+/// `"SQLite format 3\0"`.
+pub fn CatalogState.is_sqlite_bytes(bytes: [u8]) -> bool {
+    if bytes.len() < 16 { return false }
+    for i in 0u64..16 {
+        if bytes[i] != SQLITE3_MAGIC[i] { return false }
+    }
+    true
+}
+
+/// Returns `true` if `uri` specifies a SQLite-backed DuckLake catalog via `ducklake:sqlite:`,
+/// `sqlite:`, or a `.ducklake`/`.sqlite`/`.sqlite3`/`.db` path.
+pub fn CatalogState.is_sqlite_uri(uri: str) -> bool {
+    let trimmed = uri.trim()
+    let up = to_upper_ascii(trimmed)
+    if up.starts_with("DUCKLAKE:SQLITE:") || up.starts_with("SQLITE:") {
+        return true
+    }
+    let body = if up.starts_with("DUCKLAKE:") {
+        let v: view str = up[9..]
+        v.to_owned()
+    } else {
+        up
+    }
+    if body.starts_with("POSTGRES://") || body.starts_with("POSTGRESQL://") {
+        return false
+    }
+    body.ends_with(".SQLITE") || body.ends_with(".SQLITE3") || body.ends_with(".DUCKLAKE") || body.ends_with(".DB")
+}
+
+/// Extract the underlying filesystem path/URI from a `ducklake:sqlite:<path>` / `sqlite:<path>`
+/// or SQLite-extension DuckLake URI, returning `.None` for non-SQLite URIs.
+pub fn CatalogState.sqlite_path_from_uri(uri: str) -> Option<str> {
+    let trimmed = uri.trim()
+    if !CatalogState.is_sqlite_uri(trimmed) { return .None }
+    let up = to_upper_ascii(trimmed)
+    let raw = if up.starts_with("DUCKLAKE:SQLITE:") {
+        let v: view str = trimmed[16..]
+        v.to_owned()
+    } else if up.starts_with("SQLITE:") {
+        let v: view str = trimmed[7..]
+        v.to_owned()
+    } else if up.starts_with("DUCKLAKE:") {
+        let v: view str = trimmed[9..]
+        v.to_owned()
+    } else {
+        trimmed.clone()
+    }
+    let clean = raw.trim()
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+/// Returns `true` if this `CatalogState` was opened from a SQLite-backed catalog URI.
+pub fn CatalogState.is_sqlite_backed(st: CatalogState) -> bool {
+    CatalogState.is_sqlite_uri(st.catalog_uri)
+}
+
+priv fn finish_lake_stmt(
+    move st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        .WrongOwner(still) => {
+            bsqlite.internal.release_statement(move still)
+            fail bsqlite.Error.Usage
+        }
+    }
+}
+
+priv fn lake_val_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Int(x) => "$x"
+        .Real(f) => columnar.format_f64_clean(f)
+        _ => ""
+    }
+}
+
+priv fn lake_val_opt_str(v: bsqlite.OwnedVal) -> Option<str> {
+    match v {
+        .Null => .None
+        _ => .Some(lake_val_str(v))
+    }
+}
+
+priv fn lake_val_i64(v: bsqlite.OwnedVal, fallback: i64) -> i64 {
+    match v {
+        .Int(x) => x
+        .Real(f) => f.to_i64()
+        .Text(bs) => (try std.num.parse_i64(std.text.from_utf8_lossy(bs.view_of()).trim())).ok() ?? fallback
+        _ => fallback
+    }
+}
+
+priv fn lake_val_opt_i64(v: bsqlite.OwnedVal) -> Option<i64> {
+    match v {
+        .Null => .None
+        .Int(x) => .Some(x)
+        .Real(f) => .Some(f.to_i64())
+        .Text(bs) => (try std.num.parse_i64(std.text.from_utf8_lossy(bs.view_of()).trim())).ok()
+        _ => .None
+    }
+}
+
+priv fn lake_val_bool(v: bsqlite.OwnedVal, fallback: bool) -> bool {
+    match v {
+        .Int(x) => x != 0
+        .Text(bs) => {
+            let s = to_upper_ascii(std.text.from_utf8_lossy(bs.view_of()).trim())
+            if s.is_empty() { fallback } else { s == "1" || s == "TRUE" || s == "T" || s == "YES" }
+        }
+        _ => fallback
+    }
+}
+
+priv fn lake_val_to_sql(v: bsqlite.OwnedVal) -> SqlVal {
+    match v {
+        .Null => .Null
+        .Int(x) => .Int(x)
+        .Real(f) => .Real(f)
+        .Text(bs) => .Text(std.text.from_utf8_lossy(bs.view_of()))
+        .Blob(bs) => .Text(std.text.from_utf8_lossy(bs.view_of()))
+    }
+}
+
+priv fn sql_val_to_bsqlite(v: SqlVal) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null
+        .Int(x) => .Int(x)
+        .Real(f) => .Real(f)
+        .Text(s) => .Text(std.bytes.of_str(s))
+        .Bool(b) => .Int(if b { 1 } else { 0 })
+    }
+}
+
+/// Ensure all 18+ official DuckLake v1.0-2.0 tables exist in `db`.
+pub fn ensure_sqlite_ducklake_ddl(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    for ddl in create_table_ddl_statements(.Sqlite) {
+        try { let _ = db.exec(ddl)? } catch {
+            e => fail .Catalog { message: "SQLite DuckLake DDL failed: ${e}" }
+        }
+    }
+}
+
+/// Probe `ducklake_metadata` in an already-open SQLite DB without mutating it.
+/// Returns `.None` if `ducklake_metadata` table does not exist or has no `version` row.
+pub fn probe_sqlite_version(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } {
+    let prep = try db.prepare("SELECT value FROM ducklake_metadata WHERE key = 'version' LIMIT 1")
+    let .Ok(st) = move prep else { return .None }
+    let found: Option<str> = .None
+    let _ = try {
+        if st.step(mut db)? is .Row && st.column_count() >= 1 {
+            let v = lake_val_str(st.column(0)?).trim()
+            if !v.is_empty() { found = .Some(move v) }
+        }
+    }
+    let _ = (try finish_lake_stmt(move st, mut db)).ok()
+    found
+}
+
+/// Probe raw SQLite bytes for an existing DuckLake version string (works on legacy `.db` fixtures).
+pub fn probe_sqlite_bytes_version(bytes: [u8]) -> Option<str> {
+    if !CatalogState.is_sqlite_bytes(bytes) { return .None }
+    provide { std.sys.MemFs } {
+        let db_r = try bsqlite.Database.open_memory(bytes, .Reader)
+        let .Ok(db) = move db_r else { return .None }
+        defer { bsqlite.Database.close(move db) }
+        probe_sqlite_version(mut db)
+    }
+}
+
+/// Execute a parameterized query against `bsqlite.Database` and return `SqlRows`.
+pub fn sqlite_query_rows(
+    mut db: bsqlite.Database,
+    sql_text: str,
+    params: [SqlVal],
+) -> SqlRows needs { std.sys.Fs } fails { Error } {
+    let st = try { db.prepare(sql_text)? } catch {
+        e => fail .Catalog { message: "SQLite prepare failed ($sql_text): ${e}" }
+    }
+    let rows: Vec<SqlRow> = []
+    let cols: Vec<str> = []
+    let qres = try {
+        for i in 0..params.len() {
+            st.bind((i + 1).to_i64().to_u32(), sql_val_to_bsqlite(params[i]))?
+        }
+        let cc = st.column_count()
+        for ci in 0..cc {
+            cols.push("c$ci")
+        }
+        while st.step(mut db)? is .Row {
+            let rvals: Vec<SqlVal> = Vec.with_capacity(cc.to_u64())
+            for ci in 0..cc {
+                rvals.push(lake_val_to_sql(st.column(ci)?))
+            }
+            rows.push(SqlRow { cols: move rvals })
+        }
+    }
+    let fin = try finish_lake_stmt(move st, mut db)
+    if qres is .Err(e) { fail .Catalog { message: "SQLite query failed: ${e}" } }
+    if fin is .Err(fe) { fail .Catalog { message: "SQLite finish failed: ${fe}" } }
+    SqlRows { columns: move cols, rows: move rows }
+}
+
+priv fn sqlite_try_query(mut db: bsqlite.Database, sql_text: str) -> Option<SqlRows> needs { std.sys.Fs } {
+    (try sqlite_query_rows(mut db, sql_text, [])).ok()
+}
+
+/// Load a complete normalized `RelationalCatalog` from any SQLite DuckLake DB (v0.1 through v2.0).
+pub fn load_relational_from_sqlite_db(mut db: bsqlite.Database) -> RelationalCatalog needs { std.sys.Fs } fails { Error } {
+    let cat = RelationalCatalog {}
+
+    // 1. ducklake_metadata (v0.1/v0.2 have 2 cols, v0.3+ have scope/scope_id)
+    let meta_rows = sqlite_try_query(mut db, "SELECT key, value, scope, scope_id FROM ducklake_metadata")
+        ?? (sqlite_try_query(mut db, "SELECT key, value, NULL, NULL FROM ducklake_metadata")
+            ?? SqlRows { columns: [], rows: [] })
+    for r in meta_rows.rows {
+        if r.cols.len() < 2 { continue }
+        let k = r.cols[0].as_str()
+        let v = r.cols[1].as_str()
+        let sc: Option<str> = if r.cols.len() >= 3 { r.cols[2].as_opt_str() } else { .None }
+        let sid: Option<i64> = if r.cols.len() >= 4 { r.cols[3].as_opt_i64() } else { .None }
+        if k == "data_path" && !v.is_empty() { cat.data_path = trim_slash(v) }
+        else if k == "catalog_name" && !v.is_empty() { cat.catalog_name = v.clone() }
+        else if k == "catalog_uri" && !v.is_empty() { cat.catalog_uri = v.clone() }
+        else if k == "version" {
+            if DuckLakeVersion.parse(v) is .Some(dv) { cat.version = dv }
+        }
+        cat.metadata.push(MetadataRow { key: k, value: v, scope: sc, scope_id: sid })
+    }
+
+    // 2. ducklake_snapshot
+    let snap_rows = sqlite_try_query(
+        mut db,
+        "SELECT snapshot_id, COALESCE(snapshot_time, 0), COALESCE(schema_version, 0), COALESCE(next_catalog_id, 1), COALESCE(next_file_id, 1), COALESCE(branch_id, 0) FROM ducklake_snapshot ORDER BY snapshot_id ASC",
+    ) ?? (sqlite_try_query(
+        mut db,
+        "SELECT snapshot_id, COALESCE(snapshot_time, 0), COALESCE(schema_version, 0), COALESCE(next_catalog_id, 1), COALESCE(next_file_id, 1), 0 FROM ducklake_snapshot ORDER BY snapshot_id ASC",
+    ) ?? SqlRows { columns: [], rows: [] })
+    for r in snap_rows.rows {
+        if r.cols.len() < 5 { continue }
+        let sid = r.cols[0].as_i64(0)
+        let raw_ts = r.cols[1].as_i64(0)
+        cat.snapshots.push(SnapshotRow {
+            snapshot_id: sid
+            snapshot_time_us: raw_ts
+            schema_version: r.cols[2].as_i64(0)
+            next_catalog_id: r.cols[3].as_i64(1)
+            next_file_id: r.cols[4].as_i64(1)
+            branch_id: if r.cols.len() >= 6 { r.cols[5].as_i64(0) } else { 0 }
+        })
+    }
+
+    // 3. ducklake_snapshot_changes (fallback to legacy `ducklake_snapshot.changes` if absent)
+    if sqlite_try_query(
+        mut db,
+        "SELECT snapshot_id, COALESCE(changes_made, ''), author, commit_message, commit_extra_info, COALESCE(branch_id, 0) FROM ducklake_snapshot_changes ORDER BY snapshot_id ASC",
+    ) is .Some(sc_rows) {
+        for r in sc_rows.rows {
+            if r.cols.len() < 2 { continue }
+            cat.snapshot_changes.push(SnapshotChangesRow {
+                snapshot_id: r.cols[0].as_i64(0)
+                changes_made: r.cols[1].as_str()
+                author: if r.cols.len() >= 3 { r.cols[2].as_opt_str() } else { .None }
+                commit_message: if r.cols.len() >= 4 { r.cols[3].as_opt_str() } else { .None }
+                commit_extra_info: if r.cols.len() >= 5 { r.cols[4].as_opt_str() } else { .None }
+                branch_id: if r.cols.len() >= 6 { r.cols[5].as_i64(0) } else { 0 }
+            })
+        }
+    } else if sqlite_try_query(
+        mut db,
+        "SELECT snapshot_id, COALESCE(changes_made, ''), author, commit_message, commit_extra_info FROM ducklake_snapshot_changes ORDER BY snapshot_id ASC",
+    ) is .Some(sc_rows2) {
+        for r in sc_rows2.rows {
+            if r.cols.len() < 2 { continue }
+            cat.snapshot_changes.push(SnapshotChangesRow {
+                snapshot_id: r.cols[0].as_i64(0)
+                changes_made: r.cols[1].as_str()
+                author: if r.cols.len() >= 3 { r.cols[2].as_opt_str() } else { .None }
+                commit_message: if r.cols.len() >= 4 { r.cols[3].as_opt_str() } else { .None }
+                commit_extra_info: if r.cols.len() >= 5 { r.cols[4].as_opt_str() } else { .None }
+            })
+        }
+    } else if sqlite_try_query(mut db, "SELECT snapshot_id, COALESCE(changes, '') FROM ducklake_snapshot ORDER BY snapshot_id ASC") is .Some(leg_sc) {
+        for r in leg_sc.rows {
+            if r.cols.len() < 2 { continue }
+            cat.snapshot_changes.push(SnapshotChangesRow {
+                snapshot_id: r.cols[0].as_i64(0)
+                changes_made: r.cols[1].as_str()
+            })
+        }
+    }
+
+    // 4. ducklake_schema
+    let sch_rows = sqlite_try_query(
+        mut db,
+        "SELECT schema_id, COALESCE(schema_uuid, ''), begin_snapshot, end_snapshot, schema_name, COALESCE(path, ''), COALESCE(path_is_relative, 1) FROM ducklake_schema ORDER BY schema_id ASC",
+    ) ?? (sqlite_try_query(
+        mut db,
+        "SELECT schema_id, '', begin_snapshot, end_snapshot, schema_name, '', 1 FROM ducklake_schema ORDER BY schema_id ASC",
+    ) ?? SqlRows { columns: [], rows: [] })
+    for r in sch_rows.rows {
+        if r.cols.len() < 5 { continue }
+        cat.schemas.push(SchemaRow {
+            schema_id: r.cols[0].as_i64(0)
+            schema_uuid: r.cols[1].as_str()
+            begin_snapshot: r.cols[2].as_i64(0)
+            end_snapshot: r.cols[3].as_opt_i64()
+            schema_name: r.cols[4].as_str()
+            path: if r.cols.len() >= 6 { r.cols[5].as_str() } else { "" }
+            path_is_relative: if r.cols.len() >= 7 { r.cols[6].as_bool(true) } else { true }
+        })
+    }
+
+    // 5. ducklake_table
+    let tbl_rows = sqlite_try_query(
+        mut db,
+        "SELECT table_id, COALESCE(table_uuid, ''), begin_snapshot, end_snapshot, COALESCE(schema_id, 0), table_name, COALESCE(path, ''), COALESCE(path_is_relative, 1) FROM ducklake_table ORDER BY table_id ASC, begin_snapshot ASC",
+    ) ?? SqlRows { columns: [], rows: [] }
+    for r in tbl_rows.rows {
+        if r.cols.len() < 6 { continue }
+        cat.tables.push(TableRow {
+            table_id: r.cols[0].as_i64(0)
+            table_uuid: r.cols[1].as_str()
+            begin_snapshot: r.cols[2].as_i64(0)
+            end_snapshot: r.cols[3].as_opt_i64()
+            schema_id: r.cols[4].as_i64(0)
+            table_name: r.cols[5].as_str()
+            path: if r.cols.len() >= 7 { r.cols[6].as_str() } else { "" }
+            path_is_relative: if r.cols.len() >= 8 { r.cols[7].as_bool(true) } else { true }
+        })
+    }
+
+    // 6. ducklake_view
+    if sqlite_try_query(
+        mut db,
+        "SELECT view_id, COALESCE(view_uuid, ''), begin_snapshot, end_snapshot, COALESCE(schema_id, 0), view_name, COALESCE(dialect, 'duckdb'), COALESCE(sql, ''), COALESCE(column_aliases, '') FROM ducklake_view ORDER BY view_id ASC",
+    ) is .Some(vw_rows) {
+        for r in vw_rows.rows {
+            if r.cols.len() < 8 { continue }
+            cat.views.push(ViewRow {
+                view_id: r.cols[0].as_i64(0)
+                view_uuid: r.cols[1].as_str()
+                begin_snapshot: r.cols[2].as_i64(0)
+                end_snapshot: r.cols[3].as_opt_i64()
+                schema_id: r.cols[4].as_i64(0)
+                view_name: r.cols[5].as_str()
+                dialect: r.cols[6].as_str()
+                sql: r.cols[7].as_str()
+                column_aliases: if r.cols.len() >= 9 { r.cols[8].as_str() } else { "" }
+            })
+        }
+    }
+
+    // 7. ducklake_column
+    let col_rows = sqlite_try_query(
+        mut db,
+        "SELECT column_id, begin_snapshot, end_snapshot, table_id, COALESCE(column_order, 0), column_name, column_type, initial_default, default_value, COALESCE(nulls_allowed, 1), parent_column FROM ducklake_column ORDER BY table_id ASC, column_order ASC, begin_snapshot ASC",
+    ) ?? (sqlite_try_query(
+        mut db,
+        "SELECT column_id, begin_snapshot, end_snapshot, table_id, COALESCE(column_order, 0), column_name, column_type, NULL, NULL, 1, NULL FROM ducklake_column ORDER BY table_id ASC, column_order ASC",
+    ) ?? SqlRows { columns: [], rows: [] })
+    for r in col_rows.rows {
+        if r.cols.len() < 7 { continue }
+        cat.columns.push(ColumnRow {
+            column_id: r.cols[0].as_i64(0)
+            begin_snapshot: r.cols[1].as_i64(0)
+            end_snapshot: r.cols[2].as_opt_i64()
+            table_id: r.cols[3].as_i64(0)
+            column_order: r.cols[4].as_i64(0)
+            column_name: r.cols[5].as_str()
+            column_type: r.cols[6].as_str()
+            initial_default: if r.cols.len() >= 8 { r.cols[7].as_opt_str() } else { .None }
+            default_value: if r.cols.len() >= 9 { r.cols[8].as_opt_str() } else { .None }
+            nulls_allowed: if r.cols.len() >= 10 { r.cols[9].as_bool(true) } else { true }
+            parent_column: if r.cols.len() >= 11 { r.cols[10].as_opt_i64() } else { .None }
+        })
+    }
+
+    // 8. ducklake_data_file
+    let df_rows = sqlite_try_query(
+        mut db,
+        "SELECT data_file_id, table_id, begin_snapshot, end_snapshot, COALESCE(file_order, 0), path, COALESCE(path_is_relative, 1), COALESCE(file_format, 'parquet'), COALESCE(record_count, 0), COALESCE(file_size_bytes, 0), COALESCE(footer_size, 0), COALESCE(row_id_start, 0), partition_id, COALESCE(encryption_key, '') FROM ducklake_data_file ORDER BY data_file_id ASC",
+    ) ?? (sqlite_try_query(
+        mut db,
+        "SELECT data_file_id, table_id, begin_snapshot, end_snapshot, 0, path, COALESCE(path_is_relative, 1), 'parquet', COALESCE(record_count, 0), COALESCE(file_size_bytes, 0), COALESCE(footer_size, 0), 0, NULL, '' FROM ducklake_data_file ORDER BY data_file_id ASC",
+    ) ?? SqlRows { columns: [], rows: [] })
+    for r in df_rows.rows {
+        if r.cols.len() < 11 { continue }
+        cat.data_files.push(DataFileRow {
+            data_file_id: r.cols[0].as_i64(0)
+            table_id: r.cols[1].as_i64(0)
+            begin_snapshot: r.cols[2].as_i64(0)
+            end_snapshot: r.cols[3].as_opt_i64()
+            file_order: r.cols[4].as_i64(0)
+            path: r.cols[5].as_str()
+            path_is_relative: r.cols[6].as_bool(true)
+            file_format: r.cols[7].as_str()
+            record_count: r.cols[8].as_i64(0)
+            file_size_bytes: r.cols[9].as_i64(0)
+            footer_size: r.cols[10].as_i64(0)
+            row_id_start: if r.cols.len() >= 12 { r.cols[11].as_i64(0) } else { 0 }
+            partition_id: if r.cols.len() >= 13 { r.cols[12].as_opt_i64() } else { .None }
+            encryption_key: if r.cols.len() >= 14 { r.cols[13].as_str() } else { "" }
+        })
+    }
+
+    // 9. ducklake_delete_file
+    let del_rows = sqlite_try_query(
+        mut db,
+        "SELECT delete_file_id, table_id, begin_snapshot, end_snapshot, data_file_id, path, COALESCE(path_is_relative, 1), COALESCE(format, 'parquet'), COALESCE(delete_count, 0), COALESCE(file_size_bytes, 0), COALESCE(footer_size, 0) FROM ducklake_delete_file ORDER BY delete_file_id ASC",
+    ) ?? SqlRows { columns: [], rows: [] }
+    for r in del_rows.rows {
+        if r.cols.len() < 9 { continue }
+        cat.delete_files.push(DeleteFileRow {
+            delete_file_id: r.cols[0].as_i64(0)
+            table_id: r.cols[1].as_i64(0)
+            begin_snapshot: r.cols[2].as_i64(0)
+            end_snapshot: r.cols[3].as_opt_i64()
+            data_file_id: r.cols[4].as_i64(0)
+            path: r.cols[5].as_str()
+            path_is_relative: r.cols[6].as_bool(true)
+            format: r.cols[7].as_str()
+            delete_count: r.cols[8].as_i64(0)
+            file_size_bytes: if r.cols.len() >= 10 { r.cols[9].as_i64(0) } else { 0 }
+            footer_size: if r.cols.len() >= 11 { r.cols[10].as_i64(0) } else { 0 }
+        })
+    }
+
+    // 10. ducklake_file_column_stats (with fallback to legacy ducklake_file_column_statistics)
+    let fcs_rows = sqlite_try_query(
+        mut db,
+        "SELECT data_file_id, table_id, column_id, COALESCE(column_size_bytes, 0), COALESCE(value_count, 0), COALESCE(null_count, 0), min_value, max_value, contains_nan FROM ducklake_file_column_stats ORDER BY data_file_id ASC, column_id ASC",
+    ) ?? (sqlite_try_query(
+        mut db,
+        "SELECT data_file_id, table_id, column_id, COALESCE(column_size_bytes, 0), COALESCE(value_count, 0), COALESCE(null_count, 0), min_value, max_value, contains_nan FROM ducklake_file_column_statistics ORDER BY data_file_id ASC, column_id ASC",
+    ) ?? SqlRows { columns: [], rows: [] })
+    for r in fcs_rows.rows {
+        if r.cols.len() < 8 { continue }
+        cat.file_column_stats.push(FileColumnStatsRow {
+            data_file_id: r.cols[0].as_i64(0)
+            table_id: r.cols[1].as_i64(0)
+            column_id: r.cols[2].as_i64(0)
+            column_size_bytes: r.cols[3].as_i64(0)
+            value_count: r.cols[4].as_i64(0)
+            null_count: r.cols[5].as_i64(0)
+            min_value: r.cols[6].as_opt_str()
+            max_value: r.cols[7].as_opt_str()
+            contains_nan: if r.cols.len() >= 9 && !(r.cols[8] is .Null) { .Some(r.cols[8].as_bool(false)) } else { .None }
+        })
+    }
+
+    // 11. ducklake_table_stats, table_column_stats, schema_versions, scheduled_deletions, tags, column_tags, branches, partitions
+    if sqlite_try_query(mut db, "SELECT table_id, COALESCE(record_count, 0), COALESCE(next_row_id, 0), COALESCE(file_size_bytes, 0) FROM ducklake_table_stats") is .Some(ts_rows) {
+        for r in ts_rows.rows {
+            if r.cols.len() < 4 { continue }
+            cat.table_stats.push(TableStatsRow {
+                table_id: r.cols[0].as_i64(0)
+                record_count: r.cols[1].as_i64(0)
+                next_row_id: r.cols[2].as_i64(0)
+                file_size_bytes: r.cols[3].as_i64(0)
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT table_id, column_id, COALESCE(contains_null, 0), COALESCE(contains_nan, 0), min_value, max_value FROM ducklake_table_column_stats") is .Some(tcs_rows) {
+        for r in tcs_rows.rows {
+            if r.cols.len() < 6 { continue }
+            cat.table_column_stats.push(TableColumnStatsRow {
+                table_id: r.cols[0].as_i64(0)
+                column_id: r.cols[1].as_i64(0)
+                contains_null: r.cols[2].as_bool(false)
+                has_contains_null: true
+                contains_nan: r.cols[3].as_bool(false)
+                has_contains_nan: true
+                min_value: r.cols[4].as_opt_str()
+                max_value: r.cols[5].as_opt_str()
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT begin_snapshot, schema_version, table_id, COALESCE(branch_id, 0) FROM ducklake_schema_versions") is .Some(sv_rows) {
+        for r in sv_rows.rows {
+            if r.cols.len() < 2 { continue }
+            cat.schema_versions.push(SchemaVersionRow {
+                begin_snapshot: r.cols[0].as_i64(0)
+                schema_version: r.cols[1].as_i64(0)
+                table_id: if r.cols.len() >= 3 { r.cols[2].as_opt_i64() } else { .None }
+                branch_id: if r.cols.len() >= 4 { r.cols[3].as_i64(0) } else { 0 }
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT COALESCE(data_file_id, 0), path, COALESCE(path_is_relative, 1), COALESCE(schedule_start, 0), COALESCE(file_size_bytes, 0) FROM ducklake_files_scheduled_for_deletion") is .Some(sd_rows) {
+        for r in sd_rows.rows {
+            if r.cols.len() < 2 { continue }
+            cat.scheduled_deletions.push(ScheduledDeletionRow {
+                data_file_id: r.cols[0].as_i64(0)
+                path: r.cols[1].as_str()
+                path_is_relative: if r.cols.len() >= 3 { r.cols[2].as_bool(true) } else { true }
+                schedule_start_us: if r.cols.len() >= 4 { r.cols[3].as_i64(0) } else { 0 }
+                file_size_bytes: if r.cols.len() >= 5 { r.cols[4].as_i64(0) } else { 0 }
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT object_id, begin_snapshot, end_snapshot, key, value FROM ducklake_tag") is .Some(tg_rows) {
+        for r in tg_rows.rows {
+            if r.cols.len() < 5 { continue }
+            cat.tags.push(TagRow {
+                object_id: r.cols[0].as_i64(0)
+                begin_snapshot: r.cols[1].as_i64(0)
+                end_snapshot: r.cols[2].as_opt_i64()
+                key: r.cols[3].as_str()
+                value: r.cols[4].as_str()
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT table_id, column_id, begin_snapshot, end_snapshot, key, value FROM ducklake_column_tag") is .Some(ctg_rows) {
+        for r in ctg_rows.rows {
+            if r.cols.len() < 6 { continue }
+            cat.column_tags.push(ColumnTagRow {
+                table_id: r.cols[0].as_i64(0)
+                column_id: r.cols[1].as_i64(0)
+                begin_snapshot: r.cols[2].as_i64(0)
+                end_snapshot: r.cols[3].as_opt_i64()
+                key: r.cols[4].as_str()
+                value: r.cols[5].as_str()
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT branch_id, branch_name, parent_id, parent_branch_snapshot FROM ducklake_branch") is .Some(br_rows) {
+        for r in br_rows.rows {
+            if r.cols.len() < 2 { continue }
+            cat.branches.push(BranchRow {
+                branch_id: r.cols[0].as_i64(0)
+                branch_name: r.cols[1].as_str()
+                parent_id: if r.cols.len() >= 3 { r.cols[2].as_opt_i64() } else { .None }
+                parent_branch_snapshot: if r.cols.len() >= 4 { r.cols[3].as_opt_i64() } else { .None }
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT partition_id, table_id, begin_snapshot, end_snapshot FROM ducklake_partition_info") is .Some(pi_rows) {
+        for r in pi_rows.rows {
+            if r.cols.len() < 3 { continue }
+            cat.partition_infos.push(PartitionInfoRow {
+                partition_id: r.cols[0].as_i64(0)
+                table_id: r.cols[1].as_i64(0)
+                begin_snapshot: r.cols[2].as_i64(0)
+                end_snapshot: if r.cols.len() >= 4 { r.cols[3].as_opt_i64() } else { .None }
+            })
+        }
+    }
+    if sqlite_try_query(mut db, "SELECT partition_id, table_id, partition_key_index, column_id, transform FROM ducklake_partition_column") is .Some(pc_rows) {
+        for r in pc_rows.rows {
+            if r.cols.len() < 5 { continue }
+            cat.partition_columns.push(PartitionColumnRow {
+                partition_id: r.cols[0].as_i64(0)
+                table_id: r.cols[1].as_i64(0)
+                partition_key_index: r.cols[2].as_i64(0)
+                column_id: r.cols[3].as_i64(0)
+                transform: r.cols[4].as_str()
+            })
+        }
+    }
+
+    cat
+}
+
+priv fn sqlite_exec_params(
+    mut db: bsqlite.Database,
+    sql_text: str,
+    params: [SqlVal],
+) needs { std.sys.Fs } fails { Error } {
+    let st = try { db.prepare(sql_text)? } catch {
+        e => fail .Catalog { message: "SQLite prepare failed ($sql_text): ${e}" }
+    }
+    let res = try {
+        for i in 0..params.len() {
+            st.bind((i + 1).to_i64().to_u32(), sql_val_to_bsqlite(params[i]))?
+        }
+        while st.step(mut db)? is .Row {}
+    }
+    let fin = try finish_lake_stmt(move st, mut db)
+    if res is .Err(e) { fail .Catalog { message: "SQLite exec failed ($sql_text): ${e}" } }
+    if fin is .Err(fe) { fail .Catalog { message: "SQLite finish failed: ${fe}" } }
+}
+
+/// Atomically persist all 18+ tables of a `RelationalCatalog` into an open SQLite database.
+pub fn save_relational_to_sqlite_db(
+    mut db: bsqlite.Database,
+    cat: RelationalCatalog,
+) needs { std.sys.Fs } fails { Error } {
+    validate_relational_invariants(cat)?
+    ensure_sqlite_ducklake_ddl(mut db)?
+
+    let already_in_tx = db.is_in_transaction()
+    if !already_in_tx {
+        try { let _ = db.exec("BEGIN")? } catch {
+            e => fail .Catalog { message: "SQLite DuckLake BEGIN failed: ${e}" }
+        }
+    }
+    let committed = false
+    defer {
+        if !already_in_tx && !committed && db.is_in_transaction() {
+            let _ = (try db.exec("ROLLBACK")).ok()
+        }
+    }
+
+    // Clear and replace normalized rows inside the atomic SQL transaction so deleted/rolled-back rows never linger.
+    for tname in official_metadata_table_names() {
+        try { let _ = db.exec("DELETE FROM $tname")? } catch {
+            e => fail .Catalog { message: "SQLite DuckLake clear $tname failed: ${e}" }
+        }
+    }
+
+    for m in cat.metadata {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_metadata (key, value, scope, scope_id) VALUES (?, ?, ?, ?)",
+            [
+                .Text(m.key.clone()),
+                .Text(m.value.clone()),
+                match m.scope { .Some(s) => .Text(s.clone()), .None => .Null },
+                match m.scope_id { .Some(id) => .Int(id), .None => .Null },
+            ],
+        )?
+    }
+    for s in cat.snapshots {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id, branch_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                .Int(s.snapshot_id),
+                .Int(s.snapshot_time_us),
+                .Int(s.schema_version),
+                .Int(s.next_catalog_id),
+                .Int(s.next_file_id),
+                .Int(s.branch_id),
+            ],
+        )?
+    }
+    for sc in cat.snapshot_changes {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_snapshot_changes (snapshot_id, changes_made, author, commit_message, commit_extra_info, branch_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                .Int(sc.snapshot_id),
+                .Text(sc.changes_made.clone()),
+                match sc.author { .Some(a) => .Text(a.clone()), .None => .Null },
+                match sc.commit_message { .Some(cm) => .Text(cm.clone()), .None => .Null },
+                match sc.commit_extra_info { .Some(ex) => .Text(ex.clone()), .None => .Null },
+                .Int(sc.branch_id),
+            ],
+        )?
+    }
+    for sch in cat.schemas {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_schema (schema_id, schema_uuid, begin_snapshot, end_snapshot, schema_name, path, path_is_relative, parent_schema_id, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(sch.schema_id),
+                .Text(sch.schema_uuid.clone()),
+                .Int(sch.begin_snapshot),
+                match sch.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Text(sch.schema_name.clone()),
+                .Text(sch.path.clone()),
+                .Bool(sch.path_is_relative),
+                match sch.parent_schema_id { .Some(v) => .Int(v), .None => .Null },
+                .Int(sch.branch_id),
+            ],
+        )?
+    }
+    for tbl in cat.tables {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_table (table_id, table_uuid, begin_snapshot, end_snapshot, schema_id, table_name, path, path_is_relative, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(tbl.table_id),
+                .Text(tbl.table_uuid.clone()),
+                .Int(tbl.begin_snapshot),
+                match tbl.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Int(tbl.schema_id),
+                .Text(tbl.table_name.clone()),
+                .Text(tbl.path.clone()),
+                .Bool(tbl.path_is_relative),
+                .Int(tbl.branch_id),
+            ],
+        )?
+    }
+    for vw in cat.views {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_view (view_id, view_uuid, begin_snapshot, end_snapshot, schema_id, view_name, dialect, sql, column_aliases, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(vw.view_id),
+                .Text(vw.view_uuid.clone()),
+                .Int(vw.begin_snapshot),
+                match vw.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Int(vw.schema_id),
+                .Text(vw.view_name.clone()),
+                .Text(vw.dialect.clone()),
+                .Text(vw.sql.clone()),
+                .Text(vw.column_aliases.clone()),
+                .Int(vw.branch_id),
+            ],
+        )?
+    }
+    for col in cat.columns {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_column (column_id, begin_snapshot, end_snapshot, table_id, column_order, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(col.column_id),
+                .Int(col.begin_snapshot),
+                match col.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Int(col.table_id),
+                .Int(col.column_order),
+                .Text(col.column_name.clone()),
+                .Text(col.column_type.clone()),
+                match col.initial_default { .Some(s) => .Text(s.clone()), .None => .Null },
+                match col.default_value { .Some(s) => .Text(s.clone()), .None => .Null },
+                .Bool(col.nulls_allowed),
+                match col.parent_column { .Some(v) => .Int(v), .None => .Null },
+                .Int(col.branch_id),
+            ],
+        )?
+    }
+    for df in cat.data_files {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_data_file (data_file_id, table_id, begin_snapshot, end_snapshot, file_order, path, path_is_relative, file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id, encryption_key, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(df.data_file_id),
+                .Int(df.table_id),
+                .Int(df.begin_snapshot),
+                match df.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Int(df.file_order),
+                .Text(df.path.clone()),
+                .Bool(df.path_is_relative),
+                .Text(df.file_format.clone()),
+                .Int(df.record_count),
+                .Int(df.file_size_bytes),
+                .Int(df.footer_size),
+                .Int(df.row_id_start),
+                match df.partition_id { .Some(v) => .Int(v), .None => .Null },
+                .Text(df.encryption_key.clone()),
+                .Int(df.branch_id),
+            ],
+        )?
+    }
+    for del in cat.delete_files {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_delete_file (delete_file_id, table_id, begin_snapshot, end_snapshot, data_file_id, path, path_is_relative, format, delete_count, file_size_bytes, footer_size, encryption_key, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(del.delete_file_id),
+                .Int(del.table_id),
+                .Int(del.begin_snapshot),
+                match del.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Int(del.data_file_id),
+                .Text(del.path.clone()),
+                .Bool(del.path_is_relative),
+                .Text(del.format.clone()),
+                .Int(del.delete_count),
+                .Int(del.file_size_bytes),
+                .Int(del.footer_size),
+                .Text(del.encryption_key.clone()),
+                .Int(del.branch_id),
+            ],
+        )?
+    }
+    for fcs in cat.file_column_stats {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_file_column_stats (data_file_id, table_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(fcs.data_file_id),
+                .Int(fcs.table_id),
+                .Int(fcs.column_id),
+                .Int(fcs.column_size_bytes),
+                .Int(fcs.value_count),
+                .Int(fcs.null_count),
+                match fcs.min_value { .Some(s) => .Text(s.clone()), .None => .Null },
+                match fcs.max_value { .Some(s) => .Text(s.clone()), .None => .Null },
+                match fcs.contains_nan { .Some(b) => .Bool(b), .None => .Null },
+            ],
+        )?
+    }
+    for ts in cat.table_stats {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_table_stats (table_id, record_count, next_row_id, file_size_bytes) VALUES (?, ?, ?, ?)",
+            [.Int(ts.table_id), .Int(ts.record_count), .Int(ts.next_row_id), .Int(ts.file_size_bytes)],
+        )?
+    }
+    for tcs in cat.table_column_stats {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_table_column_stats (table_id, column_id, contains_null, contains_nan, min_value, max_value) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                .Int(tcs.table_id),
+                .Int(tcs.column_id),
+                .Bool(tcs.contains_null),
+                .Bool(tcs.contains_nan),
+                match tcs.min_value { .Some(s) => .Text(s.clone()), .None => .Null },
+                match tcs.max_value { .Some(s) => .Text(s.clone()), .None => .Null },
+            ],
+        )?
+    }
+    for pi in cat.partition_infos {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_partition_info (partition_id, table_id, begin_snapshot, end_snapshot, branch_id) VALUES (?, ?, ?, ?, ?)",
+            [
+                .Int(pi.partition_id),
+                .Int(pi.table_id),
+                .Int(pi.begin_snapshot),
+                match pi.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Int(pi.branch_id),
+            ],
+        )?
+    }
+    for pc in cat.partition_columns {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_partition_column (partition_id, table_id, partition_key_index, column_id, transform) VALUES (?, ?, ?, ?, ?)",
+            [.Int(pc.partition_id), .Int(pc.table_id), .Int(pc.partition_key_index), .Int(pc.column_id), .Text(pc.transform.clone())],
+        )?
+    }
+    for sv in cat.schema_versions {
+        sqlite_exec_params(
+            mut db,
+            "INSERT INTO ducklake_schema_versions (begin_snapshot, schema_version, table_id, branch_id) VALUES (?, ?, ?, ?)",
+            [
+                .Int(sv.begin_snapshot),
+                .Int(sv.schema_version),
+                match sv.table_id { .Some(v) => .Int(v), .None => .Null },
+                .Int(sv.branch_id),
+            ],
+        )?
+    }
+    for sd in cat.scheduled_deletions {
+        sqlite_exec_params(
+            mut db,
+            "INSERT INTO ducklake_files_scheduled_for_deletion (data_file_id, path, path_is_relative, schedule_start, file_size_bytes) VALUES (?, ?, ?, ?, ?)",
+            [.Int(sd.data_file_id), .Text(sd.path.clone()), .Bool(sd.path_is_relative), .Int(sd.schedule_start_us), .Int(sd.file_size_bytes)],
+        )?
+    }
+    for tg in cat.tags {
+        sqlite_exec_params(
+            mut db,
+            "INSERT INTO ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value, branch_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                .Int(tg.object_id),
+                .Int(tg.begin_snapshot),
+                match tg.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Text(tg.key.clone()),
+                .Text(tg.value.clone()),
+                .Int(tg.branch_id),
+            ],
+        )?
+    }
+    for ctg in cat.column_tags {
+        sqlite_exec_params(
+            mut db,
+            "INSERT INTO ducklake_column_tag (table_id, column_id, begin_snapshot, end_snapshot, key, value, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Int(ctg.table_id),
+                .Int(ctg.column_id),
+                .Int(ctg.begin_snapshot),
+                match ctg.end_snapshot { .Some(v) => .Int(v), .None => .Null },
+                .Text(ctg.key.clone()),
+                .Text(ctg.value.clone()),
+                .Int(ctg.branch_id),
+            ],
+        )?
+    }
+    for br in cat.branches {
+        sqlite_exec_params(
+            mut db,
+            "INSERT OR REPLACE INTO ducklake_branch (branch_id, branch_name, parent_id, parent_branch_snapshot) VALUES (?, ?, ?, ?)",
+            [
+                .Int(br.branch_id),
+                .Text(br.branch_name.clone()),
+                match br.parent_id { .Some(v) => .Int(v), .None => .Null },
+                match br.parent_branch_snapshot { .Some(v) => .Int(v), .None => .Null },
+            ],
+        )?
+    }
+
+    if !already_in_tx {
+        try { let _ = db.exec("COMMIT")? } catch {
+            e => fail .Catalog { message: "SQLite DuckLake COMMIT failed: ${e}" }
+        }
+        committed = true
+    }
+}
+
+/// Authoritative SQLite-backed catalog handle (re-opens WAL file cleanly per operation or holds
+/// in-memory MemFs image bytes for ObjectStore-backed catalogs).
+pub struct SqliteCatalog {
+    pub path: str
+    pub use_fs: bool
+    pub image_bytes: Vec<u8> = []
+    pub in_tx: bool = false
+    pub tx_backup_bytes: Vec<u8> = []
+    pub cached_state: RelationalCatalog
+}
+
+/// Open or initialize a SQLite-backed DuckLake catalog from raw bytes (portable `MemFs`) with
+/// real version detection and optional automatic migration.
+pub fn SqliteCatalog.open_bytes(
+    bytes: [u8],
+    catalog_name: str,
+    catalog_uri: str,
+    data_path: str,
+    target_version: str,
+    automatic_migration: bool,
+    now_us: i64,
+) -> (SqliteCatalog, MigrationReport) fails { Error } {
+    if bytes.is_empty() {
+        let ver = DuckLakeVersion.parse(target_version) ?? .V1_0
+        let init_cat = init_relational_catalog(catalog_name, catalog_uri, data_path, ver, now_us)
+        let img = encode_relational_sqlite_bytes(init_cat)?
+        return (
+            SqliteCatalog {
+                path: ""
+                use_fs: false
+                image_bytes: move img
+                cached_state: move init_cat
+            },
+            MigrationReport {
+                detected_version: ver.label()
+                target_version: target_version.clone()
+                migrated: false
+                steps_applied: []
+                from_sqlite: true
+            },
+        )
+    }
+    if !CatalogState.is_sqlite_bytes(bytes) {
+        fail .Catalog { message: "invalid SQLite 3 magic header for DuckLake catalog" }
+    }
+    let loaded = decode_relational_sqlite_bytes(bytes)?
+    if !catalog_name.is_empty() { loaded.catalog_name = catalog_name.clone() }
+    if !catalog_uri.is_empty() { loaded.catalog_uri = catalog_uri.clone() }
+    if !data_path.is_empty() && loaded.data_path.is_empty() { loaded.data_path = trim_slash(data_path) }
+
+    let found_ver = detect_version_from_metadata(loaded.metadata.view_of()) ?? DEFAULT_TARGET_VERSION
+    let needs_mig = check_version_compatibility(found_ver, target_version, automatic_migration)?
+    let steps: Vec<str> = []
+    if needs_mig {
+        steps = planned_migration_steps(found_ver, target_version)
+        let mem = MemoryCatalog.from_relational(loaded)
+        let _ = mem.migrate_to(target_version, true)?
+        loaded = move mem.state
+    }
+    let img = if needs_mig {
+        encode_relational_sqlite_bytes(loaded)?
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(bytes.len())
+        for b in bytes { v.push(b) }
+        v
+    }
+    (
+        SqliteCatalog {
+            path: ""
+            use_fs: false
+            image_bytes: move img
+            cached_state: move loaded
+        },
+        MigrationReport {
+            detected_version: found_ver
+            target_version: target_version.clone()
+            migrated: needs_mig
+            steps_applied: move steps
+            from_sqlite: true
+        },
+    )
+}
+
+/// Open or initialize an on-disk ACID WAL SQLite DuckLake catalog file with real version detection
+/// and automatic migration.
+pub fn SqliteCatalog.open_file(
+    path: str,
+    catalog_name: str,
+    data_path: str,
+    target_version: str,
+    automatic_migration: bool,
+    now_us: i64,
+) -> (SqliteCatalog, MigrationReport) needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail .Catalog { message: "DuckLake SQLite catalog path must not be empty" }
+    }
+    let db = try { bsqlite.Database.open_rw(path)? } catch {
+        e => fail .Catalog { message: "open_rw DuckLake SQLite '$path' failed: ${e}" }
+    }
+    defer { bsqlite.Database.close(move db) }
+
+    let _ = (try db.exec("PRAGMA journal_mode = WAL")).ok()
+    let existing_ver = probe_sqlite_version(mut db)
+
+    if existing_ver is .Some(found_ver) {
+        let needs_mig = check_version_compatibility(found_ver, target_version, automatic_migration)?
+        let loaded = load_relational_from_sqlite_db(mut db)?
+        if !catalog_name.is_empty() { loaded.catalog_name = catalog_name.clone() }
+        loaded.catalog_uri = "ducklake:sqlite:$path"
+        if !data_path.is_empty() { loaded.data_path = trim_slash(data_path) }
+        let steps: Vec<str> = []
+        if needs_mig {
+            steps = planned_migration_steps(found_ver, target_version)
+            let mem = MemoryCatalog.from_relational(loaded)
+            let _ = mem.migrate_to(target_version, true)?
+            loaded = move mem.state
+            // Upgrade legacy table schemas (columns, constraints, new v0.3-v2.0 tables) atomically.
+            try { let _ = db.exec("BEGIN")? } catch {
+                e => fail .Catalog { message: "SQLite DuckLake migration BEGIN failed: ${e}" }
+            }
+            let mig_ok = false
+            defer {
+                if !mig_ok && db.is_in_transaction() {
+                    let _ = (try db.exec("ROLLBACK")).ok()
+                }
+            }
+            for tname in official_metadata_table_names() {
+                try { let _ = db.exec("DROP TABLE IF EXISTS $tname")? } catch {
+                    e => fail .Catalog { message: "SQLite DuckLake migration DROP $tname failed: ${e}" }
+                }
+            }
+            save_relational_to_sqlite_db(mut db, loaded)?
+            try { let _ = db.exec("COMMIT")? } catch {
+                e => fail .Catalog { message: "SQLite DuckLake migration COMMIT failed: ${e}" }
+            }
+            mig_ok = true
+        }
+        return (
+            SqliteCatalog {
+                path: path.clone()
+                use_fs: true
+                cached_state: move loaded
+            },
+            MigrationReport {
+                detected_version: found_ver
+                target_version: target_version.clone()
+                migrated: needs_mig
+                steps_applied: move steps
+                from_sqlite: true
+            },
+        )
+    }
+
+    ensure_sqlite_ducklake_ddl(mut db)?
+    let ver = DuckLakeVersion.parse(target_version) ?? .V1_0
+    let init_cat = init_relational_catalog(catalog_name, "ducklake:sqlite:$path", data_path, ver, now_us)
+    save_relational_to_sqlite_db(mut db, init_cat)?
+    (
+        SqliteCatalog {
+            path: path.clone()
+            use_fs: true
+            cached_state: move init_cat
+        },
+        MigrationReport {
+            detected_version: ver.label()
+            target_version: target_version.clone()
+            migrated: false
+            steps_applied: []
+            from_sqlite: true
+        },
+    )
+}
+
+/// Encode a `RelationalCatalog` to SQLite 3 image bytes via `provide { std.sys.MemFs }`.
+pub fn encode_relational_sqlite_bytes(cat: RelationalCatalog) -> Vec<u8> fails { Error } {
+    provide { std.sys.MemFs } {
+        let db_path = "/ducklake_catalog.sqlite"
+        let db = try { bsqlite.Database.open_rw(db_path)? } catch {
+            e => fail .Catalog { message: "open_rw MemFs DuckLake catalog failed: ${e}" }
+        }
+        let wres = try save_relational_to_sqlite_db(mut db, cat)
+        bsqlite.Database.close(move db)
+        if wres is .Err(e) { fail e }
+        try { std.sys.Fs.read(db_path)? } catch {
+            e => fail .Catalog { message: "read MemFs DuckLake SQLite bytes failed: ${e}" }
+        }
+    }
+}
+
+/// Decode a `RelationalCatalog` from SQLite 3 image bytes via `provide { std.sys.MemFs }`.
+pub fn decode_relational_sqlite_bytes(bytes: [u8]) -> RelationalCatalog fails { Error } {
+    if !CatalogState.is_sqlite_bytes(bytes) {
+        fail .Catalog { message: "invalid SQLite 3 magic header for DuckLake catalog" }
+    }
+    provide { std.sys.MemFs } {
+        let db = try { bsqlite.Database.open_memory(bytes, .Reader)? } catch {
+            e => fail .Catalog { message: "open SQLite DuckLake bytes failed: ${e}" }
+        }
+        defer { bsqlite.Database.close(move db) }
+        load_relational_from_sqlite_db(mut db)?
+    }
+}
+
+pub fn SqliteCatalog.save_relational(
+    mut sc: SqliteCatalog,
+    next: RelationalCatalog,
+) needs { std.sys.Fs } fails { Error } {
+    if sc.use_fs {
+        let db = try { bsqlite.Database.open_rw(sc.path)? } catch {
+            e => fail .Catalog { message: "open_rw DuckLake SQLite '${sc.path}' failed: ${e}" }
+        }
+        defer { bsqlite.Database.close(move db) }
+        save_relational_to_sqlite_db(mut db, next)?
+        sc.cached_state = next.clone()
+    } else {
+        let img = encode_relational_sqlite_bytes(next)?
+        sc.image_bytes = move img
+        sc.cached_state = next.clone()
+    }
+}
+
+pub fn SqliteCatalog.reload(mut sc: SqliteCatalog) -> RelationalCatalog needs { std.sys.Fs } fails { Error } {
+    if sc.use_fs {
+        let db = try { bsqlite.Database.open_rw(sc.path)? } catch {
+            e => fail .Catalog { message: "open_rw DuckLake SQLite '${sc.path}' failed: ${e}" }
+        }
+        defer { bsqlite.Database.close(move db) }
+        let loaded = load_relational_from_sqlite_db(mut db)?
+        sc.cached_state = loaded.clone()
+        return loaded
+    }
+    if !sc.image_bytes.is_empty() {
+        let loaded = decode_relational_sqlite_bytes(sc.image_bytes.view_of())?
+        sc.cached_state = loaded.clone()
+        return loaded
+    }
+    sc.cached_state.clone()
+}
+
+// ============================================================================
+// Backwards-Compatible CatalogState SQLite Facades
+// ============================================================================
+
+/// Serialize `state` into a self-contained SQLite 3 DuckLake catalog image (via `provide { std.sys.MemFs }`).
+pub fn CatalogState.save_sqlite_bytes(state: CatalogState) -> Vec<u8> fails { Error } {
+    let rel = state.to_relational_catalog()
+    encode_relational_sqlite_bytes(rel)?
+}
+
+/// Load a `CatalogState` from an in-memory SQLite 3 DuckLake catalog image (via `provide { std.sys.MemFs }`).
+pub fn CatalogState.load_sqlite_bytes(bytes: [u8]) -> CatalogState fails { Error } {
+    let rel = decode_relational_sqlite_bytes(bytes)?
+    rel.to_catalog_state()
+}
+
+/// Open an existing on-disk SQLite-backed DuckLake catalog or initialize snapshot 0 in ACID WAL mode.
+pub fn CatalogState.open_or_init_sqlite_file(
+    path: str,
+    catalog_name: str,
+    data_path: str,
+) -> CatalogState needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let now_us = (std.sys.Clock.now() / 1000u64).to_i64()
+    let (sc, _) = SqliteCatalog.open_file(path, catalog_name, data_path, DEFAULT_TARGET_VERSION, true, now_us)?
+    sc.cached_state.to_catalog_state()
+}
+
+/// Persist `state` atomically (`BEGIN ... COMMIT`) to an on-disk SQLite WAL DuckLake catalog file.
+pub fn CatalogState.save_sqlite_file(
+    state: CatalogState,
+    path: str,
+) needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail .Catalog { message: "DuckLake SQLite catalog path must not be empty" }
+    }
+    let db = try { bsqlite.Database.open_rw(path)? } catch {
+        e => fail .Catalog { message: "open_rw DuckLake SQLite '$path' failed: ${e}" }
+    }
+    defer { bsqlite.Database.close(move db) }
+    let _ = (try db.exec("PRAGMA journal_mode = WAL")).ok()
+    let rel = state.to_relational_catalog()
+    save_relational_to_sqlite_db(mut db, rel)?
+}
+
+/// Read-only load of a `CatalogState` from an on-disk SQLite DuckLake catalog file.
+pub fn CatalogState.load_sqlite_file(path: str) -> CatalogState needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail .Catalog { message: "DuckLake SQLite catalog path must not be empty" }
+    }
+    let db = try { bsqlite.Database.open(path)? } catch {
+        e => fail .Catalog { message: "open DuckLake SQLite '$path' failed: ${e}" }
+    }
+    defer { bsqlite.Database.close(move db) }
+    let rel = load_relational_from_sqlite_db(mut db)?
+    rel.to_catalog_state()
+}

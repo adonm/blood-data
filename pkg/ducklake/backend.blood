@@ -1,0 +1,250 @@
+namespace ducklake
+
+/// Uniform authoritative SQL catalog connection supporting Memory and SQLite (with clean SQL
+/// dialect hooks for PostgreSQL and DuckDB metadata catalogs).
+pub enum CatalogConn {
+    Memory(MemoryCatalog)
+    Sqlite(SqliteCatalog)
+}
+
+pub fn CatalogConn.open_memory(
+    catalog_name: str,
+    catalog_uri: str,
+    data_path: str,
+    version: DuckLakeVersion,
+    now_us: i64,
+) -> CatalogConn {
+    .Memory(MemoryCatalog.open(catalog_name, catalog_uri, data_path, version, now_us))
+}
+
+pub fn CatalogConn.from_relational_memory(cat: RelationalCatalog) -> CatalogConn {
+    .Memory(MemoryCatalog.from_relational(cat))
+}
+
+pub fn CatalogConn.open_sqlite_bytes(
+    bytes: [u8],
+    catalog_name: str,
+    catalog_uri: str,
+    data_path: str,
+    target_version: str,
+    automatic_migration: bool,
+    now_us: i64,
+) -> (CatalogConn, MigrationReport) fails { Error } {
+    let (sc, rep) = SqliteCatalog.open_bytes(
+        bytes,
+        catalog_name,
+        catalog_uri,
+        data_path,
+        target_version,
+        automatic_migration,
+        now_us,
+    )?
+    (.Sqlite(move sc), rep)
+}
+
+pub fn CatalogConn.open_sqlite_file(
+    path: str,
+    catalog_name: str,
+    data_path: str,
+    target_version: str,
+    automatic_migration: bool,
+    now_us: i64,
+) -> (CatalogConn, MigrationReport) needs { std.sys.Fs } fails { Error } {
+    let (sc, rep) = SqliteCatalog.open_file(
+        path,
+        catalog_name,
+        data_path,
+        target_version,
+        automatic_migration,
+        now_us,
+    )?
+    (.Sqlite(move sc), rep)
+}
+
+pub fn CatalogConn.dialect(conn: CatalogConn) -> SqlDialect {
+    match conn {
+        .Memory(_) => .Memory
+        .Sqlite(_) => .Sqlite
+    }
+}
+
+pub fn CatalogConn.in_transaction(conn: CatalogConn) -> bool {
+    match conn {
+        .Memory(m) => m.in_transaction()
+        .Sqlite(s) => s.in_tx
+    }
+}
+
+pub fn CatalogConn.begin(mut conn: CatalogConn) fails { Error } {
+    match conn {
+        .Memory(m) => {
+            let mc = m.clone()
+            mc.begin()?
+            conn = .Memory(move mc)
+        }
+        .Sqlite(s) => {
+            let sc = s.clone()
+            if sc.in_tx { fail .Catalog { message: "SqliteCatalog transaction already active" } }
+            sc.in_tx = true
+            sc.tx_backup_bytes = sc.image_bytes.clone()
+            conn = .Sqlite(move sc)
+        }
+    }
+}
+
+pub fn CatalogConn.commit(mut conn: CatalogConn) fails { Error } {
+    match conn {
+        .Memory(m) => {
+            let mc = m.clone()
+            mc.commit()?
+            conn = .Memory(move mc)
+        }
+        .Sqlite(s) => {
+            let sc = s.clone()
+            if !sc.in_tx { fail .Catalog { message: "SqliteCatalog commit with no active transaction" } }
+            sc.in_tx = false
+            sc.tx_backup_bytes.clear()
+            conn = .Sqlite(move sc)
+        }
+    }
+}
+
+pub fn CatalogConn.rollback(mut conn: CatalogConn) fails { Error } {
+    match conn {
+        .Memory(m) => {
+            let mc = m.clone()
+            mc.rollback()?
+            conn = .Memory(move mc)
+        }
+        .Sqlite(s) => {
+            let sc = s.clone()
+            if !sc.in_tx { fail .Catalog { message: "SqliteCatalog rollback with no active transaction" } }
+            sc.in_tx = false
+            if !sc.use_fs && !sc.tx_backup_bytes.is_empty() {
+                sc.image_bytes = sc.tx_backup_bytes.clone()
+                if (try decode_relational_sqlite_bytes(sc.image_bytes.view_of())).ok() is .Some(prev) {
+                    sc.cached_state = move prev
+                }
+            }
+            sc.tx_backup_bytes.clear()
+            conn = .Sqlite(move sc)
+        }
+    }
+}
+
+/// Read the latest committed `RelationalCatalog` snapshot from the authoritative SQL backend.
+pub fn CatalogConn.snapshot(conn: CatalogConn) -> RelationalCatalog {
+    match conn {
+        .Memory(m) => m.state.clone()
+        .Sqlite(s) => s.cached_state.clone()
+    }
+}
+
+/// Reload the latest committed `RelationalCatalog` directly from disk/bytes (seeing concurrent writers).
+pub fn CatalogConn.reload_snapshot(mut conn: CatalogConn) -> RelationalCatalog needs { std.sys.Fs } fails { Error } {
+    match conn {
+        .Memory(m) => m.state.clone()
+        .Sqlite(s) => {
+            let sc = s.clone()
+            let loaded = sc.reload()?
+            conn = .Sqlite(move sc)
+            loaded
+        }
+    }
+}
+
+/// Persist a new committed `RelationalCatalog` atomically to the backend.
+pub fn CatalogConn.save_snapshot(mut conn: CatalogConn, next: RelationalCatalog) needs { std.sys.Fs } fails { Error } {
+    match conn {
+        .Memory(m) => {
+            let mc = m.clone()
+            mc.save_relational(next)?
+            conn = .Memory(move mc)
+        }
+        .Sqlite(s) => {
+            let sc = s.clone()
+            sc.save_relational(next)?
+            conn = .Sqlite(move sc)
+        }
+    }
+}
+
+/// Persist a new committed `RelationalCatalog` without needing `std.sys.Fs` (for Memory or MemFs SQLite bytes).
+pub fn CatalogConn.save_snapshot_mem(mut conn: CatalogConn, next: RelationalCatalog) fails { Error } {
+    match conn {
+        .Memory(m) => {
+            let mc = m.clone()
+            mc.save_relational(next)?
+            conn = .Memory(move mc)
+        }
+        .Sqlite(s) => {
+            let sc = s.clone()
+            if sc.use_fs {
+                fail .Catalog { message: "save_snapshot_mem called on filesystem-backed SqliteCatalog; use save_snapshot" }
+            }
+            let img = encode_relational_sqlite_bytes(next)?
+            sc.image_bytes = move img
+            sc.cached_state = next.clone()
+            conn = .Sqlite(move sc)
+        }
+    }
+}
+
+/// Return current head snapshot id in the authoritative catalog.
+pub fn CatalogConn.head_snapshot(conn: CatalogConn) -> i64 {
+    conn.snapshot().head_snapshot()
+}
+
+/// Return serialized SQLite bytes if this is a MemFs-backed SQLite catalog (or encode on demand).
+pub fn CatalogConn.to_sqlite_bytes(conn: CatalogConn) -> Vec<u8> fails { Error } {
+    match conn {
+        .Memory(m) => encode_relational_sqlite_bytes(m.state)?
+        .Sqlite(s) => {
+            if !s.use_fs && !s.image_bytes.is_empty() {
+                s.image_bytes.clone()
+            } else {
+                encode_relational_sqlite_bytes(s.cached_state)?
+            }
+        }
+    }
+}
+
+/// Execute a read-only metadata SQL query against `conn` (SQLite executes real SQL; Memory projects by table).
+pub fn CatalogConn.query(
+    conn: CatalogConn,
+    sql_text: str,
+    params: [SqlVal],
+) -> SqlRows needs { std.sys.Fs } fails { Error } {
+    match conn {
+        .Memory(m) => {
+            let trimmed = sql_text.trim()
+            let up = to_upper_ascii(trimmed)
+            if (try up.find("FROM ")).ok() is .Some(fp) {
+                let rest: view str = trimmed[(fp + 5)..trimmed.len()]
+                let parts = rest.trim().split(" ")
+                if !parts.is_empty() {
+                    let tname = parts[0].trim().replace(";", "")
+                    return m.query_table(tname)?
+                }
+            }
+            m.query_table(trimmed)?
+        }
+        .Sqlite(s) => {
+            if s.use_fs {
+                let db = try { bsqlite.Database.open_rw(s.path)? } catch {
+                    e => fail .Catalog { message: "open_rw DuckLake SQLite '${s.path}' failed: ${e}" }
+                }
+                defer { bsqlite.Database.close(move db) }
+                sqlite_query_rows(mut db, sql_text, params)?
+            } else {
+                provide { std.sys.MemFs } {
+                    let db = try { bsqlite.Database.open_memory(s.image_bytes.view_of(), .Reader)? } catch {
+                        e => fail .Catalog { message: "open SQLite MemFs query failed: ${e}" }
+                    }
+                    defer { bsqlite.Database.close(move db) }
+                    sqlite_query_rows(mut db, sql_text, params)?
+                }
+            }
+        }
+    }
+}

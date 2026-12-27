@@ -1,0 +1,238 @@
+namespace ducklake
+
+/// Canonical list of all 19 official DuckLake v1.0-2.0 metadata table names.
+pub fn official_metadata_table_names() -> Vec<str> {
+    [
+        "ducklake_metadata",
+        "ducklake_snapshot",
+        "ducklake_snapshot_changes",
+        "ducklake_schema",
+        "ducklake_table",
+        "ducklake_view",
+        "ducklake_column",
+        "ducklake_data_file",
+        "ducklake_delete_file",
+        "ducklake_file_column_stats",
+        "ducklake_table_stats",
+        "ducklake_table_column_stats",
+        "ducklake_partition_info",
+        "ducklake_partition_column",
+        "ducklake_schema_versions",
+        "ducklake_files_scheduled_for_deletion",
+        "ducklake_tag",
+        "ducklake_column_tag",
+        "ducklake_branch",
+    ]
+}
+
+/// Generate the complete official DuckLake v1.0-2.0 CREATE TABLE DDL statements for `dialect`.
+/// Covers all 18+ official tables cleanly across SQLite, PostgreSQL, DuckDB, and Memory.
+pub fn create_table_ddl_statements(d: SqlDialect) -> Vec<str> {
+    let i_ty = ddl_type(d, "BIGINT")
+    let v_ty = ddl_type(d, "VARCHAR")
+    let b_ty = ddl_type(d, "BOOLEAN")
+    let ts_ty = ddl_type(d, "TIMESTAMPTZ")
+    let u_ty = ddl_type(d, "UUID")
+    let true_lit = sql_format_val(d, .Bool(true))
+    let false_lit = sql_format_val(d, .Bool(false))
+
+    [
+        "CREATE TABLE IF NOT EXISTS ducklake_metadata (key $v_ty PRIMARY KEY, value $v_ty, scope $v_ty, scope_id $i_ty)",
+        "CREATE TABLE IF NOT EXISTS ducklake_snapshot (snapshot_id $i_ty PRIMARY KEY, snapshot_time $ts_ty, schema_version $i_ty DEFAULT 0, next_catalog_id $i_ty DEFAULT 1, next_file_id $i_ty DEFAULT 1, branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_snapshot_changes (snapshot_id $i_ty PRIMARY KEY, changes_made $v_ty DEFAULT '', author $v_ty, commit_message $v_ty, commit_extra_info $v_ty, branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_schema (schema_id $i_ty PRIMARY KEY, schema_uuid $u_ty DEFAULT '', begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, schema_name $v_ty NOT NULL, path $v_ty DEFAULT '', path_is_relative $b_ty DEFAULT $true_lit, parent_schema_id $i_ty, branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_table (table_id $i_ty NOT NULL, table_uuid $u_ty DEFAULT '', begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, schema_id $i_ty DEFAULT 0, table_name $v_ty NOT NULL, path $v_ty DEFAULT '', path_is_relative $b_ty DEFAULT $true_lit, branch_id $i_ty DEFAULT 0, PRIMARY KEY (table_id, begin_snapshot))",
+        "CREATE TABLE IF NOT EXISTS ducklake_view (view_id $i_ty NOT NULL, view_uuid $u_ty DEFAULT '', begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, schema_id $i_ty DEFAULT 0, view_name $v_ty NOT NULL, dialect $v_ty DEFAULT 'duckdb', sql $v_ty NOT NULL, column_aliases $v_ty DEFAULT '', branch_id $i_ty DEFAULT 0, PRIMARY KEY (view_id, begin_snapshot))",
+        "CREATE TABLE IF NOT EXISTS ducklake_column (column_id $i_ty NOT NULL, begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, table_id $i_ty NOT NULL, column_order $i_ty NOT NULL, column_name $v_ty NOT NULL, column_type $v_ty NOT NULL, initial_default $v_ty, default_value $v_ty, nulls_allowed $b_ty DEFAULT $true_lit, parent_column $i_ty, branch_id $i_ty DEFAULT 0, PRIMARY KEY (column_id, begin_snapshot))",
+        "CREATE TABLE IF NOT EXISTS ducklake_data_file (data_file_id $i_ty PRIMARY KEY, table_id $i_ty NOT NULL, begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, file_order $i_ty DEFAULT 0, path $v_ty NOT NULL, path_is_relative $b_ty DEFAULT $true_lit, file_format $v_ty DEFAULT 'parquet', record_count $i_ty DEFAULT 0, file_size_bytes $i_ty DEFAULT 0, footer_size $i_ty DEFAULT 0, row_id_start $i_ty DEFAULT 0, partition_id $i_ty, mapping_id $i_ty, partial_file_info $v_ty, encryption_key $v_ty DEFAULT '', branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_delete_file (delete_file_id $i_ty PRIMARY KEY, table_id $i_ty NOT NULL, begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, data_file_id $i_ty NOT NULL, path $v_ty NOT NULL, path_is_relative $b_ty DEFAULT $true_lit, format $v_ty DEFAULT 'parquet', delete_count $i_ty DEFAULT 0, file_size_bytes $i_ty DEFAULT 0, footer_size $i_ty DEFAULT 0, encryption_key $v_ty DEFAULT '', branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (data_file_id $i_ty NOT NULL, table_id $i_ty NOT NULL, column_id $i_ty NOT NULL, column_size_bytes $i_ty DEFAULT 0, value_count $i_ty DEFAULT 0, null_count $i_ty DEFAULT 0, min_value $v_ty, max_value $v_ty, contains_nan $b_ty, extra_stats $v_ty, PRIMARY KEY (data_file_id, column_id))",
+        "CREATE TABLE IF NOT EXISTS ducklake_table_stats (table_id $i_ty PRIMARY KEY, record_count $i_ty DEFAULT 0, next_row_id $i_ty DEFAULT 0, file_size_bytes $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_table_column_stats (table_id $i_ty NOT NULL, column_id $i_ty NOT NULL, contains_null $b_ty DEFAULT $false_lit, contains_nan $b_ty DEFAULT $false_lit, min_value $v_ty, max_value $v_ty, extra_stats $v_ty, PRIMARY KEY (table_id, column_id))",
+        "CREATE TABLE IF NOT EXISTS ducklake_partition_info (partition_id $i_ty NOT NULL, table_id $i_ty NOT NULL, begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, branch_id $i_ty DEFAULT 0, PRIMARY KEY (partition_id, begin_snapshot))",
+        "CREATE TABLE IF NOT EXISTS ducklake_partition_column (partition_id $i_ty NOT NULL, table_id $i_ty NOT NULL, partition_key_index $i_ty NOT NULL, column_id $i_ty NOT NULL, transform $v_ty NOT NULL, PRIMARY KEY (partition_id, partition_key_index))",
+        "CREATE TABLE IF NOT EXISTS ducklake_schema_versions (begin_snapshot $i_ty NOT NULL, schema_version $i_ty NOT NULL, table_id $i_ty, branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_files_scheduled_for_deletion (data_file_id $i_ty, path $v_ty NOT NULL, path_is_relative $b_ty DEFAULT $true_lit, schedule_start $ts_ty, file_size_bytes $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_tag (object_id $i_ty NOT NULL, begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, key $v_ty NOT NULL, value $v_ty NOT NULL, branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_column_tag (table_id $i_ty NOT NULL, column_id $i_ty NOT NULL, begin_snapshot $i_ty NOT NULL, end_snapshot $i_ty, key $v_ty NOT NULL, value $v_ty NOT NULL, branch_id $i_ty DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ducklake_branch (branch_id $i_ty PRIMARY KEY, branch_name $v_ty NOT NULL, parent_id $i_ty, parent_branch_snapshot $i_ty)",
+        "CREATE TABLE IF NOT EXISTS ducklake_inlined_data_tables (table_id $i_ty NOT NULL, table_name $v_ty NOT NULL, schema_version $i_ty NOT NULL)",
+    ]
+}
+
+/// Detect the DuckLake catalog version string from `ducklake_metadata` rows.
+/// Returns `.None` if no `version` entry exists yet (fresh/empty database).
+pub fn detect_version_from_metadata(rows: [MetadataRow]) -> Option<str> {
+    for r in rows {
+        if to_lower_ascii(r.key.trim()) == "version" && !r.value.trim().is_empty() {
+            return .Some(r.value.trim())
+        }
+    }
+    .None
+}
+
+/// Canonical current target DuckLake metadata version string.
+pub const DEFAULT_TARGET_VERSION: str = "1.0"
+
+/// Check whether opening a catalog at `found_version` with requested `target_version`
+/// requires migration or fails due to a version mismatch (older or newer DB).
+///
+/// Exact error contract matches DuckDB DuckLake:
+/// - If `found < target` and `!automatic_migration`: fails with `DuckLake catalog version mismatch: ...`
+/// - If `found > target`: fails with `DuckLake catalog version mismatch: ...` (cannot downgrade)
+/// - Returns `true` when migration must be applied (`found < target && automatic_migration`), `false` if already at `target`.
+pub fn check_version_compatibility(
+    found_version: str,
+    target_version: str,
+    automatic_migration: bool,
+) -> bool fails { Error } {
+    let f_trim = found_version.trim()
+    let t_trim = target_version.trim()
+    if f_trim.is_empty() || f_trim == t_trim {
+        return false
+    }
+    let f_ver = DuckLakeVersion.parse(f_trim)
+    let t_ver = DuckLakeVersion.parse(t_trim)
+    match (f_ver, t_ver) {
+        (.Some(fv), .Some(tv)) => {
+            if fv.rank() == tv.rank() {
+                // Exact minor dev-tag mismatch (e.g. `0.3-dev1` vs `0.3`) still requires migration if strings differ
+                if f_trim.contains("-dev") && !t_trim.contains("-dev") {
+                    if !automatic_migration {
+                        fail .Catalog {
+                            message: "DuckLake catalog version mismatch: catalog version is $f_trim, but the extension requires version $t_trim. Set AUTOMATIC_MIGRATION TRUE to migrate."
+                        }
+                    }
+                    return true
+                }
+                return false
+            }
+            if fv.rank() > tv.rank() {
+                fail .Catalog {
+                    message: "DuckLake catalog version mismatch: catalog version is $f_trim, which is newer than supported version $t_trim"
+                }
+            }
+            if !automatic_migration {
+                fail .Catalog {
+                    message: "DuckLake catalog version mismatch: catalog version is $f_trim, but the extension requires version $t_trim. Set AUTOMATIC_MIGRATION TRUE to migrate."
+                }
+            }
+            true
+        }
+        _ => {
+            if !automatic_migration {
+                fail .Catalog {
+                    message: "DuckLake catalog version mismatch: catalog version is $f_trim, but the extension requires version $t_trim. Set AUTOMATIC_MIGRATION TRUE to migrate."
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Ordered migration step names from `from_version` to `to_version`.
+pub fn planned_migration_steps(from_version: str, to_version: str) -> Vec<str> {
+    let steps: Vec<str> = []
+    let f_rank = match DuckLakeVersion.parse(from_version) {
+        .Some(v) => v.rank()
+        .None => 0
+    }
+    let t_rank = match DuckLakeVersion.parse(to_version) {
+        .Some(v) => v.rank()
+        .None => 10
+    }
+    if f_rank < 2 && t_rank >= 2 {
+        steps.push("v0.1->v0.2:add_snapshot_changes_and_tags")
+    }
+    if f_rank < 3 && t_rank >= 3 {
+        steps.push("v0.2->v0.3:add_schema_versions_and_scoped_metadata")
+    }
+    if f_rank < 4 && t_rank >= 4 {
+        steps.push("v0.3->v0.4:add_table_stats_and_scheduled_deletions")
+    }
+    if f_rank < 10 && t_rank >= 10 {
+        steps.push("v0.4->v1.0:normalize_file_column_stats_and_views")
+    }
+    if f_rank < 11 && t_rank >= 11 {
+        steps.push("v1.0->v1.1:add_parent_schema_id_and_file_sizes")
+    }
+    if f_rank < 20 && t_rank >= 20 {
+        steps.push("v1.1->v2.0:add_branches_and_branch_id")
+    }
+    if steps.is_empty() && from_version.trim() != to_version.trim() {
+        steps.push("normalize_version:${from_version.trim()}->${to_version.trim()}")
+    }
+    steps
+}
+
+/// Build an initialized empty `RelationalCatalog` at snapshot 0 with official `main` schema,
+/// `main` branch, `ducklake_metadata` keys, and snapshot 0 change record.
+pub fn init_relational_catalog(
+    catalog_name: str,
+    catalog_uri: str,
+    data_path: str,
+    version: DuckLakeVersion,
+    now_us: i64,
+) -> RelationalCatalog {
+    let base_dp = trim_slash(data_path)
+    let ver_str = version.label()
+    RelationalCatalog {
+        catalog_name: if catalog_name.is_empty() { "ducklake" } else { catalog_name.clone() }
+        catalog_uri: catalog_uri.clone()
+        data_path: base_dp.clone()
+        version: version.clone()
+        metadata: [
+            MetadataRow { key: "version", value: ver_str },
+            MetadataRow { key: "created_by", value: "DuckBlood" },
+            MetadataRow { key: "data_path", value: base_dp },
+            MetadataRow { key: "catalog_name", value: if catalog_name.is_empty() { "ducklake" } else { catalog_name.clone() } },
+            MetadataRow { key: "catalog_uri", value: catalog_uri.clone() },
+            MetadataRow { key: "encrypted", value: "false" },
+        ]
+        snapshots: [
+            SnapshotRow {
+                snapshot_id: 0
+                snapshot_time_us: now_us
+                schema_version: 0
+                next_catalog_id: 1
+                next_file_id: 1
+                branch_id: 0
+            },
+        ]
+        snapshot_changes: [
+            SnapshotChangesRow {
+                snapshot_id: 0
+                changes_made: "created_schema:\"main\""
+                branch_id: 0
+            },
+        ]
+        schemas: [
+            SchemaRow {
+                schema_id: 0
+                schema_uuid: make_deterministic_uuid("schema", 0)
+                begin_snapshot: 0
+                end_snapshot: .None
+                schema_name: "main"
+                path: "main/"
+                path_is_relative: true
+                branch_id: 0
+            },
+        ]
+        schema_versions: [
+            SchemaVersionRow {
+                begin_snapshot: 0
+                schema_version: 0
+                table_id: .None
+                branch_id: 0
+            },
+        ]
+        branches: [
+            BranchRow {
+                branch_id: 0
+                branch_name: "main"
+                parent_id: .None
+                parent_branch_snapshot: .None
+            },
+        ]
+    }
+}
