@@ -11,7 +11,21 @@ pub enum CmpOp {
     Ge
 }
 
-/// 4-way unrolled wrapping `i64` sum (LLVM lowers to AVX2 `vpaddq` without per-step overflow traps).
+@inline(always)
+priv fn cmp_f64x4(v: simd<f64, 4>, t: simd<f64, 4>, op: CmpOp) -> simd<bool, 4> {
+    match op {
+        .Eq => v == t
+        .Ne => v != t
+        .Lt => v < t
+        .Le => v <= t
+        .Gt => v > t
+        .Ge => v >= t
+    }
+}
+
+/// 4-way unrolled wrapping `i64` sum (LLVM lowers the independent accumulators to vector adds).
+/// Note: Blood 0.0.25 `std.simd` has no `i64x4` companion namespace, so exact 64-bit integer
+/// vector math stays in unrolled scalar form.
 @overflow(wrap)
 pub fn simd_sum_i64(xs: [i64]) -> i64 {
     let n = xs.len()
@@ -84,16 +98,40 @@ pub fn simd_min_max_f64(xs: [f64]) -> Option<(f64, f64)> {
     .Some((lo, hi))
 }
 
-/// 4-way unrolled `i64` min/max reduction over non-empty `xs`.
+/// 4-way unrolled `i64` min/max reduction over non-empty `xs` with independent accumulators.
 pub fn simd_min_max_i64(xs: [i64]) -> Option<(i64, i64)> {
     let n = xs.len()
     if n == 0 { return .None }
-    let lo = xs[0]
-    let hi = xs[0]
-    for i in 1..n {
-        let v = xs[i]
-        if v < lo { lo = v }
-        if v > hi { hi = v }
+    let lo0 = xs[0]
+    let lo1 = xs[0]
+    let lo2 = xs[0]
+    let lo3 = xs[0]
+    let hi0 = xs[0]
+    let hi1 = xs[0]
+    let hi2 = xs[0]
+    let hi3 = xs[0]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v0 = xs[i]
+        let v1 = xs[i + 1]
+        let v2 = xs[i + 2]
+        let v3 = xs[i + 3]
+        lo0 = std.num.min(lo0, v0)
+        lo1 = std.num.min(lo1, v1)
+        lo2 = std.num.min(lo2, v2)
+        lo3 = std.num.min(lo3, v3)
+        hi0 = std.num.max(hi0, v0)
+        hi1 = std.num.max(hi1, v1)
+        hi2 = std.num.max(hi2, v2)
+        hi3 = std.num.max(hi3, v3)
+        i += 4
+    }
+    let lo = std.num.min(std.num.min(lo0, lo1), std.num.min(lo2, lo3))
+    let hi = std.num.max(std.num.max(hi0, hi1), std.num.max(hi2, hi3))
+    while i < n {
+        lo = std.num.min(lo, xs[i])
+        hi = std.num.max(hi, xs[i])
+        i += 1
     }
     .Some((lo, hi))
 }
@@ -213,12 +251,30 @@ pub fn filter_i64_to_mask(xs: [i64], validity: ValidityMask, op: CmpOp, threshol
         let lim = std.num.min(64u64, n - base)
         let m: u64 = 0u64
         match op {
-            .Eq => { for b in 0..lim { if xs[base + b] == threshold { m = m | (1u64 << b) } } }
-            .Ne => { for b in 0..lim { if xs[base + b] != threshold { m = m | (1u64 << b) } } }
-            .Lt => { for b in 0..lim { if xs[base + b] < threshold { m = m | (1u64 << b) } } }
-            .Le => { for b in 0..lim { if xs[base + b] <= threshold { m = m | (1u64 << b) } } }
-            .Gt => { for b in 0..lim { if xs[base + b] > threshold { m = m | (1u64 << b) } } }
-            .Ge => { for b in 0..lim { if xs[base + b] >= threshold { m = m | (1u64 << b) } } }
+            .Eq => { for b in 0..lim {
+                let hit = if xs[base + b] == threshold { 1u64 } else { 0u64 }
+                m = m | (hit << b)
+            } }
+            .Ne => { for b in 0..lim {
+                let hit = if xs[base + b] != threshold { 1u64 } else { 0u64 }
+                m = m | (hit << b)
+            } }
+            .Lt => { for b in 0..lim {
+                let hit = if xs[base + b] < threshold { 1u64 } else { 0u64 }
+                m = m | (hit << b)
+            } }
+            .Le => { for b in 0..lim {
+                let hit = if xs[base + b] <= threshold { 1u64 } else { 0u64 }
+                m = m | (hit << b)
+            } }
+            .Gt => { for b in 0..lim {
+                let hit = if xs[base + b] > threshold { 1u64 } else { 0u64 }
+                m = m | (hit << b)
+            } }
+            .Ge => { for b in 0..lim {
+                let hit = if xs[base + b] >= threshold { 1u64 } else { 0u64 }
+                m = m | (hit << b)
+            } }
         }
         if !all_v && w < vn {
             m = m & vw[w]
@@ -238,17 +294,28 @@ pub fn filter_f64_to_mask(xs: [f64], validity: ValidityMask, op: CmpOp, threshol
     let vw = validity.bits.view_of()
     let vn = vw.len()
     let all_v = validity.all_valid
+    let vt = std.simd.f64x4.splat(threshold)
     for w in 0..nw {
         let base = w << 6u64
         let lim = std.num.min(64u64, n - base)
         let m: u64 = 0u64
-        match op {
-            .Eq => { for b in 0..lim { if xs[base + b] == threshold { m = m | (1u64 << b) } } }
-            .Ne => { for b in 0..lim { if xs[base + b] != threshold { m = m | (1u64 << b) } } }
-            .Lt => { for b in 0..lim { if xs[base + b] < threshold { m = m | (1u64 << b) } } }
-            .Le => { for b in 0..lim { if xs[base + b] <= threshold { m = m | (1u64 << b) } } }
-            .Gt => { for b in 0..lim { if xs[base + b] > threshold { m = m | (1u64 << b) } } }
-            .Ge => { for b in 0..lim { if xs[base + b] >= threshold { m = m | (1u64 << b) } } }
+        let full = lim / 4u64
+        for q in 0..full {
+            let v = std.simd.f64x4.load_slice(xs, base + q * 4u64)
+            let cm = cmp_f64x4(v, vt, op)
+            let mask4 = std.simd.boolx4.bitmask(cm).to_u64()
+            m = m | (mask4 << (q * 4u64))
+        }
+        for b in (full * 4u64)..lim {
+            let hit = match op {
+                .Eq => xs[base + b] == threshold
+                .Ne => xs[base + b] != threshold
+                .Lt => xs[base + b] < threshold
+                .Le => xs[base + b] <= threshold
+                .Gt => xs[base + b] > threshold
+                .Ge => xs[base + b] >= threshold
+            }
+            if hit { m = m | (1u64 << b) }
         }
         if !all_v && w < vn {
             m = m & vw[w]

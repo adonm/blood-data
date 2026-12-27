@@ -1539,7 +1539,7 @@ pub fn read_parquet_footer(
         let rel = footer_start - tail_off
         let out: Vec<u8> = Vec.with_capacity(safe_cap(flen))
         let tv = tail.view_of()
-        for i in rel..(rel + flen) { out.push(tv[i]) }
+        out.push_bytes(tv[rel..(rel + flen)])
         out
     } else {
         try {
@@ -1905,7 +1905,7 @@ priv fn convert_bytes_for_leaf(leaf: ParquetLeaf, raw: [u8]) -> columnar.Value {
         return .Varchar(std.text.from_utf8_lossy(raw))
     }
     let out: Vec<u8> = Vec.with_capacity(safe_cap(raw.len()))
-    for i in 0..raw.len() { out.push(raw[i]) }
+    out.push_bytes(raw)
     .Blob(move out)
 }
 
@@ -2290,7 +2290,7 @@ priv fn decompress_hadoop_lz4(comp: [u8], uncomp_size: u64) -> Option<Vec<u8>> {
             let cslice = comp[pos..(pos + chunk_comp)]
             let .Ok(dec) = try lz4.decompress_block(cslice, need) else { return .None }
             if dec.is_empty() || dec.len() > need || !lz4_raw_exact_valid(cslice, dec.len()) { return .None }
-            for b in dec { out.push(b) }
+            out.push_bytes(dec)
             produced += dec.len()
             pos += chunk_comp
         }
@@ -2312,7 +2312,7 @@ priv fn decompress_page(codec: ParquetCodec, is_legacy_lz4: bool, comp: [u8], un
     match codec {
         .Uncompressed => {
             let out: Vec<u8> = Vec.with_capacity(safe_cap(comp.len()))
-            for i in 0..comp.len() { out.push(comp[i]) }
+            out.push_bytes(comp)
             out
         }
         .Snappy => try { snappy.decompress(comp, max_out)? } catch {
@@ -2365,12 +2365,13 @@ priv fn decode_rle_hybrid(
     let lim = std.num.min(end, b.len())
     out.reserve(safe_cap(count))
     if bit_width == 0u32 {
-        for _i in 0..count { out.push(0u32) }
+        out.append_copy(Vec.filled(count, 0u32))
         return
     }
     let pos = start
-    let mask: u64 = if bit_width >= 32u32 { 0xFFFF_FFFFu64 } else { (1u64 << bit_width.to_u64()) - 1 }
-    let byte_width = (bit_width.to_u64() + 7) / 8
+    let bw = bit_width.to_u64()
+    let mask: u64 = if bit_width >= 32u32 { 0xFFFF_FFFFu64 } else { (1u64 << bw) - 1 }
+    let byte_width = (bw + 7) / 8
     while out.len() < count && pos < lim {
         let hdr: u64 = 0
         let shift: u64 = 0
@@ -2390,49 +2391,273 @@ priv fn decode_rle_hybrid(
                 pos += 1
             }
             let emit = std.num.min(run_len, count - out.len())
-            for _k in 0..emit { out.push(val.to_u32()) }
+            if emit >= 64u64 {
+                out.append_copy(Vec.filled(emit, val.to_u32()))
+            } else {
+                for _k in 0..emit { out.push(val.to_u32()) }
+            }
         } else {
             let groups = hdr >> 1
             let nvals = groups * 8
-            let bw = bit_width.to_u64()
             let total_bytes = (nvals * bw + 7) / 8
             let run_start = pos
-            let bit_pos: u64 = 0
             let emit = std.num.min(nvals, count - out.len())
+            // 64-bit LSB-first bit buffer: refill whole bytes, then consume `bw` bits per value.
+            let bit_buf: u64 = 0
+            let bits_in_buf: u32 = 0
+            let byte_pos = run_start
             for _k in 0..emit {
-                let byte_i = run_start + (bit_pos / 8)
-                let bit_off = bit_pos % 8
-                let raw: u64 = 0
-                let need_bytes = (bit_off + bw + 7) / 8
-                for j in 0..need_bytes {
-                    if j < 8 && byte_i + j < lim {
-                        raw |= b[byte_i + j].to_u64() << (j * 8)
-                    }
+                while bits_in_buf < bit_width {
+                    let vb: u64 = if byte_pos < lim { b[byte_pos].to_u64() } else { 0u64 }
+                    byte_pos += 1
+                    bit_buf = bit_buf | (vb << bits_in_buf)
+                    bits_in_buf += 8u32
                 }
-                out.push(((raw >> bit_off) & mask).to_u32())
-                bit_pos += bw
+                out.push((bit_buf & mask).to_u32())
+                bit_buf = bit_buf >> bit_width
+                bits_in_buf -= bit_width
             }
             pos = std.num.min(run_start + total_bytes, lim)
         }
     }
     if count > out.len() {
-        out.reserve(safe_cap(count - out.len()))
-        while out.len() < count {
-            out.push(0u32)
-        }
+        out.append_copy(Vec.filled(count - out.len(), 0u32))
     }
 }
 
-priv struct DecodedDict {
-    vals: Vec<columnar.Value> = []
+// Direct typed pushes into `ColumnVector` buffers. Fast paths mirror `convert_*_for_leaf`
+// exactly (same logical-type conversions) while avoiding per-row `columnar.Value` boxing and
+// double clones; unusual type/column mismatches fall back to `push_value` for cast fidelity.
+priv fn push_typed_bool(mut col: columnar.ColumnVector, b: bool) {
+    if col.ty is .Bool {
+        col.push_bool(b)
+        return
+    }
+    col.push_value(.Bool(b))
 }
 
-priv fn decode_plain_values_into_dict(
+priv fn push_typed_i32(mut col: columnar.ColumnVector, leaf: ParquetLeaf, raw: i32) {
+    if leaf.is_unknown {
+        col.push_null()
+        return
+    }
+    if leaf.is_decimal {
+        if leaf.logical_type is .Int64 {
+            if col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp {
+                col.push_i64(raw.to_i64())
+                return
+            }
+        } else if col.ty is .Float64 {
+            col.push_f64(scale_decimal_f64(raw.to_i64().to_f64(), leaf.decimal_scale))
+            return
+        }
+        col.push_value(convert_i32_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.logical_type is .Date && col.ty is .Date {
+        col.push_i64(raw.to_i64())
+        return
+    }
+    if leaf.is_time {
+        if col.ty is .Varchar {
+            let unit = if leaf.time_unit == 0u8 { 1u8 } else { leaf.time_unit }
+            col.push_str(format_time_value(raw.to_i64(), unit, leaf.is_utc))
+            return
+        }
+        col.push_value(convert_i32_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.is_unsigned {
+        let u = raw.to_u32()
+        let v: i64 = if leaf.int_bit_width == 8u8 {
+            (u & 0xFFu32).to_i64()
+        } else if leaf.int_bit_width == 16u8 {
+            (u & 0xFFFFu32).to_i64()
+        } else {
+            u.to_i64()
+        }
+        if col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp {
+            col.push_i64(v)
+            return
+        }
+        if col.ty is .Float64 {
+            col.push_f64(v.to_f64())
+            return
+        }
+        col.push_value(.Int64(v))
+        return
+    }
+    if col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp {
+        col.push_i64(raw.to_i64())
+        return
+    }
+    if col.ty is .Float64 {
+        col.push_f64(raw.to_i64().to_f64())
+        return
+    }
+    col.push_value(convert_i32_for_leaf(leaf, raw))
+}
+
+priv fn push_typed_i64(mut col: columnar.ColumnVector, leaf: ParquetLeaf, raw: i64) {
+    if leaf.is_unknown {
+        col.push_null()
+        return
+    }
+    if leaf.is_decimal {
+        if leaf.logical_type is .Int64 {
+            if col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp {
+                col.push_i64(raw)
+                return
+            }
+        } else if col.ty is .Float64 {
+            col.push_f64(scale_decimal_f64(raw.to_f64(), leaf.decimal_scale))
+            return
+        }
+        col.push_value(convert_i64_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.logical_type is .Timestamp {
+        let us = convert_timestamp_to_us(raw, leaf.time_unit)
+        if col.ty is .Timestamp {
+            col.push_i64(us)
+            return
+        }
+        if col.ty is .Date {
+            col.push_i64(us / 86_400_000_000)
+            return
+        }
+        col.push_value(.Timestamp(us))
+        return
+    }
+    if leaf.is_time {
+        if col.ty is .Varchar {
+            let unit = if leaf.time_unit == 0u8 { 2u8 } else { leaf.time_unit }
+            col.push_str(format_time_value(raw, unit, leaf.is_utc))
+            return
+        }
+        col.push_value(convert_i64_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.is_unsigned && leaf.logical_type is .Varchar {
+        if col.ty is .Varchar {
+            col.push_str("${raw.to_u64()}")
+            return
+        }
+        col.push_value(convert_i64_for_leaf(leaf, raw))
+        return
+    }
+    if col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp {
+        col.push_i64(raw)
+        return
+    }
+    if col.ty is .Float64 {
+        col.push_f64(raw.to_f64())
+        return
+    }
+    col.push_value(convert_i64_for_leaf(leaf, raw))
+}
+
+priv fn push_typed_f32_bits(mut col: columnar.ColumnVector, bits: u32) {
+    let f = std.f32.from_bits(bits).to_f64()
+    if col.ty is .Float64 {
+        col.push_f64(f)
+        return
+    }
+    col.push_value(.Float64(f))
+}
+
+priv fn push_typed_f64(mut col: columnar.ColumnVector, f: f64) {
+    if col.ty is .Float64 {
+        col.push_f64(f)
+        return
+    }
+    col.push_value(.Float64(f))
+}
+
+priv fn push_typed_int96(mut col: columnar.ColumnVector, us: i64) {
+    if col.ty is .Timestamp || col.ty is .Int64 {
+        col.push_i64(us)
+        return
+    }
+    if col.ty is .Date {
+        col.push_i64(us / 86_400_000_000)
+        return
+    }
+    col.push_value(.Timestamp(us))
+}
+
+priv fn push_typed_bytes(mut col: columnar.ColumnVector, leaf: ParquetLeaf, raw: [u8]) {
+    if leaf.is_unknown {
+        col.push_null()
+        return
+    }
+    if leaf.is_decimal {
+        if leaf.logical_type is .Int64 {
+            let v = be_twos_complement_to_i64(raw)
+            if col.ty is .Int64 {
+                col.push_i64(v)
+                return
+            }
+        } else if leaf.logical_type is .Varchar {
+            if col.ty is .Varchar {
+                col.push_str(format_be_decimal_str(raw, leaf.decimal_scale))
+                return
+            }
+        } else if col.ty is .Float64 {
+            col.push_f64(scale_decimal_f64(be_twos_complement_to_f64(raw), leaf.decimal_scale))
+            return
+        }
+        col.push_value(convert_bytes_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.is_float16 {
+        let f = decode_float16_le(raw)
+        if col.ty is .Float64 {
+            col.push_f64(f)
+            return
+        }
+        col.push_value(.Float64(f))
+        return
+    }
+    if leaf.is_uuid {
+        if col.ty is .Varchar {
+            col.push_str(format_uuid_bytes(raw))
+            return
+        }
+        col.push_value(convert_bytes_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.converted_type == 21 && raw.len() == 12 {
+        col.push_value(convert_bytes_for_leaf(leaf, raw))
+        return
+    }
+    if leaf.logical_type is .Varchar {
+        if col.ty is .Varchar {
+            col.push_str(std.text.from_utf8_lossy(raw))
+            return
+        }
+        col.push_value(.Varchar(std.text.from_utf8_lossy(raw)))
+        return
+    }
+    if col.ty is .Blob {
+        let b: Vec<u8> = Vec.with_capacity(raw.len())
+        if raw.len() > 0 { b.push_bytes(raw) }
+        col.push_blob(move b)
+        return
+    }
+    if col.ty is .Null {
+        col.push_null()
+        return
+    }
+    col.push_value(convert_bytes_for_leaf(leaf, raw))
+}
+
+priv fn decode_plain_dict_column(
     leaf: ParquetLeaf,
     raw: [u8],
     count: u64,
-) -> DecodedDict fails { Error } {
-    let d = DecodedDict { vals: Vec.with_capacity(safe_cap(count)) }
+) -> columnar.ColumnVector fails { Error } {
+    let col = columnar.ColumnVector.with_capacity(leaf.logical_type, safe_cap(count))
     let pos: u64 = 0
     match leaf.physical_type {
         .Boolean => {
@@ -2442,7 +2667,7 @@ priv fn decode_plain_values_into_dict(
             }
             for i in 0..count {
                 let bit = ((raw[i / 8] >> (i % 8).to_u8()) & 1u8) != 0u8
-                d.vals.push(.Bool(bit))
+                push_typed_bool(mut col, bit)
             }
         }
         .Int32 => {
@@ -2450,7 +2675,7 @@ priv fn decode_plain_values_into_dict(
                 fail .Parquet { message: "Invalid dictionary page header: INT32 count $count exceeds payload" }
             }
             for _i in 0..count {
-                d.vals.push(convert_i32_for_leaf(leaf, read_i32_le(raw, pos)))
+                push_typed_i32(mut col, leaf, read_i32_le(raw, pos))
                 pos += 4
             }
         }
@@ -2459,7 +2684,7 @@ priv fn decode_plain_values_into_dict(
                 fail .Parquet { message: "Invalid dictionary page header: INT64 count $count exceeds payload" }
             }
             for _i in 0..count {
-                d.vals.push(convert_i64_for_leaf(leaf, read_i64_le(raw, pos)))
+                push_typed_i64(mut col, leaf, read_i64_le(raw, pos))
                 pos += 8
             }
         }
@@ -2469,7 +2694,7 @@ priv fn decode_plain_values_into_dict(
             }
             for _i in 0..count {
                 let us = decode_int96_timestamp_us(raw, pos)?
-                d.vals.push(.Timestamp(us))
+                push_typed_int96(mut col, us)
                 pos += 12
             }
         }
@@ -2478,7 +2703,7 @@ priv fn decode_plain_values_into_dict(
                 fail .Parquet { message: "Invalid dictionary page header: FLOAT count $count exceeds payload" }
             }
             for _i in 0..count {
-                d.vals.push(.Float64(std.f32.from_bits(read_u32_le(raw, pos)).to_f64()))
+                push_typed_f32_bits(mut col, read_u32_le(raw, pos))
                 pos += 4
             }
         }
@@ -2487,7 +2712,7 @@ priv fn decode_plain_values_into_dict(
                 fail .Parquet { message: "Invalid dictionary page header: DOUBLE count $count exceeds payload" }
             }
             for _i in 0..count {
-                d.vals.push(.Float64(std.f64.from_bits(read_u64_le(raw, pos))))
+                push_typed_f64(mut col, std.f64.from_bits(read_u64_le(raw, pos)))
                 pos += 8
             }
         }
@@ -2501,7 +2726,7 @@ priv fn decode_plain_values_into_dict(
                 if slen > raw.len() || pos + slen > raw.len() {
                     fail .Parquet { message: "Invalid dictionary page header: truncated BYTE_ARRAY value" }
                 }
-                d.vals.push(convert_bytes_for_leaf(leaf, raw[pos..(pos + slen)]))
+                push_typed_bytes(mut col, leaf, raw[pos..(pos + slen)])
                 pos += slen
             }
         }
@@ -2511,12 +2736,133 @@ priv fn decode_plain_values_into_dict(
                 fail .Parquet { message: "Invalid dictionary page header: FLBA count $count exceeds payload" }
             }
             for _i in 0..count {
-                d.vals.push(convert_bytes_for_leaf(leaf, raw[pos..(pos + flen)]))
+                push_typed_bytes(mut col, leaf, raw[pos..(pos + flen)])
                 pos += flen
             }
         }
     }
-    d
+    col
+}
+
+@inline
+priv fn sink_prepare(
+    mut col: columnar.ColumnVector,
+    defs: [u32],
+    max_def: u32,
+    row_in: u64,
+    page_rows: u64,
+) -> u64 {
+    let row = row_in
+    while row < page_rows {
+        let valid = max_def == 0u32 || (row < defs.len() && defs[row] >= max_def)
+        if valid { return row }
+        col.push_null()
+        row += 1
+    }
+    row
+}
+
+@inline
+priv fn sink_push_bool(mut col: columnar.ColumnVector, b: bool, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_bool(mut col, b)
+        return r + 1
+    }
+    r
+}
+
+@inline
+priv fn sink_push_i32(mut col: columnar.ColumnVector, leaf: ParquetLeaf, raw: i32, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_i32(mut col, leaf, raw)
+        return r + 1
+    }
+    r
+}
+
+@inline
+priv fn sink_push_i64(mut col: columnar.ColumnVector, leaf: ParquetLeaf, raw: i64, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_i64(mut col, leaf, raw)
+        return r + 1
+    }
+    r
+}
+
+@inline
+priv fn sink_push_f32_bits(mut col: columnar.ColumnVector, bits: u32, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_f32_bits(mut col, bits)
+        return r + 1
+    }
+    r
+}
+
+@inline
+priv fn sink_push_f64(mut col: columnar.ColumnVector, f: f64, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_f64(mut col, f)
+        return r + 1
+    }
+    r
+}
+
+@inline
+priv fn sink_push_int96(mut col: columnar.ColumnVector, us: i64, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_int96(mut col, us)
+        return r + 1
+    }
+    r
+}
+
+@inline
+priv fn sink_push_bytes(mut col: columnar.ColumnVector, leaf: ParquetLeaf, raw: [u8], defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_typed_bytes(mut col, leaf, raw)
+        return r + 1
+    }
+    r
+}
+
+priv fn push_dict_value(mut col: columnar.ColumnVector, dict: columnar.ColumnVector, didx: u64) {
+    if !dict.validity.is_valid(didx) {
+        col.push_null()
+        return
+    }
+    match col.ty {
+        .Null => col.push_null()
+        .Bool => col.push_bool(dict.bools[didx] != 0u8)
+        .Int64 | .Date | .Timestamp => col.push_i64(dict.ints[didx])
+        .Float64 => col.push_f64(dict.floats[didx])
+        .Varchar => {
+            if !dict.strs.is_empty() {
+                col.push_str(dict.strs[didx].clone())
+            } else if dict.str_views is .Some(sv) {
+                col.push_str(sv.get_str(didx))
+            } else {
+                col.push_null()
+            }
+        }
+        .Blob => col.push_blob(dict.blobs[didx].clone())
+    }
+}
+
+@inline
+priv fn sink_push_dict(mut col: columnar.ColumnVector, dict: columnar.ColumnVector, didx: u64, defs: [u32], max_def: u32, row: u64, page_rows: u64) -> u64 {
+    let r = sink_prepare(mut col, defs, max_def, row, page_rows)
+    if r < page_rows {
+        push_dict_value(mut col, dict, didx)
+        return r + 1
+    }
+    r
 }
 
 /// Read `bw` bits (0..=64) starting at `bit_pos` from `b[mb_start..]`, safely handling `bo + bw > 64`.
@@ -2620,7 +2966,7 @@ priv fn decode_delta_length_byte_array(b: [u8], start: u64) -> Vec<Vec<u8>> fail
         }
         let end = pos + l
         let item: Vec<u8> = Vec.with_capacity(safe_cap(l))
-        for j in pos..end { item.push(b[j]) }
+        item.push_bytes(b[pos..end])
         out.push(move item)
         pos = end
     }
@@ -2650,8 +2996,8 @@ priv fn decode_delta_byte_array(b: [u8], start: u64) -> Vec<Vec<u8>> fails { Err
             fail .Parquet { message: "Parquet file is likely corrupted: DELTA_BYTE_ARRAY item exceeds max page size" }
         }
         let cur: Vec<u8> = Vec.with_capacity(safe_cap(cur_len))
-        for j in 0..pl { cur.push(prev[j]) }
-        for j in 0..suf.len() { cur.push(suf[j]) }
+        cur.push_bytes(prev.view_of()[0..pl])
+        cur.push_bytes(suf)
         prev = cur.clone()
         out.push(move cur)
     }
@@ -2664,14 +3010,265 @@ priv fn decode_byte_stream_split(b: [u8], start: u64, count: u64, width: u64) ->
         fail .Parquet { message: "Parquet file is likely corrupted: BYTE_STREAM_SPLIT size overflow" }
     }
     let total = count * width
-    let out: Vec<u8> = Vec.with_capacity(safe_cap(total))
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    let dst = out.slice_mut(0, total)
+    let lim = b.len()
+    if width == 4u64 {
+        for i in 0..count {
+            let base = i * 4u64
+            let s0 = start + i
+            let s1 = s0 + count
+            let s2 = s1 + count
+            let s3 = s2 + count
+            dst[base] = if s0 < lim { b[s0] } else { 0u8 }
+            dst[base + 1u64] = if s1 < lim { b[s1] } else { 0u8 }
+            dst[base + 2u64] = if s2 < lim { b[s2] } else { 0u8 }
+            dst[base + 3u64] = if s3 < lim { b[s3] } else { 0u8 }
+        }
+        return out
+    }
+    if width == 8u64 {
+        for i in 0..count {
+            let base = i * 8u64
+            let s0 = start + i
+            let s1 = s0 + count
+            let s2 = s1 + count
+            let s3 = s2 + count
+            let s4 = s3 + count
+            let s5 = s4 + count
+            let s6 = s5 + count
+            let s7 = s6 + count
+            dst[base] = if s0 < lim { b[s0] } else { 0u8 }
+            dst[base + 1u64] = if s1 < lim { b[s1] } else { 0u8 }
+            dst[base + 2u64] = if s2 < lim { b[s2] } else { 0u8 }
+            dst[base + 3u64] = if s3 < lim { b[s3] } else { 0u8 }
+            dst[base + 4u64] = if s4 < lim { b[s4] } else { 0u8 }
+            dst[base + 5u64] = if s5 < lim { b[s5] } else { 0u8 }
+            dst[base + 6u64] = if s6 < lim { b[s6] } else { 0u8 }
+            dst[base + 7u64] = if s7 < lim { b[s7] } else { 0u8 }
+        }
+        return out
+    }
     for i in 0..count {
+        let base = i * width
         for k in 0..width {
             let src = start + k * count + i
-            out.push(if src < b.len() { b[src] } else { 0u8 })
+            dst[base + k] = if src < lim { b[src] } else { 0u8 }
         }
     }
     out
+}
+
+/// Decode all non-null values in one page directly into a typed `ColumnVector`, interleaving
+/// nulls from `defs` on the fly. Returns the sink row cursor after the last decoded value.
+priv fn decode_page_into_column(
+    leaf: ParquetLeaf,
+    ph: ParsedPageHeader,
+    dv: [u8],
+    v_offset_in: u64,
+    non_null_count: u64,
+    dict: columnar.ColumnVector,
+    has_dict: bool,
+    mut col: columnar.ColumnVector,
+    defs: [u32],
+    max_def: u32,
+    page_rows: u64,
+    mut dict_indices: Vec<u32>,
+    mut delta_buf: Vec<i64>,
+    mut bool_rle: Vec<u32>,
+) -> u64 fails { Error } {
+    if non_null_count == 0 { return 0 }
+    let row: u64 = 0
+    let v_offset = v_offset_in
+    let is_dict_enc = ph.encoding == 8 || ph.encoding == 2
+
+    if is_dict_enc {
+        if !has_dict {
+            fail .Parquet { message: "Parquet file is likely corrupted: dictionary-encoded page without dictionary" }
+        }
+        if v_offset >= dv.len() {
+            fail .Parquet { message: "Parquet file is likely corrupted: missing dictionary bit width" }
+        }
+        let bw = dv[v_offset].to_u32()
+        decode_rle_hybrid(dv, v_offset + 1u64, dv.len(), bw, non_null_count, mut dict_indices)?
+        for vi in 0..non_null_count {
+            let didx = if vi < dict_indices.len() { dict_indices[vi].to_u64() } else { 0 }
+            if didx >= dict.len {
+                fail .Parquet { message: "Parquet file is likely corrupted: dictionary index $didx out of bounds (${dict.len})" }
+            }
+            row = sink_push_dict(mut col, dict, didx, defs, max_def, row, page_rows)
+        }
+        return row
+    }
+
+    if leaf.physical_type is .Boolean && ph.encoding == 3 {
+        // RLE encoding for BOOLEAN: V1 has 4-byte LE byte length; V2 starts immediately with RLE stream.
+        let rle_start = v_offset
+        let rle_end = dv.len()
+        if ph.page_type == 0 {
+            if rle_start + 4 > dv.len() {
+                fail .Parquet { message: "Parquet file is likely corrupted: missing RLE boolean length prefix" }
+            }
+            let rle_len = read_u32_le(dv, rle_start).to_u64()
+            rle_start += 4
+            rle_end = std.num.min(rle_start + rle_len, dv.len())
+        }
+        decode_rle_hybrid(dv, rle_start, rle_end, 1u32, non_null_count, mut bool_rle)?
+        for vi in 0..non_null_count {
+            let bv = if vi < bool_rle.len() { bool_rle[vi] != 0u32 } else { false }
+            row = sink_push_bool(mut col, bv, defs, max_def, row, page_rows)
+        }
+        return row
+    }
+
+    if leaf.physical_type is .Boolean && ph.encoding == 4 {
+        for bi in 0..non_null_count {
+            let byte_i = v_offset + (bi / 8)
+            let bit_i = 7u8 - (bi % 8).to_u8()
+            let bit = if byte_i < dv.len() { ((dv[byte_i] >> bit_i) & 1u8) != 0u8 } else { false }
+            row = sink_push_bool(mut col, bit, defs, max_def, row, page_rows)
+        }
+        return row
+    }
+
+    if ph.encoding == 5 {
+        let is_i32 = leaf.physical_type is .Int32
+        let _ = decode_delta_binary_packed_end(dv, v_offset, is_i32, mut delta_buf)?
+        for vi in 0..non_null_count {
+            let raw = if vi < delta_buf.len() { delta_buf[vi] } else { 0 }
+            if is_i32 {
+                row = sink_push_i32(mut col, leaf, raw.to_i32(), defs, max_def, row, page_rows)
+            } else {
+                row = sink_push_i64(mut col, leaf, raw, defs, max_def, row, page_rows)
+            }
+        }
+        return row
+    }
+
+    if ph.encoding == 6 || ph.encoding == 7 {
+        let items = if ph.encoding == 6 {
+            decode_delta_length_byte_array(dv, v_offset)?
+        } else {
+            decode_delta_byte_array(dv, v_offset)?
+        }
+        for vi in 0..non_null_count {
+            if vi < items.len() {
+                row = sink_push_bytes(mut col, leaf, items[vi].view_of(), defs, max_def, row, page_rows)
+            } else {
+                row = sink_push_bytes(mut col, leaf, [], defs, max_def, row, page_rows)
+            }
+        }
+        return row
+    }
+
+    if ph.encoding == 9 {
+        let width: u64 = match leaf.physical_type {
+            .Float | .Int32 => 4
+            .Double | .Int64 => 8
+            .FixedLenByteArray => if leaf.type_length > 0 { leaf.type_length.to_u64() } else { 8 }
+            _ => 8
+        }
+        let plain_bytes = decode_byte_stream_split(dv, v_offset, non_null_count, width)?
+        let pb = plain_bytes.view_of()
+        for vi in 0..non_null_count {
+            let p = vi * width
+            match leaf.physical_type {
+                .Int32 => {
+                    let raw = if p + 4 <= pb.len() { read_i32_le(pb, p) } else { 0 }
+                    row = sink_push_i32(mut col, leaf, raw, defs, max_def, row, page_rows)
+                }
+                .Int64 => {
+                    let raw = if p + 8 <= pb.len() { read_i64_le(pb, p) } else { 0 }
+                    row = sink_push_i64(mut col, leaf, raw, defs, max_def, row, page_rows)
+                }
+                .Float => {
+                    let bits = if p + 4 <= pb.len() { read_u32_le(pb, p) } else { 0u32 }
+                    row = sink_push_f32_bits(mut col, bits, defs, max_def, row, page_rows)
+                }
+                .Double => {
+                    let bits = if p + 8 <= pb.len() { read_u64_le(pb, p) } else { 0u64 }
+                    row = sink_push_f64(mut col, std.f64.from_bits(bits), defs, max_def, row, page_rows)
+                }
+                _ => {
+                    let end = std.num.min(p + width, pb.len())
+                    row = sink_push_bytes(mut col, leaf, pb[p..end], defs, max_def, row, page_rows)
+                }
+            }
+        }
+        return row
+    }
+
+    // PLAIN encoding (0)
+    let p = v_offset
+    match leaf.physical_type {
+        .Boolean => {
+            for bi in 0..non_null_count {
+                let byte_i = p + (bi / 8)
+                let bit_i = (bi % 8).to_u8()
+                let bit = if byte_i < dv.len() { ((dv[byte_i] >> bit_i) & 1u8) != 0u8 } else { false }
+                row = sink_push_bool(mut col, bit, defs, max_def, row, page_rows)
+            }
+        }
+        .Int32 => {
+            for _i in 0..non_null_count {
+                let v = if p + 4 <= dv.len() { read_i32_le(dv, p) } else { 0 }
+                p = std.num.min(p + 4, dv.len())
+                row = sink_push_i32(mut col, leaf, v, defs, max_def, row, page_rows)
+            }
+        }
+        .Int64 => {
+            for _i in 0..non_null_count {
+                let v = if p + 8 <= dv.len() { read_i64_le(dv, p) } else { 0 }
+                p = std.num.min(p + 8, dv.len())
+                row = sink_push_i64(mut col, leaf, v, defs, max_def, row, page_rows)
+            }
+        }
+        .Int96 => {
+            for _i in 0..non_null_count {
+                let us = decode_int96_timestamp_us(dv, p)?
+                p += 12
+                row = sink_push_int96(mut col, us, defs, max_def, row, page_rows)
+            }
+        }
+        .Float => {
+            for _i in 0..non_null_count {
+                let bits = if p + 4 <= dv.len() { read_u32_le(dv, p) } else { 0u32 }
+                p = std.num.min(p + 4, dv.len())
+                row = sink_push_f32_bits(mut col, bits, defs, max_def, row, page_rows)
+            }
+        }
+        .Double => {
+            for _i in 0..non_null_count {
+                let bits = if p + 8 <= dv.len() { read_u64_le(dv, p) } else { 0u64 }
+                p = std.num.min(p + 8, dv.len())
+                row = sink_push_f64(mut col, std.f64.from_bits(bits), defs, max_def, row, page_rows)
+            }
+        }
+        .ByteArray => {
+            for _i in 0..non_null_count {
+                if p + 4 <= dv.len() {
+                    let slen = read_u32_le(dv, p).to_u64()
+                    p += 4
+                    if slen > dv.len() || p + slen > dv.len() {
+                        fail .Parquet { message: "Parquet file is likely corrupted: truncated PLAIN BYTE_ARRAY" }
+                    }
+                    row = sink_push_bytes(mut col, leaf, dv[p..(p + slen)], defs, max_def, row, page_rows)
+                    p += slen
+                } else {
+                    row = sink_push_bytes(mut col, leaf, [], defs, max_def, row, page_rows)
+                }
+            }
+        }
+        .FixedLenByteArray => {
+            let flen = if leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
+            for _i in 0..non_null_count {
+                let end = std.num.min(p + flen, dv.len())
+                row = sink_push_bytes(mut col, leaf, dv[p..end], defs, max_def, row, page_rows)
+                p = end
+            }
+        }
+    }
+    row
 }
 
 priv fn def_level_bit_width(max_def: u16) -> u32 {
@@ -2692,7 +3289,7 @@ priv fn decode_page_non_null_values(
     dv: [u8],
     v_offset_in: u64,
     non_null_count: u64,
-    dict: DecodedDict,
+    dict: columnar.ColumnVector,
     has_dict: bool,
     mut dict_indices: Vec<u32>,
     mut delta_buf: Vec<i64>,
@@ -2715,10 +3312,10 @@ priv fn decode_page_non_null_values(
         decode_rle_hybrid(dv, v_offset, dv.len(), bw, non_null_count, mut dict_indices)?
         for vi in 0..non_null_count {
             let didx = if vi < dict_indices.len() { dict_indices[vi].to_u64() } else { 0 }
-            if didx >= dict.vals.len() {
-                fail .Parquet { message: "Parquet file is likely corrupted: dictionary index $didx out of bounds (${dict.vals.len()})" }
+            if didx >= dict.len {
+                fail .Parquet { message: "Parquet file is likely corrupted: dictionary index $didx out of bounds (${dict.len})" }
             }
-            out.push(dict.vals[didx].clone())
+            out.push(dict.get_value(didx))
         }
         return out
     }
@@ -2946,7 +3543,7 @@ priv fn decode_plain_variant_dict(
                         fail .Parquet { message: "Parquet file is likely corrupted: truncated dictionary BYTE_ARRAY" }
                     }
                     let item: Vec<u8> = Vec.with_capacity(safe_cap(slen))
-                    for j in p..(p + slen) { item.push(raw[j]) }
+                    item.push_bytes(raw[p..(p + slen)])
                     out.push(.Bytes(move item))
                     p += slen
                 } else {
@@ -2959,7 +3556,7 @@ priv fn decode_plain_variant_dict(
             for _ in 0..num_values {
                 let end = std.num.min(p + flen, raw.len())
                 let item: Vec<u8> = Vec.with_capacity(safe_cap(end - p))
-                for j in p..end { item.push(raw[j]) }
+                item.push_bytes(raw[p..end])
                 out.push(.Bytes(move item))
                 p = end
             }
@@ -3065,7 +3662,7 @@ priv fn decode_page_variant_raw_values(
                 _ => {
                     let end = std.num.min(p + width, pb.len())
                     let item: Vec<u8> = Vec.with_capacity(safe_cap(end - p))
-                    for j in p..end { item.push(pb[j]) }
+                    item.push_bytes(pb[p..end])
                     out.push(.Bytes(move item))
                 }
             }
@@ -3111,15 +3708,14 @@ priv fn decode_column_chunk_variant_dremel(
 
         if ph.page_type == 2 {
             let dict_tag = "parquet:dict:$rg_idx:$col_idx"
-            let raw_dict = if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
+            if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
                 dict_cache_hits += 1
-                cached
+                dict = decode_plain_variant_dict(leaf, cached.view_of(), ph.num_values)?
             } else {
                 let dbytes = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
-                cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
-                dbytes
+                dict = decode_plain_variant_dict(leaf, dbytes.view_of(), ph.num_values)?
+                cache.put_aux(meta.uri, meta.etag, dict_tag, move dbytes)
             }
-            dict = decode_plain_variant_dict(leaf, raw_dict.view_of(), ph.num_values)?
             has_dict = true
             continue
         }
@@ -3197,7 +3793,7 @@ priv fn decode_column_chunk_variant_dremel(
                 decompress_page(cc.codec, cc.is_legacy_lz4, val_comp, uncomp_val_size)?
             } else {
                 let copy: Vec<u8> = Vec.with_capacity(safe_cap(val_comp.len()))
-                for i in 0..val_comp.len() { copy.push(val_comp[i]) }
+                copy.push_bytes(val_comp)
                 copy
             }
             v_offset = 0
@@ -3257,7 +3853,7 @@ priv fn decode_column_chunk_dremel(
     mut dict_cache_hits: u64,
 ) -> Vec<DremelEntry> fails { Error } {
     let entries: Vec<DremelEntry> = Vec.with_capacity(safe_cap(num_rows))
-    let dict = DecodedDict {}
+    let dict = columnar.ColumnVector.with_capacity(leaf.logical_type, 0u64)
     let has_dict = false
     let pos: u64 = 0
     let rows_seen: u64 = 0
@@ -3278,15 +3874,14 @@ priv fn decode_column_chunk_dremel(
 
         if ph.page_type == 2 {
             let dict_tag = "parquet:dict:$rg_idx:$col_idx"
-            let raw_dict = if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
+            if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
                 dict_cache_hits += 1
-                cached
+                dict = decode_plain_dict_column(leaf, cached.view_of(), ph.num_values)?
             } else {
                 let dbytes = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
-                cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
-                dbytes
+                dict = decode_plain_dict_column(leaf, dbytes.view_of(), ph.num_values)?
+                cache.put_aux(meta.uri, meta.etag, dict_tag, move dbytes)
             }
-            dict = decode_plain_values_into_dict(leaf, raw_dict.view_of(), ph.num_values)?
             has_dict = true
             continue
         }
@@ -3364,7 +3959,7 @@ priv fn decode_column_chunk_dremel(
                 decompress_page(cc.codec, cc.is_legacy_lz4, val_comp, uncomp_val_size)?
             } else {
                 let copy: Vec<u8> = Vec.with_capacity(safe_cap(val_comp.len()))
-                for i in 0..val_comp.len() { copy.push(val_comp[i]) }
+                copy.push_bytes(val_comp)
                 copy
             }
             v_offset = 0
@@ -3422,7 +4017,7 @@ priv fn decode_column_chunk_bytes(
         }
     }
     let col = columnar.ColumnVector.with_capacity(leaf.logical_type, safe_cap(num_rows))
-    let dict = DecodedDict {}
+    let dict = columnar.ColumnVector.with_capacity(leaf.logical_type, 0u64)
     let has_dict = false
     let pos: u64 = 0
     let rows_decoded: u64 = 0
@@ -3443,15 +4038,14 @@ priv fn decode_column_chunk_bytes(
 
         if ph.page_type == 2 {
             let dict_tag = "parquet:dict:$rg_idx:$col_idx"
-            let raw_dict = if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
+            if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
                 dict_cache_hits += 1
-                cached
+                dict = decode_plain_dict_column(leaf, cached.view_of(), ph.num_values)?
             } else {
                 let dbytes = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
-                cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
-                dbytes
+                dict = decode_plain_dict_column(leaf, dbytes.view_of(), ph.num_values)?
+                cache.put_aux(meta.uri, meta.etag, dict_tag, move dbytes)
             }
-            dict = decode_plain_values_into_dict(leaf, raw_dict.view_of(), ph.num_values)?
             has_dict = true
             continue
         }
@@ -3560,42 +4154,79 @@ priv fn decode_column_chunk_bytes(
                 decompress_page(cc.codec, cc.is_legacy_lz4, val_comp, uncomp_val_size)?
             } else {
                 let copy: Vec<u8> = Vec.with_capacity(safe_cap(val_comp.len()))
-                for i in 0..val_comp.len() { copy.push(val_comp[i]) }
+                copy.push_bytes(val_comp)
                 copy
             }
             v_offset = 0
         }
 
-        let vals = decode_page_non_null_values(
-            leaf,
-            ph,
-            decoded_buf.view_of(),
-            v_offset,
-            non_null_count,
-            dict,
-            has_dict,
-            mut dict_indices,
-            mut delta_buf,
-            mut bool_rle,
-        )?
-        let vi: u64 = 0
-        for r in 0..page_values {
-            if rows_decoded >= num_rows { break }
-            let is_cont = leaf.max_rep_level > 0u16 && r < rep_levels.len() && rep_levels[r] > 0u32
-            let is_valid = leaf.max_def_level == 0u16
-                || (r < def_levels.len() && def_levels[r] >= leaf.max_def_level.to_u32())
-            if is_cont {
-                if is_valid { vi += 1 }
-                continue
-            }
-            if !is_valid {
-                col.push_null()
+        if leaf.max_rep_level == 0u16 {
+            let page_rows = std.num.min(page_values, num_rows - rows_decoded)
+            let max_def = leaf.max_def_level.to_u32()
+            let decode_count: u64 = if max_def == 0u32 {
+                page_rows
             } else {
-                let v: columnar.Value = if vi < vals.len() { vals[vi].clone() } else { .Null }
-                vi += 1
-                col.push_value(v)
+                let c: u64 = 0
+                let lim_r = std.num.min(page_rows, def_levels.len())
+                for r in 0..lim_r {
+                    if def_levels[r] >= max_def { c += 1 }
+                }
+                c
             }
-            rows_decoded += 1
+            let row_after = decode_page_into_column(
+                leaf,
+                ph,
+                decoded_buf.view_of(),
+                v_offset,
+                decode_count,
+                dict,
+                has_dict,
+                mut col,
+                def_levels.view_of(),
+                max_def,
+                page_rows,
+                mut dict_indices,
+                mut delta_buf,
+                mut bool_rle,
+            )?
+            let rr = row_after
+            while rr < page_rows {
+                col.push_null()
+                rr += 1
+            }
+            rows_decoded += page_rows
+        } else {
+            let vals = decode_page_non_null_values(
+                leaf,
+                ph,
+                decoded_buf.view_of(),
+                v_offset,
+                non_null_count,
+                dict,
+                has_dict,
+                mut dict_indices,
+                mut delta_buf,
+                mut bool_rle,
+            )?
+            let vi: u64 = 0
+            for r in 0..page_values {
+                if rows_decoded >= num_rows { break }
+                let is_cont = leaf.max_rep_level > 0u16 && r < rep_levels.len() && rep_levels[r] > 0u32
+                let is_valid = leaf.max_def_level == 0u16
+                    || (r < def_levels.len() && def_levels[r] >= leaf.max_def_level.to_u32())
+                if is_cont {
+                    if is_valid { vi += 1 }
+                    continue
+                }
+                if !is_valid {
+                    col.push_null()
+                } else {
+                    let v: columnar.Value = if vi < vals.len() { vals[vi].clone() } else { .Null }
+                    vi += 1
+                    col.push_value(v)
+                }
+                rows_decoded += 1
+            }
         }
     }
     if rows_decoded < num_rows {
@@ -3979,6 +4610,20 @@ priv fn assemble_nested_top_column(
 // Public Ranged Parquet Scanner
 // ============================================================================
 
+priv fn append_row_group_chunks(mut chunks: Vec<columnar.DataChunk>, move rg_chunk: columnar.DataChunk) {
+    let rc = rg_chunk.row_count
+    if rc <= columnar.STANDARD_VECTOR_SIZE {
+        chunks.push(move rg_chunk)
+        return
+    }
+    let off: u64 = 0
+    while off < rc {
+        let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, rc - off)
+        chunks.push(rg_chunk.slice_rows(off, take))
+        off += take
+    }
+}
+
 /// Ranged, column-pruned, zone-map-pruned, cache-accelerated Parquet scan returning 2048-row `DataChunk`s.
 /// Fetches ONLY:
 /// 1. Cached or tail-ranged Thrift footer
@@ -4123,12 +4768,7 @@ pub fn read_parquet_ranged(
                 fn_cols.push(move cv)
             }
             let rg_chunk = columnar.DataChunk.from_columns(move fn_cols)
-            let off: u64 = 0
-            while off < rg_chunk.row_count {
-                let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, rg_chunk.row_count - off)
-                chunks.push(rg_chunk.slice_rows(off, take))
-                off += take
-            }
+            append_row_group_chunks(mut chunks, move rg_chunk)
             continue
         }
 
@@ -4317,12 +4957,7 @@ pub fn read_parquet_ranged(
         }
 
         let rg_chunk = columnar.DataChunk.from_columns(move decoded_cols)
-        let off: u64 = 0
-        while off < rg_chunk.row_count {
-            let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, rg_chunk.row_count - off)
-            chunks.push(rg_chunk.slice_rows(off, take))
-            off += take
-        }
+        append_row_group_chunks(mut chunks, move rg_chunk)
     }
 
     ParquetScanResult {
@@ -4546,12 +5181,7 @@ pub fn read_parquet_ranged_projected(
         }
 
         let rg_chunk = columnar.DataChunk.from_columns(move assembled)
-        let off: u64 = 0
-        while off < rg_chunk.row_count {
-            let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, rg_chunk.row_count - off)
-            chunks.push(rg_chunk.slice_rows(off, take))
-            off += take
-        }
+        append_row_group_chunks(mut chunks, move rg_chunk)
     }
 
     ParquetScanResult {

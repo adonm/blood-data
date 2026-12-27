@@ -526,6 +526,18 @@ pub fn ColumnVector.push_str(mut col: ColumnVector, move s: str) {
     }
 }
 
+pub fn ColumnVector.push_blob(mut col: ColumnVector, move b: Vec<u8>) {
+    col.is_const = false
+    col.const_val = .None
+    col.str_views = .None
+    col.blobs.push(move b)
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
 pub fn ColumnVector.push_value(mut col: ColumnVector, val: Value) {
     col.is_const = false
     col.const_val = .None

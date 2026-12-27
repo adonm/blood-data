@@ -2109,16 +2109,12 @@ priv fn round_f64_decimal(v: f64, scale: u64) -> f64 {
     std.f64.round(v * mult) / mult
 }
 
-priv fn is_hex_byte(c: u8) -> bool {
-    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
 priv fn is_valid_csv_uuid(t: str) -> bool {
     let s = if t.starts_with("{") && t.ends_with("}") && t.len() >= 2 { t[1..(t.len() - 1)].clone() } else { t.clone() }
     let b: [u8] = s
     if b.len() == 32 {
         for i in 0..32 {
-            if !is_hex_byte(b[i]) { return false }
+            if !columnar.is_hex_digit_u8(b[i]) { return false }
         }
         return true
     }
@@ -2126,7 +2122,7 @@ priv fn is_valid_csv_uuid(t: str) -> bool {
         for i in 0..36 {
             if i == 8 || i == 13 || i == 18 || i == 23 {
                 if b[i] != '-' { return false }
-            } else if !is_hex_byte(b[i]) {
+            } else if !columnar.is_hex_digit_u8(b[i]) {
                 return false
             }
         }

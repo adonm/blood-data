@@ -310,6 +310,63 @@ test "German StringViewCol inline vs arena, prefix ops, ASCII case, take_sel, an
     }
 }
 
+test "filter masks match scalar oracle across ops validity and tails" {
+    let ints: Vec<i64> = []
+    let floats: Vec<f64> = []
+    for i in 0i64..131 {
+        let v = i * 3 - 50
+        ints.push(v)
+        floats.push(v.to_f64() * 0.25)
+    }
+    let valid = ValidityMask.all_valid_mask()
+    let n = ints.len()
+    let sel_gt = filter_i64_to_sel(ints.view_of(), valid, .Gt, 25)
+    let sel_lt = filter_i64_to_sel(ints.view_of(), valid, .Lt, -10)
+    let sel_eq = filter_i64_to_sel(ints.view_of(), valid, .Eq, 25)
+    let sel_ne = filter_i64_to_sel(ints.view_of(), valid, .Ne, 25)
+    let sel_fge = filter_f64_to_sel(floats.view_of(), valid, .Ge, 10.0)
+    let sel_fle = filter_f64_to_sel(floats.view_of(), valid, .Le, -5.0)
+    let sel_feq = filter_f64_to_sel(floats.view_of(), valid, .Eq, 5.0)
+    let exp_gt: u64 = 0
+    let exp_lt: u64 = 0
+    let exp_eq: u64 = 0
+    let exp_fge: u64 = 0
+    let exp_fle: u64 = 0
+    let exp_feq: u64 = 0
+    for i in 0..n {
+        let v = ints[i]
+        if v > 25 { exp_gt += 1 }
+        if v < -10 { exp_lt += 1 }
+        if v == 25 { exp_eq += 1 }
+        let f = floats[i]
+        if f >= 10.0 { exp_fge += 1 }
+        if f <= -5.0 { exp_fle += 1 }
+        if f == 5.0 { exp_feq += 1 }
+    }
+    assert sel_gt.len() == exp_gt
+    assert sel_lt.len() == exp_lt
+    assert sel_eq.len() == exp_eq
+    assert sel_ne.len() == n - exp_eq
+    assert sel_fge.len() == exp_fge
+    assert sel_fle.len() == exp_fle
+    assert sel_feq.len() == exp_feq
+    for idx in sel_gt.indices.view_of() {
+        assert ints[idx.to_u64()] > 25
+    }
+    for idx in sel_fge.indices.view_of() {
+        assert floats[idx.to_u64()] >= 10.0
+    }
+    // Partial validity word masking and tail word correctness.
+    let partial = ValidityMask {
+        all_valid: false
+        bits: [0x0F0F_0F0F_0F0F_0F0F, std.u64.MAX, std.u64.MAX]
+    }
+    let m = filter_i64_to_mask(ints.view_of(), partial, .Gt, -1000)
+    assert m.len() == 3
+    assert m[0] == 0x0F0F_0F0F_0F0F_0F0F
+    assert m[1] == std.u64.MAX
+}
+
 test "compact ColumnVector.const_vec avoids 2048-copy expansion and materializes cleanly" {
     let cv = ColumnVector.const_vec(.Varchar("hello_constant_world"), STANDARD_VECTOR_SIZE)
     assert cv.len == STANDARD_VECTOR_SIZE

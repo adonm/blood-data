@@ -93,13 +93,8 @@ pub fn MemoryStoreState.new() -> MemoryStoreState {
 }
 
 /// Compute a stable FNV-1a 64-bit hash over raw bytes.
-@overflow(wrap)
 pub fn fnv1a_bytes(data: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    for i in 0..data.len() {
-        h = (h ^ data[i].to_u64()) * 1099511628211
-    }
-    h
+    std.hash.fnv1a(data)
 }
 
 pub fn MemoryStoreState.put_bytes(mut st: MemoryStoreState, uri: str, data: [u8]) -> ObjectMeta {

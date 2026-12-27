@@ -144,9 +144,10 @@ pub fn clip_block_bytes(
     if lo >= hi { return }
     let a = lo - block_start
     let z = hi - block_start
-    for i in a..z {
-        dst.push(block_data[i])
-    }
+    let count = z - a
+    let at = dst.len()
+    dst.resize_u8(at + count, 0u8)
+    dst.copy_from_slice(at, block_data, a, count)
 }
 
 /// Cached `HEAD` metadata entry (positive or negative 404 tombstone).

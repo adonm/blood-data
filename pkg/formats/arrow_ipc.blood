@@ -191,22 +191,17 @@ priv fn decimal128_to_f64(lo: u64, hi: i64, scale: i8) -> f64 {
     if neg && scaled != 0.0 { -scaled } else { scaled }
 }
 
-priv fn push_arrow_2digits(mut out: std.bytes.Bytes, v: i64) {
-    out.push_byte('0' + ((v / 10) % 10).to_u8())
-    out.push_byte('0' + (v % 10).to_u8())
-}
-
 priv fn format_arrow_time(total_secs: i64, frac: i64, frac_digits: u64) -> str {
     let s = if total_secs < 0i64 { 0i64 } else { total_secs }
     let hh = (s / 3600i64) % 24i64
     let mm = (s % 3600i64) / 60i64
     let ss = s % 60i64
     let out = std.bytes.Bytes.with_capacity(20)
-    push_arrow_2digits(mut out, hh)
+    push_2digits(mut out, hh)
     out.push_byte(':')
-    push_arrow_2digits(mut out, mm)
+    push_2digits(mut out, mm)
     out.push_byte(':')
-    push_arrow_2digits(mut out, ss)
+    push_2digits(mut out, ss)
     if frac > 0i64 && frac_digits > 0u64 {
         let digits: Vec<u8> = Vec.with_capacity(frac_digits)
         let rem = frac

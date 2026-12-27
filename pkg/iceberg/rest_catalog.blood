@@ -95,13 +95,6 @@ pub fn rest_to_lower(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
-    .None
-}
-
 priv fn is_unreserved_uri_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -118,7 +111,7 @@ pub fn url_encode_component(s: str, preserve_pct: bool) -> str {
     while i < bs.len() {
         let b = bs[i]
         if preserve_pct && b == '%' && i + 2 < bs.len()
-            && hex_val(bs[i + 1]).is_some() && hex_val(bs[i + 2]).is_some()
+            && columnar.hex_val_u8(bs[i + 1]).is_some() && columnar.hex_val_u8(bs[i + 2]).is_some()
         {
             out.push_byte('%')
             out.push_byte(bs[i + 1])
@@ -146,7 +139,7 @@ pub fn url_decode_component(s: str, plus_as_space: bool) -> str {
     while i < bs.len() {
         let b = bs[i]
         if b == '%' && i + 2 < bs.len() {
-            if hex_val(bs[i + 1]) is .Some(hi) && hex_val(bs[i + 2]) is .Some(lo) {
+            if columnar.hex_val_u8(bs[i + 1]) is .Some(hi) && columnar.hex_val_u8(bs[i + 2]) is .Some(lo) {
                 out.push_byte((hi << 4u8) | lo)
                 i += 3
                 continue
@@ -442,10 +435,10 @@ pub fn iceberg_bucket_uuid(num_buckets: i32, uuid_str: str) -> i32 fails { Error
     }
     let raw: Vec<u8> = Vec.with_capacity(16)
     for i in 0u64..16 {
-        let .Some(hi) = hex_val(bs[i * 2]) else {
+        let .Some(hi) = columnar.hex_val_u8(bs[i * 2]) else {
             fail .Metadata { message: "iceberg_bucket: invalid hex in UUID '$uuid_str'" }
         }
-        let .Some(lo) = hex_val(bs[i * 2 + 1]) else {
+        let .Some(lo) = columnar.hex_val_u8(bs[i * 2 + 1]) else {
             fail .Metadata { message: "iceberg_bucket: invalid hex in UUID '$uuid_str'" }
         }
         raw.push((hi << 4u8) | lo)

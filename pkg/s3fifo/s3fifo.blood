@@ -208,6 +208,65 @@ pub fn S3FifoShard.get(mut sh: S3FifoShard, key: BlockKey) -> Option<Vec<u8>> {
     .Some(sh.slots[i].data.clone())
 }
 
+/// Record a cache access without cloning the block payload (updates S3-FIFO frequency).
+pub fn S3FifoShard.touch(mut sh: S3FifoShard, key: BlockKey) -> bool {
+    let .Some(idx) = sh.items.lookup(key) else {
+        return false
+    }
+    let i = idx.to_u64()
+    if sh.slots[i].freq < 3u8 {
+        sh.slots[i].freq += 1u8
+    }
+    true
+}
+
+/// Read only the half-open byte subrange `[start, end)` of a cached block directly into `out`,
+/// bypassing a full-block clone. Returns `.Some(copied)` on hit.
+pub fn S3FifoShard.read_slice_into(
+    mut sh: S3FifoShard,
+    key: BlockKey,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> {
+    let .Some(idx) = sh.items.lookup(key) else {
+        return .None
+    }
+    let i = idx.to_u64()
+    if sh.slots[i].freq < 3u8 {
+        sh.slots[i].freq += 1u8
+    }
+    let v = sh.slots[i].data.view_of()
+    let lo = std.num.min(start, v.len())
+    let hi = std.num.min(end, v.len())
+    if hi > lo {
+        out.push_bytes(v[lo..hi])
+        return .Some(hi - lo)
+    }
+    .Some(0u64)
+}
+
+/// Read a cached subrange into `out` without touching S3-FIFO frequency or hit counters.
+pub fn S3FifoShard.peek_slice_into(
+    sh: S3FifoShard,
+    key: BlockKey,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> {
+    let .Some(idx) = sh.items.lookup(key) else {
+        return .None
+    }
+    let v = sh.slots[idx.to_u64()].data.view_of()
+    let lo = std.num.min(start, v.len())
+    let hi = std.num.min(end, v.len())
+    if hi > lo {
+        out.push_bytes(v[lo..hi])
+        return .Some(hi - lo)
+    }
+    .Some(0u64)
+}
+
 pub fn S3FifoShard.contains(sh: S3FifoShard, key: BlockKey) -> bool {
     sh.items.contains(key)
 }
@@ -401,6 +460,60 @@ pub fn ShardedBlockCache.get(c: ShardedBlockCache, key: BlockKey) -> Option<Vec<
 pub fn ShardedBlockCache.contains(c: ShardedBlockCache, key: BlockKey) -> bool {
     let idx = shard_index(key)
     std.sync.Mutex.with(c.shards[idx].value, { mut sh => sh.contains(key) })
+}
+
+/// Probe residency with hit/miss accounting and S3-FIFO frequency update, cloning nothing.
+pub fn ShardedBlockCache.probe(c: ShardedBlockCache, key: BlockKey) -> bool {
+    let idx = shard_index(key)
+    let hit = std.sync.Mutex.with(c.shards[idx].value, { mut sh => sh.touch(key) })
+    if hit {
+        let _ = c.hits.fetch_add(1u64, .Relaxed)
+        return true
+    }
+    let _ = c.misses.fetch_add(1u64, .Relaxed)
+    false
+}
+
+/// Read a cached subrange directly into `out`, counting a hit and copied bytes.
+pub fn ShardedBlockCache.read_slice_into(
+    c: ShardedBlockCache,
+    key: BlockKey,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> {
+    let idx = shard_index(key)
+    let found = std.sync.Mutex.with(c.shards[idx].value, { mut sh =>
+        sh.read_slice_into(key, start, end, mut out)
+    })
+    if found is .Some(copied) {
+        let _ = c.hits.fetch_add(1u64, .Relaxed)
+        let _ = c.hit_bytes.fetch_add(copied, .Relaxed)
+        return .Some(copied)
+    }
+    let _ = c.misses.fetch_add(1u64, .Relaxed)
+    .None
+}
+
+/// Copy a cached subrange directly into `out` without double-counting a prior `probe`.
+pub fn ShardedBlockCache.peek_slice_into(
+    c: ShardedBlockCache,
+    key: BlockKey,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> {
+    let idx = shard_index(key)
+    std.sync.Mutex.with(c.shards[idx].value, { mut sh =>
+        sh.peek_slice_into(key, start, end, mut out)
+    })
+}
+
+/// Account bytes copied out of resident blocks (after a prior `probe`).
+pub fn ShardedBlockCache.record_hit_bytes(c: ShardedBlockCache, n: u64) {
+    if n > 0 {
+        let _ = c.hit_bytes.fetch_add(n, .Relaxed)
+    }
 }
 
 pub fn ShardedBlockCache.put(c: ShardedBlockCache, key: BlockKey, move data: Vec<u8>) {

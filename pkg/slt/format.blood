@@ -408,13 +408,6 @@ priv enum JsonVal {
     JObj(Vec<(str, JsonVal)>)
 }
 
-priv fn hex_val_u8(c: u8) -> Option<u32> {
-    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
-    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10u8).to_u32()) }
-    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10u8).to_u32()) }
-    .None
-}
-
 priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     if cp <= 0x7Fu32 {
         out.push_byte(cp.to_u8())
@@ -435,11 +428,11 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 
 priv fn parse_json_hex4(b: [u8], pos: u64) -> Option<u32> {
     if pos + 4 > b.len() { return .None }
-    let .Some(h0) = hex_val_u8(b[pos]) else { return .None }
-    let .Some(h1) = hex_val_u8(b[pos + 1]) else { return .None }
-    let .Some(h2) = hex_val_u8(b[pos + 2]) else { return .None }
-    let .Some(h3) = hex_val_u8(b[pos + 3]) else { return .None }
-    .Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+    let .Some(h0) = columnar.hex_val_u8(b[pos]) else { return .None }
+    let .Some(h1) = columnar.hex_val_u8(b[pos + 1]) else { return .None }
+    let .Some(h2) = columnar.hex_val_u8(b[pos + 2]) else { return .None }
+    let .Some(h3) = columnar.hex_val_u8(b[pos + 3]) else { return .None }
+    .Some((h0.to_u32() << 12) | (h1.to_u32() << 8) | (h2.to_u32() << 4) | h3.to_u32())
 }
 
 priv fn parse_json_str(b: [u8], mut c: SltBinCur) -> Option<str> {

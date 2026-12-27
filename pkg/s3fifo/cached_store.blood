@@ -180,19 +180,21 @@ priv fn evict_quarter_str_map<V>(mut m: Map<str, V>) {
     }
 }
 
-priv fn put_aux_core(core: CacheCore, k: str, data: Vec<u8>) {
+priv fn put_aux_core(core: CacheCore, mut k: str, mut data: Vec<u8>) {
+    let key = std.mem.replace(mut k, "")
+    let blob = std.mem.replace(mut data, [])
     std.sync.Mutex.with(core.meta, { mut st =>
         if st.aux_blobs.len() >= 2048 {
             evict_quarter_str_map(mut st.aux_blobs)
         }
-        st.aux_blobs.insert(k.clone(), data.clone())
+        st.aux_blobs.insert(move key, move blob)
     })
 }
 
 /// Store an immutable auxiliary artifact (Parquet footer / decoded dictionary) keyed by `(uri, etag, aux_tag)`.
 pub fn ObjectCache.put_aux(c: ObjectCache, uri: str, etag: str, aux_tag: str, move data: Vec<u8>) {
     let k = "$uri\n$etag\n$aux_tag"
-    c.core.with { core => put_aux_core(core, k, data) }
+    c.core.with { core => put_aux_core(core, mut k, mut data) }
 }
 
 priv fn lookup_meta_cached(
@@ -320,11 +322,33 @@ priv fn head_physical(
     }
 }
 
+priv fn copy_slice(raw: [u8], start: u64, end: u64) -> Vec<u8> {
+    let lim = std.num.min(end, raw.len())
+    if start >= lim { return [] }
+    let out = std.bytes.Bytes.with_capacity(lim - start)
+    out.push_bytes(raw[start..lim])
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn slice_vec_range(v: [u8], range: ByteRange) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(range.length)
-    let end = std.num.min(range.offset + range.length, v.len())
-    for i in range.offset..end { out.push(v[i]) }
-    out
+    copy_slice(v, range.offset, range.offset + range.length)
+}
+
+priv fn clip_block_into(
+    block_idx: u64,
+    chunk_size: u64,
+    block_data: [u8],
+    req_start: u64,
+    req_end: u64,
+    mut dst: std.bytes.Bytes,
+) {
+    let step = std.num.max(chunk_size, 4096)
+    let block_start = block_idx * step
+    let block_end = block_start + block_data.len()
+    let lo = std.num.max(req_start, block_start)
+    let hi = std.num.min(req_end, block_end)
+    if lo >= hi { return }
+    dst.push_bytes(block_data[(lo - block_start)..(hi - block_start)])
 }
 
 /// Read an aligned byte range from a physical (non-archive-member) object using the S3-FIFO cache,
@@ -350,10 +374,18 @@ priv fn read_physical_range(
     // Fast path 1: Small whole-file cache entry (`WHOLE_FILE_BLOCK`).
     if meta.size <= cfg.small_object_limit && meta.size <= shard_budget {
         let whole_key = BlockKey { uri_hash, etag_hash, block_idx: WHOLE_FILE_BLOCK }
-        let hit = c.core.with { core => core.blocks.get(whole_key) }
-        if hit is .Some(whole_bytes) {
+        let hit_buf = std.bytes.Bytes.with_capacity(clamped.length)
+        let hit = c.core.with { core =>
+            core.blocks.read_slice_into(
+                whole_key,
+                clamped.offset,
+                clamped.offset + clamped.length,
+                mut hit_buf,
+            )
+        }
+        if hit is .Some(_) {
             let _ = c.core.with { core => core.bytes_from_cache.fetch_add(clamped.length, .Relaxed) }
-            return slice_vec_range(whole_bytes.view_of(), clamped)
+            return std.bytes.Bytes.into_vec(move hit_buf)
         }
 
         // Singleflight fill of small whole file (zero-copy sharing across concurrent followers).
@@ -404,23 +436,43 @@ priv fn read_physical_range(
 
     // Fast path 2: Aligned range-chunk blocks in S3-FIFO with coalesced multi-block fills.
     let needed = aligned_blocks_for_range(clamped, meta.size, cfg.chunk_size)
+    let step = std.num.max(cfg.chunk_size, 4096)
+    let req_start = clamped.offset
+    let req_end = clamped.offset + clamped.length
+    // Capture only the requested subrange of resident blocks (no full-block clone) before any
+    // fill can evict them, while recording misses for coalesced origin fetches.
+    let cached_map: Map<u64, Vec<u8>> = Map.new()
     let fetched_map: Map<u64, Vec<u8>> = Map.new()
     let missing: Vec<u64> = []
+    let cache_served: u64 = 0
     for i in 0..needed.len() {
         let b = needed[i]
         let bk = BlockKey { uri_hash, etag_hash, block_idx: b.to_i64() }
-        let hit = c.core.with { core => core.blocks.get(bk) }
-        if move hit is .Some(bytes) {
-            fetched_map.insert(b, move bytes)
+        let hit = c.core.with { core => core.blocks.probe(bk) }
+        if hit {
+            let bs = b * step
+            let be = std.num.min(bs + step, meta.size)
+            let lo = std.num.max(req_start, bs)
+            let hi = std.num.min(req_end, be)
+            if hi > lo {
+                let sbuf = std.bytes.Bytes.with_capacity(hi - lo)
+                let got = c.core.with { core =>
+                    core.blocks.peek_slice_into(bk, lo - bs, hi - bs, mut sbuf)
+                }
+                if got is .Some(n) {
+                    cache_served += n
+                    cached_map.insert(b, std.bytes.Bytes.into_vec(move sbuf))
+                } else {
+                    missing.push(b)
+                }
+            }
         } else {
             missing.push(b)
         }
     }
 
-    let cached_blocks_count = needed.len() - missing.len()
-    let step = std.num.max(cfg.chunk_size, 4096)
     let ra_blocks = c.core.with { core =>
-        record_readahead_core(core, uri_hash, clamped.offset, clamped.offset + clamped.length, step)
+        record_readahead_core(core, uri_hash, clamped.offset, req_end, step)
     }
     if !missing.is_empty() {
         let fetch_list = missing.clone()
@@ -432,7 +484,7 @@ priv fn read_physical_range(
                 let nb = last_needed + k
                 if nb > max_blk { break }
                 let bk = BlockKey { uri_hash, etag_hash, block_idx: nb.to_i64() }
-                let already = c.core.with { core => core.blocks.get(bk).is_some() }
+                let already = c.core.with { core => core.blocks.contains(bk) }
                 if !already { fetch_list.push(nb) }
             }
         }
@@ -446,42 +498,23 @@ priv fn read_physical_range(
         fetch_and_populate_spans(c, meta, uri_hash, etag_hash, cfg.chunk_size, spans, mut fetched_map)?
     }
 
-    // Assemble exact requested bytes from ordered blocks.
-    let req_start = clamped.offset
-    let req_end = clamped.offset + clamped.length
-    let out: Vec<u8> = Vec.with_capacity(clamped.length)
-    let cache_served: u64 = 0
+    // Assemble exact requested bytes from ordered blocks with bulk slice copies only.
+    let out = std.bytes.Bytes.with_capacity(clamped.length)
     for i in 0..needed.len() {
         let b = needed[i]
-        if fetched_map.get_view(b) is .Some(bdata) {
-            let before = out.len()
-            clip_block_bytes(b, cfg.chunk_size, bdata.view_of(), req_start, req_end, mut out)
-            let added = out.len() - before
-            // Count bytes from blocks that were already resident before this fill.
-            if cached_blocks_count == needed.len() {
-                cache_served += added
-            }
-        }
-    }
-    if cached_blocks_count > 0 && cached_blocks_count < needed.len() {
-        // Partial cache hit: attribute proportional hit bytes accurately.
-        let miss_set: Set<u64> = Set.new()
-        for m in missing { let _ = miss_set.insert(m) }
-        let step = std.num.max(cfg.chunk_size, 4096)
-        for b in needed {
-            if !miss_set.contains(b) {
-                let bs = b * step
-                let be = std.num.min(bs + step, meta.size)
-                let lo = std.num.max(req_start, bs)
-                let hi = std.num.min(req_end, be)
-                if hi > lo { cache_served += hi - lo }
-            }
+        if cached_map.get_view(b) is .Some(slice) {
+            out.push_bytes(slice.view_of())
+        } else if fetched_map.get_view(b) is .Some(bdata) {
+            clip_block_into(b, cfg.chunk_size, bdata.view_of(), req_start, req_end, mut out)
         }
     }
     if cache_served > 0 {
-        let _ = c.core.with { core => core.bytes_from_cache.fetch_add(cache_served, .Relaxed) }
+        let _ = c.core.with { core =>
+            let _ = core.bytes_from_cache.fetch_add(cache_served, .Relaxed)
+            core.blocks.record_hit_bytes(cache_served)
+        }
     }
-    out
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Fetch coalesced missing spans from origin (parallelized via `PoolTasks` when >= 2 spans)
@@ -579,10 +612,10 @@ priv fn populate_span_blocks_cache(
             continue
         }
         let bk = BlockKey { uri_hash, etag_hash, block_idx: b.to_i64() }
+        let bvec = copy_slice(raw, rel_start, rel_end)
         c.core.with { core =>
-            let bvec: Vec<u8> = Vec.with_capacity(rel_end - rel_start)
-            for j in rel_start..rel_end { bvec.push(raw[j]) }
-            core.blocks.put(bk, move bvec)
+            let payload = std.mem.replace(mut bvec, [])
+            core.blocks.put(bk, move payload)
         }
     }
 }
@@ -598,9 +631,7 @@ priv fn split_span_into_map(
         let .Some((rel_start, rel_end)) = span_block_bounds(base_off, raw.len(), b, step) else {
             continue
         }
-        let bvec: Vec<u8> = Vec.with_capacity(rel_end - rel_start)
-        for j in rel_start..rel_end { bvec.push(raw[j]) }
-        fetched_map.insert(b, move bvec)
+        fetched_map.insert(b, copy_slice(raw, rel_start, rel_end))
     }
 }
 
@@ -692,7 +723,7 @@ priv fn read_seekable_zstd_range(
         meta,
         ByteRange { offset: comp_start, length: comp_end - comp_start },
     )?
-    let out: Vec<u8> = Vec.with_capacity(length)
+    let out = std.bytes.Bytes.with_capacity(length)
     let req_end = offset + length
     for fi in first..=last {
         let f = frames[fi]
@@ -709,10 +740,10 @@ priv fn read_seekable_zstd_range(
         if hi > lo {
             let a = lo - f.decomp_offset
             let z = hi - f.decomp_offset
-            for j in a..z { out.push(decomp[j]) }
+            out.push_bytes(decomp.view_of()[a..z])
         }
     }
-    out
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn load_nonseekable_tar_zst_bytes(
@@ -850,9 +881,7 @@ priv fn read_archive_member_range(
                 let dv = decomp.view_of()
                 let abs_start = mem.data_offset + clamped.offset
                 let abs_end = std.num.min(abs_start + clamped.length, dv.len())
-                let out: Vec<u8> = Vec.with_capacity(if abs_end > abs_start { abs_end - abs_start } else { 0 })
-                for i in abs_start..abs_end { out.push(dv[i]) }
-                return out
+                return copy_slice(dv, abs_start, abs_end)
             }
             // Frame-level random access via Seekable Zstd jump table!
             return read_seekable_zstd_range(
@@ -908,11 +937,7 @@ priv fn read_archive_member_range(
                 c.core.with { core => core.blocks.put(whole_key, d.clone()) }
                 d
             }
-            let out: Vec<u8> = Vec.with_capacity(clamped.length)
-            let v = decomp.view_of()
-            let end = std.num.min(clamped.offset + clamped.length, v.len())
-            for i in clamped.offset..end { out.push(v[i]) }
-            return out
+            return copy_slice(decomp.view_of(), clamped.offset, clamped.offset + clamped.length)
         }
         .None => fail Error.Archive { message: "not an archive member" }
     }
@@ -948,14 +973,39 @@ pub fn ObjectCache.read_ranges_batch(
 
     let uri_hash = hash_str64(meta.uri)
     let etag_hash = hash_str64(meta.etag)
+    let step = std.num.max(cfg.chunk_size, 4096)
     let clamped_ranges: Vec<ByteRange> = Vec.with_capacity(ranges.len())
     let all_blocks: Set<u64> = Set.new()
+    let block_lo: Map<u64, u64> = Map.new()
+    let block_hi: Map<u64, u64> = Map.new()
     let total_req_bytes: u64 = 0
     for r in ranges {
         let cl = r.clamp(meta.size)?
         total_req_bytes += cl.length
         let blks = aligned_blocks_for_range(cl, meta.size, cfg.chunk_size)
-        for b in blks { let _ = all_blocks.insert(b) }
+        let r_start = cl.offset
+        let r_end = cl.offset + cl.length
+        for b in blks {
+            let _ = all_blocks.insert(b)
+            let bs = b * step
+            let be = std.num.min(bs + step, meta.size)
+            let lo = std.num.max(r_start, bs)
+            let hi = std.num.min(r_end, be)
+            if hi > lo {
+                let a = lo - bs
+                let z = hi - bs
+                if block_lo.lookup(b) is .Some(prev) {
+                    if a < prev { block_lo.insert(b, a) }
+                } else {
+                    block_lo.insert(b, a)
+                }
+                if block_hi.lookup(b) is .Some(prev) {
+                    if z > prev { block_hi.insert(b, z) }
+                } else {
+                    block_hi.insert(b, z)
+                }
+            }
+        }
         clamped_ranges.push(cl)
     }
     let _ = c.core.with { core =>
@@ -963,22 +1013,40 @@ pub fn ObjectCache.read_ranges_batch(
         let _ = core.bytes_requested.fetch_add(total_req_bytes, .Relaxed)
     }
 
+    // Probe unique blocks without cloning; capture only the needed subrange of resident blocks
+    // before fills can evict them.
     let block_map: Map<u64, Vec<u8>> = Map.new()
+    let cached_slices: Map<u64, Vec<u8>> = Map.new()
+    let cached_bases: Map<u64, u64> = Map.new()
+    let hit_bytes_total: u64 = 0
     let missing: Vec<u64> = []
     let uniq_blocks = all_blocks.items_view()
     for i in 0..uniq_blocks.len() {
         let b = uniq_blocks[i]
         let bk = BlockKey { uri_hash, etag_hash, block_idx: b.to_i64() }
-        let hit = c.core.with { core => core.blocks.get(bk) }
-        if move hit is .Some(bytes) {
-            block_map.insert(b, move bytes)
+        let hit = c.core.with { core => core.blocks.probe(bk) }
+        if hit {
+            if block_lo.lookup(b) is .Some(base) && block_hi.lookup(b) is .Some(top) && top > base {
+                let sbuf = std.bytes.Bytes.with_capacity(top - base)
+                let got = c.core.with { core =>
+                    core.blocks.peek_slice_into(bk, base, top, mut sbuf)
+                }
+                if got is .Some(n) {
+                    cached_slices.insert(b, std.bytes.Bytes.into_vec(move sbuf))
+                    cached_bases.insert(b, base)
+                    hit_bytes_total += n
+                } else {
+                    missing.push(b)
+                }
+            }
         } else {
             missing.push(b)
         }
     }
+    if hit_bytes_total > 0 {
+        c.core.with { core => core.blocks.record_hit_bytes(hit_bytes_total) }
+    }
 
-    let miss_set: Set<u64> = Set.new()
-    for m in missing { let _ = miss_set.insert(m) }
     if !missing.is_empty() {
         let spans = coalesce_missing_blocks(
             missing.view_of(),
@@ -993,20 +1061,28 @@ pub fn ObjectCache.read_ranges_batch(
     let out: Vec<Vec<u8>> = Vec.with_capacity(clamped_ranges.len())
     let cache_served: u64 = 0
     for cl in clamped_ranges {
-        let buf: Vec<u8> = Vec.with_capacity(cl.length)
+        let buf = std.bytes.Bytes.with_capacity(cl.length)
         let blks = aligned_blocks_for_range(cl, meta.size, cfg.chunk_size)
         let r_start = cl.offset
         let r_end = cl.offset + cl.length
         for b in blks {
+            let bs = b * step
+            let be = std.num.min(bs + step, meta.size)
+            let lo = std.num.max(r_start, bs)
+            let hi = std.num.min(r_end, be)
+            if hi <= lo { continue }
+            let a = lo - bs
+            let z = hi - bs
             if block_map.get_view(b) is .Some(bdata) {
-                let before = buf.len()
-                clip_block_bytes(b, cfg.chunk_size, bdata.view_of(), r_start, r_end, mut buf)
-                if !miss_set.contains(b) {
-                    cache_served += buf.len() - before
+                clip_block_into(b, cfg.chunk_size, bdata.view_of(), r_start, r_end, mut buf)
+            } else if cached_slices.get_view(b) is .Some(slice) {
+                if cached_bases.lookup(b) is .Some(base) {
+                    buf.push_bytes(slice.view_of()[(a - base)..(z - base)])
+                    cache_served += z - a
                 }
             }
         }
-        out.push(move buf)
+        out.push(std.bytes.Bytes.into_vec(move buf))
     }
     if cache_served > 0 {
         let _ = c.core.with { core => core.bytes_from_cache.fetch_add(cache_served, .Relaxed) }
