@@ -93,6 +93,8 @@ pub struct ColumnChunkMeta {
     pub offset_index_length: u64 = 0
     pub file_offset: u64 = 0
     pub has_negative_offset_or_size: bool = false
+    pub has_metadata: bool = true
+    pub is_legacy_lz4: bool = false
 }
 
 /// Metadata for one Parquet row group.
@@ -906,7 +908,9 @@ priv fn parse_column_metadata(b: [u8], mut c: ThriftCur) -> ColumnChunkMeta fail
                 }
             }
         } else if fid == 4i16 && ft == 5u8 {
-            cm.codec = codec_from_code(t_read_i32(b, mut c)?)?
+            let raw_codec = t_read_i32(b, mut c)?
+            cm.codec = codec_from_code(raw_codec)?
+            cm.is_legacy_lz4 = raw_codec == 5
         } else if fid == 5i16 && ft == 6u8 {
             cm.num_values = t_read_nonneg_i64(b, mut c, "num_values")?
         } else if fid == 6i16 && ft == 6u8 {
@@ -994,7 +998,8 @@ priv fn parse_column_chunk(b: [u8], mut c: ThriftCur) -> ColumnChunkMeta fails {
     }
     c.last_field_id = saved
     if !has_meta {
-        fail .Parquet { message: "Parquet file is likely corrupted: column chunk is missing its metadata" }
+        cm.has_metadata = false
+        cm.physical_type = .Boolean
     }
     cm.file_offset = f_off
     cm.offset_index_offset = oi_off
@@ -1057,7 +1062,7 @@ priv fn logical_type_for_leaf(e: RawSchemaElem) -> columnar.LogicalType {
     if e.is_timestamp || e.physical_type is .Int96 {
         return .Timestamp
     }
-    if e.is_time || e.is_uuid || e.is_json || e.is_enum {
+    if e.is_time || e.is_uuid || e.is_json || e.is_enum || e.converted_type == 21 {
         return .Varchar
     }
     if e.is_bson {
@@ -1211,7 +1216,9 @@ priv fn build_schema_subtree(
     }
 
     let node_idx = nodes.len()
-    let lkind: u8 = if e.is_list_logical || e.converted_type == 3 {
+    let lkind: u8 = if e.is_variant_logical {
+        4u8
+    } else if e.is_list_logical || e.converted_type == 3 {
         2u8
     } else if e.is_map_logical || e.converted_type == 1 || e.converted_type == 2 {
         3u8
@@ -1421,11 +1428,24 @@ pub fn parse_parquet_footer_bytes(footer_bytes: [u8]) -> ParquetFooter fails { E
         }
     }
 
-    // Populate human-readable formatted stats_min / stats_max on each column chunk.
+    // Populate human-readable formatted stats_min / stats_max on each column chunk,
+    // clearing stats for NULL/UNKNOWN and INTERVAL columns (no Parquet sort order).
     for rgi in 0..row_groups.len() {
         let ncols = std.num.min(row_groups[rgi].columns.len(), leaves.len())
         for ci in 0..ncols {
             let lf = leaves[ci]
+            if lf.is_unknown || lf.converted_type == 21 {
+                row_groups[rgi].columns[ci].stats.has_min_max = false
+                row_groups[rgi].columns[ci].stats.has_min = false
+                row_groups[rgi].columns[ci].stats.has_max = false
+                row_groups[rgi].columns[ci].stats.min_bytes = []
+                row_groups[rgi].columns[ci].stats.max_bytes = []
+                row_groups[rgi].columns[ci].stats.stats_min = ""
+                row_groups[rgi].columns[ci].stats.stats_max = ""
+                row_groups[rgi].columns[ci].stats_min = ""
+                row_groups[rgi].columns[ci].stats_max = ""
+                continue
+            }
             if row_groups[rgi].columns[ci].stats.has_min_max {
                 if decode_stat_value_for_leaf(lf, row_groups[rgi].columns[ci].stats.min_bytes.view_of()) is .Some(lo) {
                     let s = lo.to_display_str()
@@ -1754,17 +1774,20 @@ priv fn format_time_parts(total_secs: i64, frac: i64, frac_digits: u64, is_utc: 
 
 priv fn format_time_value(raw: i64, unit: u8, is_utc: bool) -> str {
     if unit == 1u8 {
-        let secs = raw / 1_000
-        let ms = raw % 1_000
+        let v = if is_utc && raw < 0 { ((raw % 86_400_000i64) + 86_400_000i64) % 86_400_000i64 } else { raw }
+        let secs = v / 1_000
+        let ms = v % 1_000
         return format_time_parts(secs, if ms < 0 { 0 } else { ms }, 3, is_utc)
     }
     if unit == 3u8 {
-        let secs = raw / 1_000_000_000
-        let ns = raw % 1_000_000_000
+        let v = if is_utc && raw < 0 { ((raw % 86_400_000_000_000i64) + 86_400_000_000_000i64) % 86_400_000_000_000i64 } else { raw }
+        let secs = v / 1_000_000_000
+        let ns = v % 1_000_000_000
         return format_time_parts(secs, if ns < 0 { 0 } else { ns }, 9, is_utc)
     }
-    let secs = raw / 1_000_000
-    let us = raw % 1_000_000
+    let v = if is_utc && raw < 0 { ((raw % 86_400_000_000i64) + 86_400_000_000i64) % 86_400_000_000i64 } else { raw }
+    let secs = v / 1_000_000
+    let us = v % 1_000_000
     format_time_parts(secs, if us < 0 { 0 } else { us }, 6, is_utc)
 }
 
@@ -1858,6 +1881,25 @@ priv fn convert_bytes_for_leaf(leaf: ParquetLeaf, raw: [u8]) -> columnar.Value {
     }
     if leaf.is_uuid {
         return .Varchar(format_uuid_bytes(raw))
+    }
+    if leaf.converted_type == 21 && raw.len() == 12 {
+        let months = read_u32_le(raw, 0).to_i64()
+        let days = read_u32_le(raw, 4).to_i64()
+        let millis = read_u32_le(raw, 8).to_i64()
+        let parts: Vec<str> = []
+        if months != 0 {
+            let yrs = months / 12
+            let rem_m = months % 12
+            if yrs != 0 { parts.push(if yrs == 1 { "1 year" } else { "$yrs years" }) }
+            if rem_m != 0 { parts.push(if rem_m == 1 { "1 month" } else { "$rem_m months" }) }
+        }
+        if days != 0 {
+            parts.push(if days == 1 { "1 day" } else { "$days days" })
+        }
+        if millis != 0 || parts.is_empty() {
+            parts.push(format_time_value(millis, 1u8, false))
+        }
+        return .Varchar(std.text.join(parts, " "))
     }
     if leaf.logical_type is .Varchar {
         return .Varchar(std.text.from_utf8_lossy(raw))
@@ -2169,9 +2211,102 @@ priv fn parse_page_header(b: [u8], start: u64) -> (ParsedPageHeader, u64) fails 
     (h, c.pos)
 }
 
-priv fn decompress_page(codec: ParquetCodec, comp: [u8], uncomp_size: u64) -> Vec<u8> fails { Error } {
+priv fn pq_read_u32_be(b: [u8], pos: u64) -> u32 {
+    (b[pos].to_u32() << 24u32)
+        | (b[pos + 1].to_u32() << 16u32)
+        | (b[pos + 2].to_u32() << 8u32)
+        | b[pos + 3].to_u32()
+}
+
+/// Verify that `comp` is a complete raw LZ4 block consuming every input byte and emitting `expected_out` bytes.
+priv fn lz4_raw_exact_valid(comp: [u8], expected_out: u64) -> bool {
+    if expected_out == 0 { return comp.is_empty() }
+    let pos: u64 = 0
+    let out_len: u64 = 0
+    while pos < comp.len() {
+        let tok = comp[pos]
+        pos += 1
+        let lit_len: u64 = ((tok >> 4u8) & 0x0Fu8).to_u64()
+        if lit_len == 15 {
+            loop {
+                if pos >= comp.len() { return false }
+                let ex = comp[pos].to_u64()
+                pos += 1
+                lit_len += ex
+                if ex < 255 { break }
+            }
+        }
+        if lit_len > comp.len() - pos { return false }
+        pos += lit_len
+        out_len += lit_len
+        if out_len > expected_out { return false }
+        if pos == comp.len() {
+            return (tok & 0x0Fu8) == 0u8 && out_len == expected_out
+        }
+        if pos + 2 > comp.len() { return false }
+        let dist = comp[pos].to_u64() | (comp[pos + 1].to_u64() << 8)
+        pos += 2
+        if dist == 0 || dist > out_len { return false }
+        let mlen: u64 = (tok & 0x0Fu8).to_u64() + 4
+        if (tok & 0x0Fu8) == 15u8 {
+            loop {
+                if pos >= comp.len() { return false }
+                let ex = comp[pos].to_u64()
+                pos += 1
+                mlen += ex
+                if ex < 255 { break }
+            }
+        }
+        out_len += mlen
+        if out_len > expected_out { return false }
+    }
+    pos == comp.len() && out_len == expected_out
+}
+
+/// Decode legacy Parquet Hadoop-framed LZ4 (`[BE32 block_uncomp]([BE32 chunk_comp][raw_lz4])+`),
+/// optionally terminated by a trailing `0x00000000` sentinel block.
+priv fn decompress_hadoop_lz4(comp: [u8], uncomp_size: u64) -> Option<Vec<u8>> {
+    if uncomp_size == 0 {
+        if comp.is_empty() || (comp.len() == 4 && pq_read_u32_be(comp, 0) == 0u32) {
+            return .Some([])
+        }
+        return .None
+    }
+    if comp.len() < 4 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(safe_cap(uncomp_size))
+    let pos: u64 = 0
+    while out.len() < uncomp_size {
+        if pos + 4 > comp.len() { return .None }
+        let block_uncomp = pq_read_u32_be(comp, pos).to_u64()
+        pos += 4
+        if block_uncomp == 0 || block_uncomp > uncomp_size - out.len() { return .None }
+        let produced: u64 = 0
+        while produced < block_uncomp {
+            if pos + 4 > comp.len() { return .None }
+            let chunk_comp = pq_read_u32_be(comp, pos).to_u64()
+            pos += 4
+            if chunk_comp == 0 || chunk_comp > comp.len() - pos { return .None }
+            let need = block_uncomp - produced
+            let cslice = comp[pos..(pos + chunk_comp)]
+            let .Ok(dec) = try lz4.decompress_block(cslice, need) else { return .None }
+            if dec.is_empty() || dec.len() > need || !lz4_raw_exact_valid(cslice, dec.len()) { return .None }
+            for b in dec { out.push(b) }
+            produced += dec.len()
+            pos += chunk_comp
+        }
+    }
+    if out.len() != uncomp_size { return .None }
+    if pos == comp.len() { return .Some(move out) }
+    if pos + 4 == comp.len() && pq_read_u32_be(comp, pos) == 0u32 { return .Some(move out) }
+    .None
+}
+
+priv fn decompress_page(codec: ParquetCodec, is_legacy_lz4: bool, comp: [u8], uncomp_size: u64) -> Vec<u8> fails { Error } {
     if uncomp_size > MAX_PAGE_BYTES {
         fail .Parquet { message: "Parquet file is likely corrupted: page size $uncomp_size exceeds limit" }
+    }
+    if uncomp_size == 0 && comp.is_empty() {
+        return []
     }
     let max_out = std.num.max(uncomp_size + 64, 65536)
     match codec {
@@ -2195,8 +2330,21 @@ priv fn decompress_page(codec: ParquetCodec, comp: [u8], uncomp_size: u64) -> Ve
         .Zstd => try { std.compress.zstd.decompress(comp, max_out)? } catch {
             e => fail .Parquet { message: "Parquet file is likely corrupted: zstd decode failed: ${std.text.show(e)}" }
         }
-        .Lz4Raw => try { lz4.decompress_block(comp, max_out)? } catch {
-            e => fail .Parquet { message: "Parquet file is likely corrupted: lz4_raw decode failed: ${std.text.show(e)}" }
+        .Lz4Raw => {
+            if is_legacy_lz4 {
+                if decompress_hadoop_lz4(comp, uncomp_size) is .Some(dec) {
+                    return dec
+                }
+                if lz4_raw_exact_valid(comp, uncomp_size) {
+                    if (try lz4.decompress_block(comp, max_out)).ok() is .Some(dec) {
+                        if dec.len() == uncomp_size { return dec }
+                    }
+                }
+                fail .Parquet { message: "Parquet file is likely corrupted: LZ4 decompression failure" }
+            }
+            try { lz4.decompress_block(comp, max_out)? } catch {
+                e => fail .Parquet { message: "Parquet file is likely corrupted: LZ4 decompression failure (lz4_raw): ${std.text.show(e)}" }
+            }
         }
     }
 }
@@ -2737,15 +2885,200 @@ priv fn decode_page_non_null_values(
     out
 }
 
-/// Decoded Dremel leaf entry `(value, def_level, rep_level)` for nested column assembly.
-priv struct DremelEntry {
-    val: columnar.Value
-    def: u16
-    rep: u16
+/// Decode PLAIN dictionary page into exact `VariantRawLeafVal` entries (no f32/decimal/nanos precision loss).
+priv fn decode_plain_variant_dict(
+    leaf: ParquetLeaf,
+    raw: [u8],
+    num_values: u64,
+) -> Vec<VariantRawLeafVal> fails { Error } {
+    let out: Vec<VariantRawLeafVal> = Vec.with_capacity(safe_cap(num_values))
+    let p: u64 = 0
+    match leaf.physical_type {
+        .Boolean => {
+            for bi in 0..num_values {
+                let byte_i = bi / 8
+                let bit_i = (bi % 8).to_u8()
+                let bit = if byte_i < raw.len() { ((raw[byte_i] >> bit_i) & 1u8) != 0u8 } else { false }
+                out.push(.Bool(bit))
+            }
+        }
+        .Int32 => {
+            for _ in 0..num_values {
+                let v = if p + 4 <= raw.len() { read_i32_le(raw, p) } else { 0 }
+                p = std.num.min(p + 4, raw.len())
+                out.push(.Int32(v))
+            }
+        }
+        .Int64 => {
+            for _ in 0..num_values {
+                let v = if p + 8 <= raw.len() { read_i64_le(raw, p) } else { 0 }
+                p = std.num.min(p + 8, raw.len())
+                out.push(.Int64(v))
+            }
+        }
+        .Int96 => {
+            for _ in 0..num_values {
+                let us = decode_int96_timestamp_us(raw, p)?
+                p += 12
+                out.push(.Int64(us))
+            }
+        }
+        .Float => {
+            for _ in 0..num_values {
+                let bits = if p + 4 <= raw.len() { read_u32_le(raw, p) } else { 0u32 }
+                p = std.num.min(p + 4, raw.len())
+                out.push(.Float32(bits))
+            }
+        }
+        .Double => {
+            for _ in 0..num_values {
+                let bits = if p + 8 <= raw.len() { read_u64_le(raw, p) } else { 0u64 }
+                p = std.num.min(p + 8, raw.len())
+                out.push(.Float64(bits))
+            }
+        }
+        .ByteArray => {
+            for _ in 0..num_values {
+                if p + 4 <= raw.len() {
+                    let slen = read_u32_le(raw, p).to_u64()
+                    p += 4
+                    if slen > raw.len() || p + slen > raw.len() {
+                        fail .Parquet { message: "Parquet file is likely corrupted: truncated dictionary BYTE_ARRAY" }
+                    }
+                    let item: Vec<u8> = Vec.with_capacity(safe_cap(slen))
+                    for j in p..(p + slen) { item.push(raw[j]) }
+                    out.push(.Bytes(move item))
+                    p += slen
+                } else {
+                    out.push(.Bytes([]))
+                }
+            }
+        }
+        .FixedLenByteArray => {
+            let flen = if leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
+            for _ in 0..num_values {
+                let end = std.num.min(p + flen, raw.len())
+                let item: Vec<u8> = Vec.with_capacity(safe_cap(end - p))
+                for j in p..end { item.push(raw[j]) }
+                out.push(.Bytes(move item))
+                p = end
+            }
+        }
+    }
+    out
 }
 
-/// Decode all pages of a column chunk into Dremel `(value, def, rep)` entries (used for nested columns).
-priv fn decode_column_chunk_dremel(
+/// Decode all non-null values of a Parquet page into exact `VariantRawLeafVal`s.
+priv fn decode_page_variant_raw_values(
+    leaf: ParquetLeaf,
+    ph: ParsedPageHeader,
+    dv: [u8],
+    v_offset_in: u64,
+    non_null_count: u64,
+    dict: [VariantRawLeafVal],
+    has_dict: bool,
+    mut dict_indices: Vec<u32>,
+    mut delta_buf: Vec<i64>,
+    mut bool_rle: Vec<u32>,
+) -> Vec<VariantRawLeafVal> fails { Error } {
+    let out: Vec<VariantRawLeafVal> = Vec.with_capacity(safe_cap(non_null_count))
+    if non_null_count == 0 { return out }
+    let v_offset = v_offset_in
+    let is_dict_enc = ph.encoding == 8 || ph.encoding == 2
+
+    if is_dict_enc {
+        if !has_dict {
+            fail .Parquet { message: "Parquet file is likely corrupted: dictionary-encoded page without dictionary" }
+        }
+        if v_offset >= dv.len() {
+            fail .Parquet { message: "Parquet file is likely corrupted: missing dictionary bit width" }
+        }
+        let bw = dv[v_offset].to_u32()
+        v_offset += 1
+        decode_rle_hybrid(dv, v_offset, dv.len(), bw, non_null_count, mut dict_indices)?
+        for vi in 0..non_null_count {
+            let didx = if vi < dict_indices.len() { dict_indices[vi].to_u64() } else { 0 }
+            if didx >= dict.len() {
+                fail .Parquet { message: "Parquet file is likely corrupted: dictionary index $didx out of bounds (${dict.len()})" }
+            }
+            out.push(dict[didx].clone())
+        }
+        return out
+    }
+
+    if leaf.physical_type is .Boolean && ph.encoding == 3 {
+        let rle_start = v_offset
+        let rle_end = dv.len()
+        if ph.page_type == 0 {
+            if rle_start + 4 > dv.len() {
+                fail .Parquet { message: "Parquet file is likely corrupted: missing RLE boolean length prefix" }
+            }
+            let rle_len = read_u32_le(dv, rle_start).to_u64()
+            rle_start += 4
+            rle_end = std.num.min(rle_start + rle_len, dv.len())
+        }
+        decode_rle_hybrid(dv, rle_start, rle_end, 1u32, non_null_count, mut bool_rle)?
+        for vi in 0..non_null_count {
+            out.push(.Bool(if vi < bool_rle.len() { bool_rle[vi] != 0u32 } else { false }))
+        }
+        return out
+    }
+
+    if ph.encoding == 5 {
+        let is_i32 = leaf.physical_type is .Int32
+        let _ = decode_delta_binary_packed_end(dv, v_offset, is_i32, mut delta_buf)?
+        for vi in 0..non_null_count {
+            let raw = if vi < delta_buf.len() { delta_buf[vi] } else { 0 }
+            if is_i32 { out.push(.Int32(raw.to_i32())) } else { out.push(.Int64(raw)) }
+        }
+        return out
+    }
+
+    if ph.encoding == 6 || ph.encoding == 7 {
+        let items = if ph.encoding == 6 {
+            decode_delta_length_byte_array(dv, v_offset)?
+        } else {
+            decode_delta_byte_array(dv, v_offset)?
+        }
+        for vi in 0..non_null_count {
+            if vi < items.len() { out.push(.Bytes(items[vi].clone())) } else { out.push(.Bytes([])) }
+        }
+        return out
+    }
+
+    if ph.encoding == 9 {
+        let width: u64 = match leaf.physical_type {
+            .Float | .Int32 => 4
+            .Double | .Int64 => 8
+            .FixedLenByteArray => if leaf.type_length > 0 { leaf.type_length.to_u64() } else { 8 }
+            _ => 8
+        }
+        let plain_bytes = decode_byte_stream_split(dv, v_offset, non_null_count, width)?
+        let pb = plain_bytes.view_of()
+        for vi in 0..non_null_count {
+            let p = vi * width
+            match leaf.physical_type {
+                .Int32 => out.push(.Int32(if p + 4 <= pb.len() { read_i32_le(pb, p) } else { 0 }))
+                .Int64 => out.push(.Int64(if p + 8 <= pb.len() { read_i64_le(pb, p) } else { 0 }))
+                .Float => out.push(.Float32(if p + 4 <= pb.len() { read_u32_le(pb, p) } else { 0u32 }))
+                .Double => out.push(.Float64(if p + 8 <= pb.len() { read_u64_le(pb, p) } else { 0u64 }))
+                _ => {
+                    let end = std.num.min(p + width, pb.len())
+                    let item: Vec<u8> = Vec.with_capacity(safe_cap(end - p))
+                    for j in p..end { item.push(pb[j]) }
+                    out.push(.Bytes(move item))
+                }
+            }
+        }
+        return out
+    }
+
+    // PLAIN encoding (0)
+    decode_plain_variant_dict(leaf, dv[v_offset..dv.len()], non_null_count)?
+}
+
+/// Decode all pages of a column chunk inside a Parquet `VARIANT` subtree into exact `VariantDremelEntry`s.
+priv fn decode_column_chunk_variant_dremel(
     cache: s3fifo.ObjectCache,
     meta: s3fifo.ObjectMeta,
     rg_idx: u64,
@@ -2755,9 +3088,9 @@ priv fn decode_column_chunk_dremel(
     chunk_bytes: [u8],
     num_rows: u64,
     mut dict_cache_hits: u64,
-) -> Vec<DremelEntry> fails { Error } {
-    let entries: Vec<DremelEntry> = Vec.with_capacity(safe_cap(num_rows))
-    let dict = DecodedDict {}
+) -> Vec<VariantDremelEntry> fails { Error } {
+    let entries: Vec<VariantDremelEntry> = Vec.with_capacity(safe_cap(num_rows))
+    let dict: Vec<VariantRawLeafVal> = []
     let has_dict = false
     let pos: u64 = 0
     let rows_seen: u64 = 0
@@ -2782,11 +3115,11 @@ priv fn decode_column_chunk_dremel(
                 dict_cache_hits += 1
                 cached
             } else {
-                let dbytes = decompress_page(cc.codec, payload_slice, ph.uncompressed_size)?
+                let dbytes = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
                 cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
                 dbytes
             }
-            dict = decode_plain_values_into_dict(leaf, raw_dict.view_of(), ph.num_values)?
+            dict = decode_plain_variant_dict(leaf, raw_dict.view_of(), ph.num_values)?
             has_dict = true
             continue
         }
@@ -2800,7 +3133,7 @@ priv fn decode_column_chunk_dremel(
         let non_null_count: u64 = page_values
 
         if ph.page_type == 0 {
-            decoded_buf = decompress_page(cc.codec, payload_slice, ph.uncompressed_size)?
+            decoded_buf = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
             let dv = decoded_buf.view_of()
             if leaf.max_rep_level > 0u16 {
                 if v_offset + 4 > dv.len() {
@@ -2855,13 +3188,180 @@ priv fn decode_column_chunk_dremel(
                 }
             }
             let val_comp = payload_slice[lvl_end..payload_slice.len()]
-            let uncomp_val_size = if ph.uncompressed_size > lvl_end {
+            let uncomp_val_size = if ph.uncompressed_size >= lvl_end {
                 ph.uncompressed_size - lvl_end
             } else {
-                ph.uncompressed_size
+                0
             }
             decoded_buf = if ph.is_compressed {
-                decompress_page(cc.codec, val_comp, uncomp_val_size)?
+                decompress_page(cc.codec, cc.is_legacy_lz4, val_comp, uncomp_val_size)?
+            } else {
+                let copy: Vec<u8> = Vec.with_capacity(safe_cap(val_comp.len()))
+                for i in 0..val_comp.len() { copy.push(val_comp[i]) }
+                copy
+            }
+            v_offset = 0
+        }
+
+        let vals = decode_page_variant_raw_values(
+            leaf,
+            ph,
+            decoded_buf.view_of(),
+            v_offset,
+            non_null_count,
+            dict.view_of(),
+            has_dict,
+            mut dict_indices,
+            mut delta_buf,
+            mut bool_rle,
+        )?
+        let vi: u64 = 0
+        for r in 0..page_values {
+            let rp: u16 = if leaf.max_rep_level > 0u16 && r < rep_levels.len() { rep_levels[r].to_u16() } else { 0u16 }
+            let df: u16 = if leaf.max_def_level > 0u16 && r < def_levels.len() { def_levels[r].to_u16() } else { leaf.max_def_level }
+            if rp == 0u16 {
+                if rows_seen >= num_rows { break }
+                rows_seen += 1
+            }
+            let v: VariantRawLeafVal = if df >= leaf.max_def_level {
+                let item = if vi < vals.len() { vals[vi].clone() } else { .Null }
+                vi += 1
+                item
+            } else {
+                .Null
+            }
+            entries.push(VariantDremelEntry { val: move v, def: df, rep: rp })
+        }
+        if rows_seen >= num_rows && leaf.max_rep_level == 0u16 { break }
+    }
+    entries
+}
+
+/// Decoded Dremel leaf entry `(value, def_level, rep_level)` for nested column assembly.
+priv struct DremelEntry {
+    val: columnar.Value
+    def: u16
+    rep: u16
+}
+
+/// Decode all pages of a column chunk into Dremel `(value, def, rep)` entries (used for nested columns).
+priv fn decode_column_chunk_dremel(
+    cache: s3fifo.ObjectCache,
+    meta: s3fifo.ObjectMeta,
+    rg_idx: u64,
+    col_idx: u64,
+    leaf: ParquetLeaf,
+    cc: ColumnChunkMeta,
+    chunk_bytes: [u8],
+    num_rows: u64,
+    mut dict_cache_hits: u64,
+) -> Vec<DremelEntry> fails { Error } {
+    let entries: Vec<DremelEntry> = Vec.with_capacity(safe_cap(num_rows))
+    let dict = DecodedDict {}
+    let has_dict = false
+    let pos: u64 = 0
+    let rows_seen: u64 = 0
+    let def_levels: Vec<u32> = []
+    let rep_levels: Vec<u32> = []
+    let dict_indices: Vec<u32> = []
+    let delta_buf: Vec<i64> = []
+    let bool_rle: Vec<u32> = []
+
+    while pos < chunk_bytes.len() {
+        let old_pos = pos
+        let (ph, body_start) = parse_page_header(chunk_bytes, pos)?
+        if body_start <= old_pos || ph.compressed_size > chunk_bytes.len() || body_start + ph.compressed_size > chunk_bytes.len() {
+            fail .Parquet { message: "Parquet file is likely corrupted: truncated Parquet page payload" }
+        }
+        let payload_slice = chunk_bytes[body_start..(body_start + ph.compressed_size)]
+        pos = body_start + ph.compressed_size
+
+        if ph.page_type == 2 {
+            let dict_tag = "parquet:dict:$rg_idx:$col_idx"
+            let raw_dict = if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
+                dict_cache_hits += 1
+                cached
+            } else {
+                let dbytes = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
+                cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
+                dbytes
+            }
+            dict = decode_plain_values_into_dict(leaf, raw_dict.view_of(), ph.num_values)?
+            has_dict = true
+            continue
+        }
+        if ph.page_type != 0 && ph.page_type != 3 { continue }
+
+        let page_values = ph.num_values
+        def_levels.clear()
+        rep_levels.clear()
+        let v_offset: u64 = 0
+        let decoded_buf: Vec<u8> = []
+        let non_null_count: u64 = page_values
+
+        if ph.page_type == 0 {
+            decoded_buf = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
+            let dv = decoded_buf.view_of()
+            if leaf.max_rep_level > 0u16 {
+                if v_offset + 4 > dv.len() {
+                    fail .Parquet { message: "Parquet file is likely corrupted: missing V1 rep-levels byte length" }
+                }
+                let rep_len = read_u32_le(dv, v_offset).to_u64()
+                v_offset += 4
+                if rep_len > dv.len() || v_offset + rep_len > dv.len() {
+                    fail .Parquet { message: "Parquet file is likely corrupted: truncated V1 rep-levels" }
+                }
+                decode_rle_hybrid(dv, v_offset, v_offset + rep_len, def_level_bit_width(leaf.max_rep_level), page_values, mut rep_levels)?
+                v_offset += rep_len
+            }
+            if leaf.max_def_level > 0u16 {
+                if v_offset + 4 > dv.len() {
+                    fail .Parquet { message: "Parquet file is likely corrupted: missing V1 def-levels byte length" }
+                }
+                let def_len = read_u32_le(dv, v_offset).to_u64()
+                v_offset += 4
+                if def_len > dv.len() || v_offset + def_len > dv.len() {
+                    fail .Parquet { message: "Parquet file is likely corrupted: truncated V1 def-levels" }
+                }
+                decode_rle_hybrid(dv, v_offset, v_offset + def_len, def_level_bit_width(leaf.max_def_level), page_values, mut def_levels)?
+                v_offset += def_len
+                non_null_count = 0
+                for d in def_levels {
+                    if d >= leaf.max_def_level.to_u32() { non_null_count += 1 }
+                }
+            }
+        } else {
+            let lvl_end = ph.rep_levels_byte_len + ph.def_levels_byte_len
+            if lvl_end > payload_slice.len() {
+                fail .Parquet { message: "Parquet file is likely corrupted: truncated V2 levels" }
+            }
+            if leaf.max_rep_level > 0u16 {
+                if ph.rep_levels_byte_len > 0 {
+                    decode_rle_hybrid(payload_slice, 0, ph.rep_levels_byte_len, def_level_bit_width(leaf.max_rep_level), page_values, mut rep_levels)?
+                } else {
+                    for _ in 0..page_values { rep_levels.push(0u32) }
+                }
+            }
+            if leaf.max_def_level > 0u16 {
+                if ph.def_levels_byte_len > 0 {
+                    decode_rle_hybrid(payload_slice, ph.rep_levels_byte_len, lvl_end, def_level_bit_width(leaf.max_def_level), page_values, mut def_levels)?
+                    non_null_count = 0
+                    for d in def_levels {
+                        if d >= leaf.max_def_level.to_u32() { non_null_count += 1 }
+                    }
+                } else {
+                    for _ in 0..page_values { def_levels.push(0u32) }
+                    non_null_count = 0
+                }
+            }
+            let val_comp = payload_slice[lvl_end..payload_slice.len()]
+            let uncomp_val_size = if ph.uncompressed_size >= lvl_end {
+                ph.uncompressed_size - lvl_end
+            } else {
+                0
+            }
+            decoded_buf = if ph.is_compressed {
+                decompress_page(cc.codec, cc.is_legacy_lz4, val_comp, uncomp_val_size)?
             } else {
                 let copy: Vec<u8> = Vec.with_capacity(safe_cap(val_comp.len()))
                 for i in 0..val_comp.len() { copy.push(val_comp[i]) }
@@ -2947,7 +3447,7 @@ priv fn decode_column_chunk_bytes(
                 dict_cache_hits += 1
                 cached
             } else {
-                let dbytes = decompress_page(cc.codec, payload_slice, ph.uncompressed_size)?
+                let dbytes = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
                 cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
                 dbytes
             }
@@ -2968,7 +3468,7 @@ priv fn decode_column_chunk_bytes(
         let non_null_count: u64 = page_values
 
         if ph.page_type == 0 {
-            decoded_buf = decompress_page(cc.codec, payload_slice, ph.uncompressed_size)?
+            decoded_buf = decompress_page(cc.codec, cc.is_legacy_lz4, payload_slice, ph.uncompressed_size)?
             let dv = decoded_buf.view_of()
             if leaf.max_rep_level > 0u16 {
                 if v_offset + 4 > dv.len() {
@@ -3051,13 +3551,13 @@ priv fn decode_column_chunk_bytes(
                 }
             }
             let val_comp = payload_slice[lvl_end..payload_slice.len()]
-            let uncomp_val_size = if ph.uncompressed_size > lvl_end {
+            let uncomp_val_size = if ph.uncompressed_size >= lvl_end {
                 ph.uncompressed_size - lvl_end
             } else {
-                ph.uncompressed_size
+                0
             }
             decoded_buf = if ph.is_compressed {
-                decompress_page(cc.codec, val_comp, uncomp_val_size)?
+                decompress_page(cc.codec, cc.is_legacy_lz4, val_comp, uncomp_val_size)?
             } else {
                 let copy: Vec<u8> = Vec.with_capacity(safe_cap(val_comp.len()))
                 for i in 0..val_comp.len() { copy.push(val_comp[i]) }
@@ -3494,9 +3994,20 @@ pub fn read_parquet_ranged(
     std.tasks.Tasks,
 } fails { Error } {
     let (footer, meta, footer_hit) = read_parquet_footer(cache, uri)?
-    let assemble_nested = projected_cols.is_empty() && footer.has_nested_cols && !footer.root_children.is_empty()
+    let has_non_bbox_nested = footer.has_nested_cols && !footer.root_children.is_empty() && for ci in footer.root_children {
+        if ci < footer.schema_nodes.len() {
+            let nd = footer.schema_nodes[ci]
+            if (nd.leaf_idx < 0 || nd.repetition == 2) && !is_geoparquet_bbox_node(footer.schema_nodes.view_of(), ci) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let assemble_nested = footer.has_nested_cols && !footer.root_children.is_empty()
+        && (projected_cols.is_empty() || has_non_bbox_nested)
 
-    let cols_to_read: Vec<u64> = if projected_cols.is_empty() {
+    let cols_to_read: Vec<u64> = if assemble_nested || projected_cols.is_empty() {
         let all: Vec<u64> = Vec.with_capacity(footer.leaves.len())
         for i in 0..footer.leaves.len() { all.push(i) }
         all
@@ -3629,6 +4140,9 @@ pub fn read_parquet_ranged(
                 }
             }
             let cc = rg.columns[cidx]
+            if !cc.has_metadata {
+                fail .Parquet { message: "Parquet file is likely corrupted: column chunk is missing its metadata" }
+            }
             let lf = footer.leaves[cidx]
             if lf.max_rep_level == 0u16 && cc.num_values < rg.num_rows {
                 fail .Parquet {
@@ -3668,28 +4182,50 @@ pub fn read_parquet_ranged(
         }
 
         let decoded_cols: Vec<columnar.ColumnVector> = if assemble_nested {
-            // Identify which leaves belong to nested top-level columns vs flat scalar/bbox columns.
-            let is_nested_leaf: Vec<bool> = Vec.with_capacity(footer.leaves.len())
-            for _ in 0..footer.leaves.len() { is_nested_leaf.push(false) }
+            // Classify leaves into: 0 = flat scalar/bbox, 1 = typed nested Dremel, 2 = Parquet VARIANT subtree.
+            let leaf_mode: Vec<u8> = Vec.with_capacity(footer.leaves.len())
+            for _ in 0..footer.leaves.len() { leaf_mode.push(0u8) }
             for ci in footer.root_children {
                 if ci < footer.schema_nodes.len() {
                     let nd = footer.schema_nodes[ci]
                     if is_geoparquet_bbox_node(footer.schema_nodes.view_of(), ci) { continue }
-                    if nd.leaf_idx < 0 || nd.repetition == 2 {
+                    if nd.logical_kind == 4u8 {
                         let sub: Vec<u64> = []
                         collect_subtree_leaves(footer.schema_nodes.view_of(), ci, mut sub)
                         for li in sub {
-                            if li < is_nested_leaf.len() { is_nested_leaf[li] = true }
+                            if li < leaf_mode.len() { leaf_mode[li] = 2u8 }
+                        }
+                    } else if nd.leaf_idx < 0 || nd.repetition == 2 {
+                        let sub: Vec<u64> = []
+                        collect_subtree_leaves(footer.schema_nodes.view_of(), ci, mut sub)
+                        for li in sub {
+                            if li < leaf_mode.len() { leaf_mode[li] = 1u8 }
                         }
                     }
                 }
             }
             let flat_vecs: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(footer.leaves.len())
             let dremel_streams: Vec<Vec<DremelEntry>> = Vec.with_capacity(footer.leaves.len())
+            let variant_streams: Vec<Vec<VariantDremelEntry>> = Vec.with_capacity(footer.leaves.len())
             for li in 0..footer.leaves.len() {
                 let cc = rg.columns[li]
                 let leaf = footer.leaves[li]
-                if is_nested_leaf[li] {
+                if leaf_mode[li] == 2u8 {
+                    let vst = decode_column_chunk_variant_dremel(
+                        cache,
+                        meta,
+                        rg_idx,
+                        li,
+                        leaf,
+                        cc,
+                        fetched_cols[li].view_of(),
+                        rg.num_rows,
+                        mut dict_hits,
+                    )?
+                    flat_vecs.push(.None)
+                    dremel_streams.push([])
+                    variant_streams.push(move vst)
+                } else if leaf_mode[li] == 1u8 {
                     let st = decode_column_chunk_dremel(
                         cache,
                         meta,
@@ -3703,6 +4239,7 @@ pub fn read_parquet_ranged(
                     )?
                     flat_vecs.push(.None)
                     dremel_streams.push(move st)
+                    variant_streams.push([])
                 } else {
                     let cv = decode_column_chunk_bytes(
                         cache,
@@ -3717,8 +4254,11 @@ pub fn read_parquet_ranged(
                     )?
                     flat_vecs.push(.Some(move cv))
                     dremel_streams.push([])
+                    variant_streams.push([])
                 }
             }
+            let empty_proj: Set<u64> = Set.new()
+            let empty_ff: Map<u64, Set<str>> = Map.new()
             let assembled: Vec<columnar.ColumnVector> = []
             for ci in footer.root_children {
                 let nd = footer.schema_nodes[ci]
@@ -3728,17 +4268,29 @@ pub fn read_parquet_ranged(
                         let li = bnd.leaf_idx.to_u64()
                         if flat_vecs[li] is .Some(v) { assembled.push(v.clone()) }
                     }
+                } else if nd.logical_kind == 4u8 {
+                    let vc = assemble_variant_top_column(
+                        footer.schema_nodes.view_of(),
+                        footer.leaves.view_of(),
+                        ci,
+                        variant_streams.view_of(),
+                        rg.num_rows,
+                    )?
+                    assembled.push(move vc)
                 } else if nd.leaf_idx >= 0 && nd.repetition != 2 {
                     let li = nd.leaf_idx.to_u64()
                     if flat_vecs[li] is .Some(v) { assembled.push(v.clone()) }
                 } else {
-                    assembled.push(assemble_nested_top_column(
+                    let typed_col = assemble_typed_nested_column(
                         footer.schema_nodes.view_of(),
                         footer.leaves.view_of(),
                         ci,
                         dremel_streams.view_of(),
+                        empty_proj,
+                        empty_ff,
                         rg.num_rows,
-                    ))
+                    )
+                    assembled.push(typed_nested_column_to_vector(typed_col))
                 }
             }
             assembled
@@ -3765,6 +4317,235 @@ pub fn read_parquet_ranged(
         }
 
         let rg_chunk = columnar.DataChunk.from_columns(move decoded_cols)
+        let off: u64 = 0
+        while off < rg_chunk.row_count {
+            let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, rg_chunk.row_count - off)
+            chunks.push(rg_chunk.slice_rows(off, take))
+            off += take
+        }
+    }
+
+    ParquetScanResult {
+        schema: out_schema
+        chunks
+        row_groups_total: rg_total
+        row_groups_pruned: rg_pruned
+        dict_cache_hits: dict_hits
+        footer_cache_hit: footer_hit
+    }
+}
+
+/// Ranged Parquet scan with full subtree leaf projection (prunes unread columns AND unread struct fields!),
+/// typed Dremel nested + Variant assembly, and optional `filename` / `file_row_number` virtual columns.
+pub fn read_parquet_ranged_projected(
+    cache: s3fifo.ObjectCache,
+    uri: str,
+    plan: ParquetProjectionPlan,
+    filters: [RowGroupFilter],
+    virtual_cols: ParquetVirtualCols,
+) -> ParquetScanResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let (footer, meta, footer_hit) = read_parquet_footer(cache, uri)?
+    let eff_plan = if plan.top_indices.is_empty() && !footer.root_children.is_empty() {
+        plan_parquet_subtree_projection(footer, [], Map.new())
+    } else {
+        plan
+    }
+    if !footer.has_nested_cols && eff_plan.struct_field_filters.is_empty()
+        && !virtual_cols.include_filename && !virtual_cols.include_file_row_number
+    {
+        return read_parquet_ranged(cache, uri, eff_plan.leaf_list.view_of(), filters)?
+    }
+
+    let out_defs: Vec<columnar.ColumnDef> = []
+    for top_i in eff_plan.top_indices {
+        if top_i >= footer.root_children.len() { continue }
+        let ci = footer.root_children[top_i]
+        let nd = footer.schema_nodes[ci]
+        if is_geoparquet_bbox_node(footer.schema_nodes.view_of(), ci) {
+            for bci in nd.child_indices {
+                let bnd = footer.schema_nodes[bci]
+                if bnd.leaf_idx >= 0 && bnd.leaf_idx.to_u64() < footer.leaves.len() {
+                    let lf = footer.leaves[bnd.leaf_idx.to_u64()]
+                    out_defs.push(columnar.ColumnDef { name: lf.name.clone(), ty: lf.logical_type })
+                }
+            }
+        } else if nd.leaf_idx >= 0 && nd.repetition != 2 {
+            let lf = footer.leaves[nd.leaf_idx.to_u64()]
+            out_defs.push(columnar.ColumnDef { name: lf.name.clone(), ty: lf.logical_type })
+        } else {
+            out_defs.push(columnar.ColumnDef { name: nd.name.clone(), ty: .Varchar })
+        }
+    }
+    if virtual_cols.include_filename {
+        out_defs.push(columnar.ColumnDef { name: virtual_cols.filename_col_name.clone(), ty: .Varchar })
+    }
+    if virtual_cols.include_file_row_number {
+        out_defs.push(columnar.ColumnDef { name: virtual_cols.file_row_number_col_name.clone(), ty: .Int64 })
+    }
+    parquet_dedup_schema_names(mut out_defs)
+    let out_schema = columnar.Schema.new(move out_defs)
+
+    let rg_total = footer.row_groups.len()
+    let rg_pruned: u64 = 0
+    let dict_hits: u64 = 0
+    let chunks: Vec<columnar.DataChunk> = []
+
+    // Map each projected leaf index to its slot in `eff_plan.leaf_list`
+    let leaf_slot: Map<u64, u64> = Map.new()
+    for si in 0..eff_plan.leaf_list.len() {
+        leaf_slot.insert(eff_plan.leaf_list[si], si)
+    }
+
+    // Classify projected leaves: 0 = flat, 1 = typed nested Dremel, 2 = Variant
+    let leaf_mode: Vec<u8> = Vec.with_capacity(footer.leaves.len())
+    for _ in 0..footer.leaves.len() { leaf_mode.push(0u8) }
+    for top_i in eff_plan.top_indices {
+        if top_i >= footer.root_children.len() { continue }
+        let ci = footer.root_children[top_i]
+        let nd = footer.schema_nodes[ci]
+        if is_geoparquet_bbox_node(footer.schema_nodes.view_of(), ci) { continue }
+        if nd.logical_kind == 4u8 {
+            let sub: Vec<u64> = []
+            collect_subtree_leaves(footer.schema_nodes.view_of(), ci, mut sub)
+            for li in sub { if li < leaf_mode.len() { leaf_mode[li] = 2u8 } }
+        } else if nd.leaf_idx < 0 || nd.repetition == 2 {
+            let sub: Vec<u64> = []
+            collect_subtree_leaves(footer.schema_nodes.view_of(), ci, mut sub)
+            for li in sub { if li < leaf_mode.len() { leaf_mode[li] = 1u8 } }
+        }
+    }
+
+    for rg_idx in 0..rg_total {
+        if !row_group_may_match(footer, rg_idx, filters) {
+            rg_pruned += 1
+            continue
+        }
+        let rg = footer.row_groups[rg_idx]
+        if rg.num_rows == 0 { continue }
+
+        let ranges: Vec<s3fifo.ByteRange> = Vec.with_capacity(eff_plan.leaf_list.len())
+        for li in eff_plan.leaf_list {
+            if li >= rg.columns.len() {
+                fail .Parquet { message: "Parquet file is likely corrupted: missing column chunk $li in row group $rg_idx" }
+            }
+            let cc = rg.columns[li]
+            if !cc.has_metadata {
+                fail .Parquet { message: "Parquet file is likely corrupted: column chunk is missing its metadata" }
+            }
+            if cc.has_negative_offset_or_size {
+                fail .Parquet { message: "Column chunk has a negative offset or size" }
+            }
+            let start = if cc.has_dict_page && cc.dict_page_offset > 0 && cc.dict_page_offset < cc.data_page_offset {
+                cc.dict_page_offset
+            } else {
+                cc.data_page_offset
+            }
+            if start > meta.size || cc.total_compressed_size > meta.size || start + cc.total_compressed_size > meta.size {
+                fail .Parquet {
+                    message: "Parquet file is likely corrupted: column chunk byte range [$start..+${cc.total_compressed_size}] exceeds file size ${meta.size}"
+                }
+            }
+            ranges.push(s3fifo.ByteRange { offset: start, length: cc.total_compressed_size })
+        }
+
+        let fetched = if ranges.is_empty() {
+            []
+        } else {
+            try { cache.read_ranges_batch(uri, ranges)? } catch { e => fail .Vfs(e) }
+        }
+
+        let flat_vecs: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(footer.leaves.len())
+        let dremel_streams: Vec<Vec<DremelEntry>> = Vec.with_capacity(footer.leaves.len())
+        let variant_streams: Vec<Vec<VariantDremelEntry>> = Vec.with_capacity(footer.leaves.len())
+        for li in 0..footer.leaves.len() {
+            match leaf_slot.lookup(li) {
+                .None => {
+                    flat_vecs.push(.None)
+                    dremel_streams.push([])
+                    variant_streams.push([])
+                }
+                .Some(slot) => {
+                    let cc = rg.columns[li]
+                    let leaf = footer.leaves[li]
+                    if leaf_mode[li] == 2u8 {
+                        let vst = decode_column_chunk_variant_dremel(
+                            cache, meta, rg_idx, li, leaf, cc, fetched[slot].view_of(), rg.num_rows, mut dict_hits,
+                        )?
+                        flat_vecs.push(.None)
+                        dremel_streams.push([])
+                        variant_streams.push(move vst)
+                    } else if leaf_mode[li] == 1u8 {
+                        let st = decode_column_chunk_dremel(
+                            cache, meta, rg_idx, li, leaf, cc, fetched[slot].view_of(), rg.num_rows, mut dict_hits,
+                        )?
+                        flat_vecs.push(.None)
+                        dremel_streams.push(move st)
+                        variant_streams.push([])
+                    } else {
+                        let cv = decode_column_chunk_bytes(
+                            cache, meta, rg_idx, li, leaf, cc, fetched[slot].view_of(), rg.num_rows, mut dict_hits,
+                        )?
+                        flat_vecs.push(.Some(move cv))
+                        dremel_streams.push([])
+                        variant_streams.push([])
+                    }
+                }
+            }
+        }
+
+        let assembled: Vec<columnar.ColumnVector> = []
+        for top_i in eff_plan.top_indices {
+            if top_i >= footer.root_children.len() { continue }
+            let ci = footer.root_children[top_i]
+            let nd = footer.schema_nodes[ci]
+            if is_geoparquet_bbox_node(footer.schema_nodes.view_of(), ci) {
+                for bci in nd.child_indices {
+                    let bnd = footer.schema_nodes[bci]
+                    let li = bnd.leaf_idx.to_u64()
+                    if flat_vecs[li] is .Some(v) { assembled.push(v.clone()) }
+                }
+            } else if nd.logical_kind == 4u8 {
+                let vc = assemble_variant_top_column(
+                    footer.schema_nodes.view_of(),
+                    footer.leaves.view_of(),
+                    ci,
+                    variant_streams.view_of(),
+                    rg.num_rows,
+                )?
+                assembled.push(move vc)
+            } else if nd.leaf_idx >= 0 && nd.repetition != 2 {
+                let li = nd.leaf_idx.to_u64()
+                if flat_vecs[li] is .Some(v) { assembled.push(v.clone()) }
+            } else {
+                let typed_col = assemble_typed_nested_column(
+                    footer.schema_nodes.view_of(),
+                    footer.leaves.view_of(),
+                    ci,
+                    dremel_streams.view_of(),
+                    eff_plan.projected_leaf_set,
+                    eff_plan.struct_field_filters,
+                    rg.num_rows,
+                )
+                assembled.push(typed_nested_column_to_vector(typed_col))
+            }
+        }
+        if virtual_cols.include_filename {
+            if virtual_cols.filename_value.is_empty() {
+                assembled.push(build_filename_vector(uri, rg.num_rows))
+            } else {
+                assembled.push(build_filename_vector(virtual_cols.filename_value, rg.num_rows))
+            }
+        }
+        if virtual_cols.include_file_row_number {
+            let start_row = parquet_row_group_start_row(footer, rg_idx)
+            assembled.push(build_file_row_number_vector(start_row, rg.num_rows))
+        }
+
+        let rg_chunk = columnar.DataChunk.from_columns(move assembled)
         let off: u64 = 0
         while off < rg_chunk.row_count {
             let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, rg_chunk.row_count - off)

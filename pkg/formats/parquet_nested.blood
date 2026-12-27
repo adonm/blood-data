@@ -1,0 +1,1099 @@
+namespace formats
+
+// ============================================================================
+// Typed Dremel Nested Parquet Reader, Subtree Leaf Projection & Virtual Columns
+// Replaces lossy JSON-in-Varchar assembly with a typed STRUCT/LIST/MAP/REPEATED
+// Dremel state machine, subtree leaf column projection (pruning unread struct
+// fields), exact DuckDB SQL type derivation, and `file_row_number` / `filename`
+// virtual column readers.
+// ============================================================================
+
+/// Typed nested value assembled directly from Dremel `(value, def, rep)` streams.
+pub enum NestedValue {
+    Null
+    Scalar(columnar.Value)
+    Struct(Vec<(str, NestedValue)>)
+    List(Vec<NestedValue>)
+    Map(Vec<(NestedValue, NestedValue)>)
+}
+
+/// Typed nested column materialized for one Parquet row group.
+pub struct TypedNestedColumn {
+    pub name: str
+    pub sql_type: str
+    pub rows: Vec<NestedValue>
+    pub validity: columnar.ValidityMask
+}
+
+/// Subtree leaf projection plan for a Parquet scan:
+/// maps requested top-level columns + optional struct subfield subsets to the exact
+/// minimal set of physical leaf chunks that must be fetched from `ObjectCache`.
+pub struct ParquetProjectionPlan {
+    pub top_indices: Vec<u64> = []
+    pub leaf_list: Vec<u64> = []
+    pub projected_leaf_set: Set<u64> = Set.new()
+    pub struct_field_filters: Map<u64, Set<str>> = Map.new()
+}
+
+/// Virtual column configuration for Parquet scans (`filename` and `file_row_number`).
+@derive(Eq, Show)
+pub struct ParquetVirtualCols {
+    pub include_filename: bool = false
+    pub filename_col_name: str = "filename"
+    pub filename_value: str = ""
+    pub include_file_row_number: bool = false
+    pub file_row_number_col_name: str = "file_row_number"
+}
+
+// ============================================================================
+// Exact DuckDB SQL Type Derivation from Parquet Schema Tree
+// ============================================================================
+
+/// Return the exact DuckDB SQL type string for a physical `ParquetLeaf`.
+pub fn parquet_leaf_sql_type(l: ParquetLeaf) -> str {
+    if l.is_unknown { return "SQLNULL" }
+    if l.is_geo_logical {
+        let base = if l.is_geography { "GEOGRAPHY" } else { "GEOMETRY" }
+        return if !l.geo_crs.is_empty() { "$base('${l.geo_crs}')" } else { base }
+    }
+    if l.is_uuid { return "UUID" }
+    if l.is_json { return "JSON" }
+    if l.is_float16 { return "FLOAT" }
+    if l.is_decimal && l.decimal_precision > 0 {
+        return "DECIMAL(${l.decimal_precision},${l.decimal_scale})"
+    }
+    if l.is_time {
+        if l.is_utc { return "TIMETZ" }
+        if l.time_unit == 3u8 { return "TIME_NS" }
+        return "TIME"
+    }
+    if l.logical_type is .Date { return "DATE" }
+    if l.logical_type is .Timestamp {
+        if l.time_unit == 3u8 {
+            return if l.is_utc { "TIMESTAMPTZ_NS" } else { "TIMESTAMP_NS" }
+        }
+        if l.time_unit == 1u8 {
+            return if l.is_utc { "TIMESTAMPTZ" } else { "TIMESTAMP_MS" }
+        }
+        return if l.is_utc { "TIMESTAMPTZ" } else { "TIMESTAMP" }
+    }
+    if l.is_unsigned {
+        if l.int_bit_width == 8u8 { return "UTINYINT" }
+        if l.int_bit_width == 16u8 { return "USMALLINT" }
+        if l.int_bit_width == 32u8 { return "UINTEGER" }
+        if l.int_bit_width == 64u8 { return "UBIGINT" }
+    }
+    if l.int_bit_width == 8u8 { return "TINYINT" }
+    if l.int_bit_width == 16u8 { return "SMALLINT" }
+    match l.physical_type {
+        .Boolean => "BOOLEAN"
+        .Int32 => "INTEGER"
+        .Int64 => "BIGINT"
+        .Int96 => "TIMESTAMP"
+        .Float => "FLOAT"
+        .Double => "DOUBLE"
+        .ByteArray => if l.logical_type is .Varchar { "VARCHAR" } else { "BLOB" }
+        .FixedLenByteArray => "BLOB"
+    }
+}
+
+priv fn quote_struct_field_name(name: str) -> str {
+    let b: [u8] = name
+    let simple = !b.is_empty()
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+        if !ok { simple = false; break }
+    }
+    if simple { return name.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4)
+    out.push_byte('"')
+    for i in 0..b.len() {
+        if b[i] == '"' { out.push_byte('"') }
+        out.push_byte(b[i])
+    }
+    out.push_byte('"')
+    out.to_str() ?? name.clone()
+}
+
+priv fn parquet_node_sql_type_depth(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    node_idx: u64,
+    depth: u32,
+) -> str {
+    if depth > 64u32 || node_idx >= nodes.len() { return "VARCHAR" }
+    let nd = nodes[node_idx]
+    if nd.logical_kind == 4u8 { return "VARIANT" }
+    if nd.leaf_idx >= 0 && nd.leaf_idx.to_u64() < leaves.len() {
+        let base = parquet_leaf_sql_type(leaves[nd.leaf_idx.to_u64()])
+        return if nd.repetition == 2 { "${base}[]" } else { base }
+    }
+    if nd.logical_kind == 2u8 && nd.child_indices.len() == 1 {
+        let rep_idx = nd.child_indices[0]
+        let rep_nd = nodes[rep_idx]
+        let is_3level = rep_nd.leaf_idx < 0 && rep_nd.child_indices.len() == 1 && rep_nd.logical_kind == 1u8
+        let elem_idx = if is_3level { rep_nd.child_indices[0] } else { rep_idx }
+        let ety = if !is_3level && rep_nd.leaf_idx >= 0 && rep_nd.leaf_idx.to_u64() < leaves.len() {
+            parquet_leaf_sql_type(leaves[rep_nd.leaf_idx.to_u64()])
+        } else {
+            parquet_node_sql_type_depth(nodes, leaves, elem_idx, depth + 1u32)
+        }
+        return "${ety}[]"
+    }
+    if nd.logical_kind == 3u8 && nd.child_indices.len() == 1 {
+        let kv_idx = nd.child_indices[0]
+        let kv_nd = nodes[kv_idx]
+        if kv_nd.child_indices.len() == 2 {
+            let kt = parquet_node_sql_type_depth(nodes, leaves, kv_nd.child_indices[0], depth + 1u32)
+            let vt = parquet_node_sql_type_depth(nodes, leaves, kv_nd.child_indices[1], depth + 1u32)
+            return "MAP($kt, $vt)"
+        }
+        return "MAP(VARCHAR, VARCHAR)"
+    }
+    let fparts: Vec<str> = Vec.with_capacity(nd.child_indices.len())
+    for ci in nd.child_indices {
+        if ci < nodes.len() {
+            let fname = quote_struct_field_name(nodes[ci].name)
+            let fty = parquet_node_sql_type_depth(nodes, leaves, ci, depth + 1u32)
+            fparts.push("$fname $fty")
+        }
+    }
+    let st = "STRUCT(${std.text.join(fparts, ", ")})"
+    if nd.repetition == 2 { "${st}[]" } else { st }
+}
+
+/// Compute the exact DuckDB SQL type string for a Parquet schema node (handles VARIANT, STRUCT, LIST, MAP, and scalars).
+pub fn parquet_schema_node_sql_type(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    node_idx: u64,
+) -> str {
+    parquet_node_sql_type_depth(nodes, leaves, node_idx, 0u32)
+}
+
+// ============================================================================
+// Subtree Leaf Projection Planner (Prunes Unread Struct Fields & Columns!)
+// ============================================================================
+
+priv fn collect_filtered_subtree_leaves(
+    nodes: [ParquetSchemaNode],
+    node_idx: u64,
+    field_filter: Option<Set<str>>,
+    mut out_set: Set<u64>,
+    depth: u32,
+) {
+    if depth > 64u32 || node_idx >= nodes.len() { return }
+    let nd = nodes[node_idx]
+    if nd.leaf_idx >= 0 {
+        let _ = out_set.insert(nd.leaf_idx.to_u64())
+        return
+    }
+    // For STRUCT groups with an explicit child field filter, only descend into projected children!
+    if nd.logical_kind == 1u8 && nd.repetition != 2 {
+        if field_filter is .Some(allowed) && !allowed.is_empty() {
+            let any_hit = false
+            for ci in nd.child_indices {
+                if ci < nodes.len() && allowed.contains(pq_ascii_lower(nodes[ci].name)) {
+                    any_hit = true
+                    collect_filtered_subtree_leaves(nodes, ci, .None, mut out_set, depth + 1u32)
+                }
+            }
+            // Always keep the first leaf if OPTIONAL struct needs parent null-level check and no children matched
+            if !any_hit {
+                if first_leaf_of(nodes, node_idx) is .Some(fl) {
+                    let _ = out_set.insert(fl)
+                }
+            }
+            return
+        }
+    }
+    for ci in nd.child_indices {
+        collect_filtered_subtree_leaves(nodes, ci, .None, mut out_set, depth + 1u32)
+    }
+}
+
+/// Build a `ParquetProjectionPlan` selecting specific top-level columns (indices into `footer.root_children`)
+/// with optional per-struct-column child field pruning (`top_idx -> allowed child field names`).
+pub fn plan_parquet_subtree_projection(
+    footer: ParquetFooter,
+    projected_top_cols: [u64],
+    struct_field_pruning: Map<u64, Vec<str>>,
+) -> ParquetProjectionPlan {
+    let plan = ParquetProjectionPlan {}
+    let nodes = footer.schema_nodes.view_of()
+    let top_list: Vec<u64> = if projected_top_cols.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity(footer.root_children.len())
+        for i in 0..footer.root_children.len() { all.push(i) }
+        all
+    } else {
+        let v: Vec<u64> = Vec.with_capacity(projected_top_cols.len())
+        for idx in projected_top_cols {
+            if idx < footer.root_children.len() { v.push(idx) }
+        }
+        v
+    }
+    for top_i in top_list {
+        plan.top_indices.push(top_i)
+        let node_idx = footer.root_children[top_i]
+        let fset_opt: Option<Set<str>> = match struct_field_pruning.get_view(top_i) {
+            .Some(fnames) if !fnames.is_empty() => {
+                let owned_fnames = fnames.to_owned()
+                let s: Set<str> = Set.new()
+                for fnm in owned_fnames {
+                    let lo_fn = pq_ascii_lower(fnm)
+                    let _ = s.insert(move lo_fn)
+                }
+                plan.struct_field_filters.insert(node_idx, s.clone())
+                .Some(move s)
+            }
+            _ => .None
+        }
+        collect_filtered_subtree_leaves(nodes, node_idx, fset_opt, mut plan.projected_leaf_set, 0u32)
+    }
+    let sorted_leaves: Vec<u64> = Vec.with_capacity(plan.projected_leaf_set.len())
+    for li in plan.projected_leaf_set.items_view() {
+        if li < footer.leaves.len() { sorted_leaves.push(li) }
+    }
+    sorted_leaves.sort()
+    plan.leaf_list = move sorted_leaves
+    plan
+}
+
+/// Build a `ParquetProjectionPlan` by case-insensitive top-level column names and optional
+/// per-struct child field paths (`col_name_lower -> child field names`).
+pub fn plan_parquet_projection_by_names(
+    footer: ParquetFooter,
+    needed_names_lower: Set<str>,
+    struct_fields_by_col: Map<str, Vec<str>>,
+) -> ParquetProjectionPlan {
+    let top_cols: Vec<u64> = []
+    let pruning: Map<u64, Vec<str>> = Map.new()
+    for i in 0..footer.root_children.len() {
+        let ni = footer.root_children[i]
+        if ni >= footer.schema_nodes.len() { continue }
+        let lo = pq_ascii_lower(footer.schema_nodes[ni].name)
+        if needed_names_lower.is_empty() || needed_names_lower.contains(lo) {
+            top_cols.push(i)
+            if struct_fields_by_col.get_view(lo) is .Some(flds) {
+                pruning.insert(i, flds.to_owned())
+            }
+        }
+    }
+    plan_parquet_subtree_projection(footer, top_cols.view_of(), pruning)
+}
+
+// ============================================================================
+// Typed Dremel State-Machine Assembler (STRUCT / LIST / MAP / REPEATED)
+// ============================================================================
+
+priv fn dremel_first_projected_leaf(
+    nodes: [ParquetSchemaNode],
+    node_idx: u64,
+    projected_leaves: Set<u64>,
+) -> Option<u64> {
+    if node_idx >= nodes.len() { return .None }
+    let nd = nodes[node_idx]
+    if nd.leaf_idx >= 0 {
+        let li = nd.leaf_idx.to_u64()
+        return if projected_leaves.is_empty() || projected_leaves.contains(li) { .Some(li) } else { .None }
+    }
+    for ci in nd.child_indices {
+        if dremel_first_projected_leaf(nodes, ci, projected_leaves) is .Some(li) {
+            return .Some(li)
+        }
+    }
+    .None
+}
+
+priv fn advance_projected_subtree_once(
+    nodes: [ParquetSchemaNode],
+    node_idx: u64,
+    projected_leaves: Set<u64>,
+    mut cursors: Vec<u64>,
+    row_ends: [u64],
+) {
+    if node_idx >= nodes.len() { return }
+    let nd = nodes[node_idx]
+    if nd.leaf_idx >= 0 {
+        let li = nd.leaf_idx.to_u64()
+        if (projected_leaves.is_empty() || projected_leaves.contains(li))
+            && li < cursors.len() && cursors[li] < row_ends[li]
+        {
+            cursors[li] += 1
+        }
+        return
+    }
+    for ci in nd.child_indices {
+        advance_projected_subtree_once(nodes, ci, projected_leaves, mut cursors, row_ends)
+    }
+}
+
+priv fn assemble_typed_dremel_node(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    node_idx: u64,
+    leaf_streams: [Vec<DremelEntry>],
+    projected_leaves: Set<u64>,
+    field_filters: Map<u64, Set<str>>,
+    mut cursors: Vec<u64>,
+    row_ends: [u64],
+    depth: u32,
+) -> NestedValue {
+    if depth > 64u32 || node_idx >= nodes.len() { return .Null }
+    let nd = nodes[node_idx]
+
+    // 1. Repeated primitive leaf (1-level REPEATED array without LIST wrapper)
+    if nd.leaf_idx >= 0 && nd.repetition == 2 {
+        let li = nd.leaf_idx.to_u64()
+        if li >= leaf_streams.len() || cursors[li] >= row_ends[li] {
+            return .List([])
+        }
+        let e0 = leaf_streams[li][cursors[li]]
+        if e0.def < nd.def_level {
+            cursors[li] += 1
+            return .List([])
+        }
+        let items: Vec<NestedValue> = []
+        let first = true
+        while cursors[li] < row_ends[li] {
+            let e = leaf_streams[li][cursors[li]]
+            if !first && e.rep < nd.rep_level { break }
+            first = false
+            cursors[li] += 1
+            if e.def < leaves[li].max_def_level {
+                items.push(.Null)
+            } else {
+                items.push(.Scalar(e.val.clone()))
+            }
+        }
+        return .List(move items)
+    }
+
+    // 2. Non-repeated scalar leaf
+    if nd.leaf_idx >= 0 {
+        let li = nd.leaf_idx.to_u64()
+        if li >= leaf_streams.len() || cursors[li] >= row_ends[li] {
+            return .Null
+        }
+        let e = leaf_streams[li][cursors[li]]
+        cursors[li] += 1
+        if e.def < leaves[li].max_def_level {
+            return .Null
+        }
+        return .Scalar(e.val.clone())
+    }
+
+    let .Some(fl) = dremel_first_projected_leaf(nodes, node_idx, projected_leaves) else {
+        return .Struct([])
+    }
+    if fl >= leaf_streams.len() || cursors[fl] >= row_ends[fl] {
+        return .Null
+    }
+
+    // 3. MAP group: outer (MAP) -> repeated key_value (2 children: key, value)
+    if nd.logical_kind == 3u8 && nd.child_indices.len() == 1 {
+        let kv_idx = nd.child_indices[0]
+        let kv_nd = nodes[kv_idx]
+        let e0 = leaf_streams[fl][cursors[fl]]
+        if nd.repetition == 1 && e0.def < nd.def_level {
+            advance_projected_subtree_once(nodes, node_idx, projected_leaves, mut cursors, row_ends)
+            return .Null
+        }
+        if e0.def < kv_nd.def_level {
+            advance_projected_subtree_once(nodes, node_idx, projected_leaves, mut cursors, row_ends)
+            return .Map([])
+        }
+        if kv_nd.child_indices.len() == 2 {
+            let k_idx = kv_nd.child_indices[0]
+            let v_idx = kv_nd.child_indices[1]
+            let r_lvl = kv_nd.rep_level
+            let pairs: Vec<(NestedValue, NestedValue)> = []
+            let first = true
+            while cursors[fl] < row_ends[fl] {
+                let ec = leaf_streams[fl][cursors[fl]]
+                if !first && ec.rep < r_lvl { break }
+                first = false
+                let kv = assemble_typed_dremel_node(
+                    nodes, leaves, k_idx, leaf_streams, projected_leaves, field_filters, mut cursors, row_ends, depth + 1u32,
+                )
+                let vv = assemble_typed_dremel_node(
+                    nodes, leaves, v_idx, leaf_streams, projected_leaves, field_filters, mut cursors, row_ends, depth + 1u32,
+                )
+                pairs.push((move kv, move vv))
+            }
+            return .Map(move pairs)
+        }
+    }
+
+    // 4. LIST group (3-level LIST -> repeated -> element, or 2-level LIST -> repeated elem)
+    if nd.logical_kind == 2u8 && nd.child_indices.len() == 1 {
+        let rep_idx = nd.child_indices[0]
+        let rep_nd = nodes[rep_idx]
+        let e0 = leaf_streams[fl][cursors[fl]]
+        if nd.repetition == 1 && e0.def < nd.def_level {
+            advance_projected_subtree_once(nodes, node_idx, projected_leaves, mut cursors, row_ends)
+            return .Null
+        }
+        if e0.def < rep_nd.def_level {
+            advance_projected_subtree_once(nodes, node_idx, projected_leaves, mut cursors, row_ends)
+            return .List([])
+        }
+        let r_lvl = rep_nd.rep_level
+        let is_3level = rep_nd.leaf_idx < 0 && rep_nd.child_indices.len() == 1 && rep_nd.logical_kind == 1u8
+        let elem_idx = if is_3level { rep_nd.child_indices[0] } else { rep_idx }
+        let items: Vec<NestedValue> = []
+        let first = true
+        while cursors[fl] < row_ends[fl] {
+            let ec = leaf_streams[fl][cursors[fl]]
+            if !first && ec.rep < r_lvl { break }
+            first = false
+            if !is_3level && rep_nd.leaf_idx >= 0 {
+                let li = rep_nd.leaf_idx.to_u64()
+                cursors[li] += 1
+                if ec.def < leaves[li].max_def_level {
+                    items.push(.Null)
+                } else {
+                    items.push(.Scalar(ec.val.clone()))
+                }
+            } else {
+                let ev = assemble_typed_dremel_node(
+                    nodes, leaves, elem_idx, leaf_streams, projected_leaves, field_filters, mut cursors, row_ends, depth + 1u32,
+                )
+                items.push(move ev)
+            }
+        }
+        return .List(move items)
+    }
+
+    // 5. Repeated STRUCT group (legacy repeated group without LIST annotation)
+    if nd.repetition == 2 {
+        let e0 = leaf_streams[fl][cursors[fl]]
+        if e0.def < nd.def_level {
+            advance_projected_subtree_once(nodes, node_idx, projected_leaves, mut cursors, row_ends)
+            return .List([])
+        }
+        let r_lvl = nd.rep_level
+        let items: Vec<NestedValue> = []
+        let first = true
+        while cursors[fl] < row_ends[fl] {
+            let ec = leaf_streams[fl][cursors[fl]]
+            if !first && ec.rep < r_lvl { break }
+            first = false
+            let fields: Vec<(str, NestedValue)> = Vec.with_capacity(nd.child_indices.len())
+            for ch_i in nd.child_indices {
+                let fv = assemble_typed_dremel_node(
+                    nodes, leaves, ch_i, leaf_streams, projected_leaves, field_filters, mut cursors, row_ends, depth + 1u32,
+                )
+                fields.push((nodes[ch_i].name.clone(), move fv))
+            }
+            items.push(.Struct(move fields))
+        }
+        return .List(move items)
+    }
+
+    // 6. Standard STRUCT group (REQUIRED or OPTIONAL, supporting subfield leaf pruning!)
+    let e0 = leaf_streams[fl][cursors[fl]]
+    if nd.repetition == 1 && e0.def < nd.def_level {
+        advance_projected_subtree_once(nodes, node_idx, projected_leaves, mut cursors, row_ends)
+        return .Null
+    }
+    let allowed_opt = field_filters.get_view(node_idx)
+    let fields: Vec<(str, NestedValue)> = Vec.with_capacity(nd.child_indices.len())
+    for ch_i in nd.child_indices {
+        let cname = nodes[ch_i].name
+        if allowed_opt is .Some(allowed) && !allowed.is_empty() && !allowed.contains(pq_ascii_lower(cname)) {
+            continue
+        }
+        let fv = assemble_typed_dremel_node(
+            nodes, leaves, ch_i, leaf_streams, projected_leaves, field_filters, mut cursors, row_ends, depth + 1u32,
+        )
+        fields.push((cname.clone(), move fv))
+    }
+    .Struct(move fields)
+}
+
+/// Assemble a top-level nested Parquet column into a typed `TypedNestedColumn`
+/// using the Dremel state machine with optional subtree leaf projection.
+pub fn assemble_typed_nested_column(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    top_node_idx: u64,
+    leaf_streams: [Vec<DremelEntry>],
+    projected_leaves: Set<u64>,
+    field_filters: Map<u64, Set<str>>,
+    num_rows: u64,
+) -> TypedNestedColumn {
+    let sub_leaves: Vec<u64> = []
+    collect_subtree_leaves(nodes, top_node_idx, mut sub_leaves)
+    let active_leaves: Vec<u64> = []
+    for li in sub_leaves {
+        if projected_leaves.is_empty() || projected_leaves.contains(li) {
+            active_leaves.push(li)
+        }
+    }
+    let total_leaves = leaf_streams.len()
+    let cursors: Vec<u64> = Vec.with_capacity(total_leaves)
+    let row_ends: Vec<u64> = Vec.with_capacity(total_leaves)
+    for _ in 0..total_leaves {
+        cursors.push(0)
+        row_ends.push(0)
+    }
+    let rows: Vec<NestedValue> = Vec.with_capacity(safe_cap(num_rows))
+    let validity = columnar.ValidityMask.all_valid_mask()
+    let top_nd = nodes[top_node_idx]
+
+    for r in 0..num_rows {
+        let any_data = false
+        for li in active_leaves {
+            let st_len = leaf_streams[li].len()
+            let cur = cursors[li]
+            if cur >= st_len {
+                row_ends[li] = cur
+                continue
+            }
+            any_data = true
+            let nxt = cur + 1
+            while nxt < st_len && leaf_streams[li][nxt].rep > 0u16 { nxt += 1 }
+            row_ends[li] = nxt
+        }
+        if !any_data {
+            rows.push(.Null)
+            validity.set_null(r, r + 1)
+            continue
+        }
+        let is_top_null = if top_nd.repetition == 1 {
+            if dremel_first_projected_leaf(nodes, top_node_idx, projected_leaves) is .Some(fl) {
+                cursors[fl] < row_ends[fl] && leaf_streams[fl][cursors[fl]].def < top_nd.def_level
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if is_top_null {
+            for li in active_leaves { cursors[li] = row_ends[li] }
+            rows.push(.Null)
+            validity.set_null(r, r + 1)
+            continue
+        }
+        let nv = assemble_typed_dremel_node(
+            nodes,
+            leaves,
+            top_node_idx,
+            leaf_streams,
+            projected_leaves,
+            field_filters,
+            mut cursors,
+            row_ends.view_of(),
+            0u32,
+        )
+        for li in active_leaves { cursors[li] = row_ends[li] }
+        if nv is .Null {
+            validity.set_null(r, r + 1)
+        }
+        rows.push(move nv)
+    }
+    TypedNestedColumn {
+        name: top_nd.name.clone()
+        sql_type: parquet_schema_node_sql_type(nodes, leaves, top_node_idx)
+        rows: move rows
+        validity
+    }
+}
+
+// ============================================================================
+// Materializing TypedNestedColumn -> ColumnVector (Zero Blob Truncation)
+// ============================================================================
+
+priv fn push_nested_val_json(nv: NestedValue, mut out: std.bytes.Bytes) {
+    match nv {
+        .Null => out.push_str("null")
+        .Scalar(v) => match v {
+            .Null => out.push_str("null")
+            .Bool(b) => out.push_str(if b { "true" } else { "false" })
+            .Int64(x) => out.push_i64(x)
+            .Float64(x) => {
+                if std.f64.is_finite(x) {
+                    out.push_str(columnar.format_f64_clean(x))
+                } else {
+                    std.json.push_str(mut out, columnar.format_f64_clean(x))
+                }
+            }
+            .Varchar(s) => std.json.push_str(mut out, s)
+            .Date(d) => std.json.push_str(mut out, columnar.format_date_days(d))
+            .Timestamp(us) => std.json.push_str(mut out, columnar.format_timestamp_us(us))
+            .Blob(bs) => std.json.push_str(mut out, columnar.format_blob_display(bs.view_of()))
+        }
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_nested_val_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Struct(fields) => {
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, fields[i].0)
+                out.push_byte(':')
+                push_nested_val_json(fields[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Map(pairs) => {
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                let kstr = match pairs[i].0 {
+                    .Scalar(.Varchar(s)) => s.clone()
+                    .Scalar(other) => other.to_display_str()
+                    .Null => "null"
+                    other => {
+                        let kb = std.bytes.Bytes.new()
+                        push_nested_val_json(other, mut kb)
+                        kb.to_str() ?? ""
+                    }
+                }
+                std.json.push_str(mut out, kstr)
+                out.push_byte(':')
+                push_nested_val_json(pairs[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Convert a typed `TypedNestedColumn` into a `columnar.ColumnVector` (`.Varchar` JSON container representation
+/// compatible with `engine/expr` `STRUCT_EXTRACT` / `LIST_EXTRACT` / `MAP` and `slt.format`).
+pub fn typed_nested_column_to_vector(col: TypedNestedColumn) -> columnar.ColumnVector {
+    let out = columnar.ColumnVector.with_capacity(.Varchar, safe_cap(col.rows.len()))
+    let buf = std.bytes.Bytes.new()
+    for i in 0..col.rows.len() {
+        if !col.validity.is_valid(i) || (col.rows[i] is .Null) {
+            out.push_null()
+        } else {
+            buf.clear()
+            push_nested_val_json(col.rows[i], mut buf)
+            out.push_str(buf.to_str() ?? "")
+        }
+    }
+    out
+}
+
+/// Extract a projected child field directly from a `TypedNestedColumn` of `.Struct` rows into a typed `ColumnVector`!
+pub fn extract_struct_field_from_nested(
+    col: TypedNestedColumn,
+    field_name: str,
+    target_ty: columnar.LogicalType,
+) -> columnar.ColumnVector {
+    let out = columnar.ColumnVector.with_capacity(target_ty, safe_cap(col.rows.len()))
+    let target_lo = pq_ascii_lower(field_name)
+    let buf = std.bytes.Bytes.new()
+    for i in 0..col.rows.len() {
+        if !col.validity.is_valid(i) {
+            out.push_null()
+            continue
+        }
+        match col.rows[i] {
+            .Struct(fields) => {
+                let found: Option<NestedValue> = for f in fields {
+                    if pq_ascii_lower(f.0) == target_lo { break .Some(f.1.clone()) }
+                } else {
+                    .None
+                }
+                match found {
+                    .None | .Some(.Null) => out.push_null()
+                    .Some(.Scalar(sv)) => out.push_value(sv)
+                    .Some(nested) => {
+                        buf.clear()
+                        push_nested_val_json(nested, mut buf)
+                        out.push_str(buf.to_str() ?? "")
+                    }
+                }
+            }
+            _ => out.push_null()
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Virtual Column Readers (`file_row_number` & `filename`)
+// ============================================================================
+
+/// Compute the 0-based global `file_row_number` offset for row group `rg_idx` in `footer`
+/// (exact even when earlier row groups were pruned by zone-map or filter pushdown).
+pub fn parquet_row_group_start_row(footer: ParquetFooter, rg_idx: u64) -> u64 {
+    let acc: u64 = 0
+    let lim = std.num.min(rg_idx, footer.row_groups.len())
+    for i in 0..lim {
+        acc += footer.row_groups[i].num_rows
+    }
+    acc
+}
+
+/// Materialize a `file_row_number` `BIGINT` virtual column vector starting at `start_row`.
+pub fn build_file_row_number_vector(start_row: u64, count: u64) -> columnar.ColumnVector {
+    let vals: Vec<i64> = Vec.with_capacity(safe_cap(count))
+    for i in 0..count {
+        vals.push((start_row + i).to_i64())
+    }
+    columnar.ColumnVector.from_i64(move vals)
+}
+
+/// Materialize a `filename` `VARCHAR` virtual column vector.
+pub fn build_filename_vector(filename: str, count: u64) -> columnar.ColumnVector {
+    let vals: Vec<str> = Vec.with_capacity(safe_cap(count))
+    for _ in 0..count {
+        vals.push(filename.clone())
+    }
+    columnar.ColumnVector.from_str(move vals)
+}
+
+// ============================================================================
+// Shredded Parquet VARIANT Dremel Assembler & Pushdown Helpers
+// ============================================================================
+
+/// Exact leaf value preserved during Parquet Variant shredding decode (avoids f64 precision loss
+/// on DECIMAL16, f32 widening artifacts, and TIMESTAMP_NANOS truncation).
+pub enum VariantRawLeafVal {
+    Null
+    Bool(bool)
+    Int32(i32)
+    Int64(i64)
+    Float32(u32)
+    Float64(u64)
+    Bytes(Vec<u8>)
+}
+
+/// One Dremel stream entry carrying exact raw physical value + def/rep levels for Variant assembly.
+pub struct VariantDremelEntry {
+    pub val: VariantRawLeafVal
+    pub def: u16
+    pub rep: u16
+}
+
+/// Convert a shredded Parquet leaf raw physical value + `ParquetLeaf` metadata to an exact `VariantVal`.
+pub fn variant_val_from_shredded_leaf(leaf: ParquetLeaf, raw: VariantRawLeafVal) -> VariantVal {
+    match raw {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Float32(bits) => .Float(bits)
+        .Float64(bits) => .Double(bits)
+        .Int32(x) => {
+            if leaf.is_decimal {
+                return .Decimal4 { scale: leaf.decimal_scale.to_u8(), unscaled: x }
+            }
+            if leaf.logical_type is .Date { return .Date(x) }
+            if leaf.is_time { return .TimeMicros(x.to_i64() * 1_000i64) }
+            if leaf.int_bit_width == 8u8 && !leaf.is_unsigned { return .Int8(x.to_i8()) }
+            if leaf.int_bit_width == 16u8 && !leaf.is_unsigned { return .Int16(x.to_i16()) }
+            if leaf.is_unsigned {
+                let u = x.to_u32()
+                if leaf.int_bit_width == 8u8 { return .Int16((u & 0xFFu32).to_i16()) }
+                if leaf.int_bit_width == 16u8 { return .Int32((u & 0xFFFFu32).to_i32()) }
+                return .Int64(u.to_i64())
+            }
+            .Int32(x)
+        }
+        .Int64(x) => {
+            if leaf.is_decimal {
+                return .Decimal8 { scale: leaf.decimal_scale.to_u8(), unscaled: x }
+            }
+            if leaf.is_time {
+                let us = if leaf.time_unit == 3u8 { x / 1_000i64 } else if leaf.time_unit == 1u8 { x * 1_000i64 } else { x }
+                return .TimeMicros(us)
+            }
+            if leaf.logical_type is .Timestamp {
+                if leaf.time_unit == 3u8 {
+                    return if leaf.is_utc { .TimestampNanosTz(x) } else { .TimestampNanosNtz(x) }
+                }
+                let us = convert_timestamp_to_us(x, leaf.time_unit)
+                return if leaf.is_utc { .TimestampMicrosTz(us) } else { .TimestampMicrosNtz(us) }
+            }
+            .Int64(x)
+        }
+        .Bytes(bs) => {
+            if leaf.is_uuid && bs.len() == 16 { return .Uuid(bs.clone()) }
+            if leaf.is_decimal {
+                let le16 = pv_be_decimal_to_le16(bs.view_of())
+                return .Decimal16 { scale: leaf.decimal_scale.to_u8(), le_bytes: move le16 }
+            }
+            if leaf.logical_type is .Varchar {
+                return .String(std.text.from_utf8_lossy(bs.view_of()))
+            }
+            .Binary(bs.clone())
+        }
+    }
+}
+
+priv fn pv_find_child_by_name(nodes: [ParquetSchemaNode], parent_idx: u64, target: str) -> Option<u64> {
+    if parent_idx >= nodes.len() { return .None }
+    for ci in nodes[parent_idx].child_indices {
+        if ci < nodes.len() && nodes[ci].name == target {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+/// Check whether a Parquet Variant column (or nested shredded object field path) is fully shredded
+/// in row group `rg_idx` (meaning its `value` column is absent or all-NULL) and return the
+/// `typed_value` leaf index for direct statistics / predicate pushdown.
+pub fn variant_leaf_is_fully_shredded(
+    footer: ParquetFooter,
+    rg_idx: u64,
+    variant_node_idx: u64,
+    field_path: [str],
+) -> Option<u64> {
+    if rg_idx >= footer.row_groups.len() || variant_node_idx >= footer.schema_nodes.len() {
+        return .None
+    }
+    let rg = footer.row_groups[rg_idx]
+    let nodes = footer.schema_nodes.view_of()
+    let cur = variant_node_idx
+    for step in 0..field_path.len() {
+        if pv_find_child_by_name(nodes, cur, "value") is .Some(val_ni) {
+            let vli = nodes[val_ni].leaf_idx
+            if vli >= 0 && vli.to_u64() < rg.columns.len() {
+                let st = rg.columns[vli.to_u64()].stats
+                if !st.has_null_count || st.null_count < rg.num_rows { return .None }
+            }
+        }
+        let .Some(tv_ni) = pv_find_child_by_name(nodes, cur, "typed_value") else { return .None }
+        let .Some(fld_ni) = pv_find_child_by_name(nodes, tv_ni, field_path[step]) else { return .None }
+        cur = fld_ni
+    }
+    if pv_find_child_by_name(nodes, cur, "value") is .Some(val_ni) {
+        let vli = nodes[val_ni].leaf_idx
+        if vli >= 0 && vli.to_u64() < rg.columns.len() {
+            let st = rg.columns[vli.to_u64()].stats
+            if !st.has_null_count || st.null_count < rg.num_rows { return .None }
+        }
+    }
+    let .Some(tv_ni) = pv_find_child_by_name(nodes, cur, "typed_value") else { return .None }
+    let tv_li = nodes[tv_ni].leaf_idx
+    if tv_li >= 0 && tv_li.to_u64() < footer.leaves.len() { .Some(tv_li.to_u64()) } else { .None }
+}
+
+priv fn pv_assemble_shred_group(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    group_idx: u64,
+    meta: VariantMetadata,
+    streams: [Vec<VariantDremelEntry>],
+    mut cursors: Vec<u64>,
+    row_ends: [u64],
+    depth: u32,
+) -> Option<VariantVal> fails { Error } {
+    if depth >= VARIANT_MAX_DEPTH || group_idx >= nodes.len() { return .None }
+    let gnode = nodes[group_idx]
+    let val_ni_opt = pv_find_child_by_name(nodes, group_idx, "value")
+    let tv_ni_opt = pv_find_child_by_name(nodes, group_idx, "typed_value")
+
+    if gnode.repetition == 1 {
+        if first_leaf_of(nodes, group_idx) is .Some(fl) {
+            if fl < cursors.len() && cursors[fl] < row_ends[fl] && streams[fl][cursors[fl]].def < gnode.def_level {
+                advance_subtree_once(nodes, group_idx, mut cursors, row_ends)
+                return .None
+            }
+        }
+    }
+
+    let raw_val_opt: Option<Vec<u8>> = if val_ni_opt is .Some(vni) {
+        let vli_i = nodes[vni].leaf_idx
+        if vli_i >= 0 {
+            let vli = vli_i.to_u64()
+            if vli < streams.len() && cursors[vli] < row_ends[vli] {
+                let e = streams[vli][cursors[vli]]
+                cursors[vli] += 1
+                if e.def >= leaves[vli].max_def_level {
+                    match e.val {
+                        .Bytes(bs) => .Some(bs.clone())
+                        _ => .None
+                    }
+                } else { .None }
+            } else { .None }
+        } else { .None }
+    } else { .None }
+
+    let typed_opt: Option<VariantVal> = if tv_ni_opt is .Some(tvni) {
+        pv_assemble_typed_value(nodes, leaves, tvni, meta, streams, mut cursors, row_ends, depth + 1u32)?
+    } else {
+        .None
+    }
+
+    match raw_val_opt {
+        .Some(vb) => merge_shredded_variant(meta, .Some(vb.view_of()), typed_opt)?
+        .None => merge_shredded_variant(meta, .None, typed_opt)?
+    }
+}
+
+priv fn pv_assemble_typed_value(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    tv_idx: u64,
+    meta: VariantMetadata,
+    streams: [Vec<VariantDremelEntry>],
+    mut cursors: Vec<u64>,
+    row_ends: [u64],
+    depth: u32,
+) -> Option<VariantVal> fails { Error } {
+    if depth >= VARIANT_MAX_DEPTH || tv_idx >= nodes.len() { return .None }
+    let tv_nd = nodes[tv_idx]
+
+    if tv_nd.leaf_idx >= 0 {
+        let li = tv_nd.leaf_idx.to_u64()
+        if li >= streams.len() || cursors[li] >= row_ends[li] { return .None }
+        let e = streams[li][cursors[li]]
+        cursors[li] += 1
+        if e.def < leaves[li].max_def_level { return .None }
+        return .Some(variant_val_from_shredded_leaf(leaves[li], e.val))
+    }
+
+    let .Some(fl) = first_leaf_of(nodes, tv_idx) else { return .None }
+    if fl >= streams.len() || cursors[fl] >= row_ends[fl] { return .None }
+    let e0 = streams[fl][cursors[fl]]
+    if tv_nd.repetition == 1 && e0.def < tv_nd.def_level {
+        advance_subtree_once(nodes, tv_idx, mut cursors, row_ends)
+        return .None
+    }
+
+    if tv_nd.logical_kind == 2u8 && tv_nd.child_indices.len() == 1 {
+        let rep_idx = tv_nd.child_indices[0]
+        let rep_nd = nodes[rep_idx]
+        if e0.def < rep_nd.def_level {
+            advance_subtree_once(nodes, tv_idx, mut cursors, row_ends)
+            return .Some(.Array([]))
+        }
+        let r_lvl = rep_nd.rep_level
+        let elem_idx = if rep_nd.leaf_idx < 0 && rep_nd.child_indices.len() == 1 {
+            rep_nd.child_indices[0]
+        } else {
+            rep_idx
+        }
+        let elems: Vec<VariantVal> = []
+        let first = true
+        while cursors[fl] < row_ends[fl] {
+            let ec = streams[fl][cursors[fl]]
+            if !first && ec.rep < r_lvl { break }
+            first = false
+            let ev_opt = pv_assemble_shred_group(nodes, leaves, elem_idx, meta, streams, mut cursors, row_ends, depth + 1u32)?
+            elems.push(ev_opt ?? .Null)
+        }
+        return .Some(.Array(move elems))
+    }
+
+    let fields: Vec<(str, VariantVal)> = Vec.with_capacity(tv_nd.child_indices.len())
+    for f_idx in tv_nd.child_indices {
+        let fname = nodes[f_idx].name.clone()
+        if pv_assemble_shred_group(nodes, leaves, f_idx, meta, streams, mut cursors, row_ends, depth + 1u32)? is .Some(fv) {
+            fields.push((move fname, move fv))
+        }
+    }
+    fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+    .Some(.Object(move fields))
+}
+
+/// Assemble a top-level Parquet `VARIANT` column (`metadata` + optional `value` + optional `typed_value`)
+/// across `num_rows` directly from exact per-leaf Dremel streams!
+pub fn assemble_variant_top_column(
+    nodes: [ParquetSchemaNode],
+    leaves: [ParquetLeaf],
+    top_node_idx: u64,
+    streams: [Vec<VariantDremelEntry>],
+    num_rows: u64,
+) -> columnar.ColumnVector fails { Error } {
+    let col = columnar.ColumnVector.with_capacity(.Varchar, safe_cap(num_rows))
+    let sub_leaves: Vec<u64> = []
+    collect_subtree_leaves(nodes, top_node_idx, mut sub_leaves)
+    let total_leaves = streams.len()
+    let cursors: Vec<u64> = Vec.with_capacity(total_leaves)
+    let row_ends: Vec<u64> = Vec.with_capacity(total_leaves)
+    for _ in 0..total_leaves {
+        cursors.push(0)
+        row_ends.push(0)
+    }
+    let meta_ni_opt = pv_find_child_by_name(nodes, top_node_idx, "metadata")
+    let top_nd = nodes[top_node_idx]
+
+    let cached_meta_bytes: Vec<u8> = []
+    let cached_meta: VariantMetadata = VariantMetadata {}
+    let has_cached_meta = false
+
+    for _r in 0..num_rows {
+        let any_data = false
+        for li in sub_leaves {
+            let st_len = streams[li].len()
+            let cur = cursors[li]
+            if cur >= st_len {
+                row_ends[li] = cur
+                continue
+            }
+            any_data = true
+            let nxt = cur + 1
+            while nxt < st_len && streams[li][nxt].rep > 0u16 { nxt += 1 }
+            row_ends[li] = nxt
+        }
+        if !any_data {
+            col.push_null()
+            continue
+        }
+
+        let is_top_null = if top_nd.repetition == 1 {
+            if first_leaf_of(nodes, top_node_idx) is .Some(fl) {
+                cursors[fl] < row_ends[fl] && streams[fl][cursors[fl]].def < top_nd.def_level
+            } else { false }
+        } else { false }
+        if is_top_null {
+            for li in sub_leaves { cursors[li] = row_ends[li] }
+            col.push_null()
+            continue
+        }
+
+        let row_meta = VariantMetadata {}
+        if meta_ni_opt is .Some(mni) {
+            let mli_i = nodes[mni].leaf_idx
+            if mli_i >= 0 {
+                let mli = mli_i.to_u64()
+                if mli < streams.len() && cursors[mli] < row_ends[mli] {
+                    let me = streams[mli][cursors[mli]]
+                    cursors[mli] += 1
+                    if me.def < leaves[mli].max_def_level {
+                        fail .Parquet { message: "Data Corruption Error: VARIANT metadata cannot be NULL" }
+                    }
+                    match me.val {
+                        .Bytes(mbs) => {
+                            if has_cached_meta && cached_meta_bytes.view_of().eq(mbs.view_of()) {
+                                row_meta = cached_meta.clone()
+                            } else {
+                                let decoded = decode_variant_metadata(mbs.view_of())?
+                                cached_meta_bytes = mbs.clone()
+                                cached_meta = decoded.clone()
+                                has_cached_meta = true
+                                row_meta = move decoded
+                            }
+                        }
+                        _ => fail .Parquet { message: "Data Corruption Error: VARIANT metadata must be binary" }
+                    }
+                }
+            }
+        }
+
+        let val_opt = pv_assemble_shred_group(
+            nodes, leaves, top_node_idx, row_meta, streams, mut cursors, row_ends.view_of(), 0u32,
+        )?
+        for li in sub_leaves { cursors[li] = row_ends[li] }
+        match val_opt {
+            .None => col.push_null()
+            .Some(vv) => match variant_val_to_duck_str(vv) {
+                .None => col.push_null()
+                .Some(s) => col.push_str(move s)
+            }
+        }
+    }
+    col
+}

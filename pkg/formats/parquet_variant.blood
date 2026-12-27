@@ -1,0 +1,1342 @@
+namespace formats
+
+// ============================================================================
+// Parquet Variant Binary Codec & Shredding Engine
+// Implements Apache Parquet Variant Binary Encoding + VariantShredding.md:
+// - Metadata dictionary decode/encode (sorted UTF-8 keys, 1..4B offsets)
+// - All 4 basic types (Primitive 0..20, ShortString 0..63, Object, Array)
+// - Strict bounds, UTF-8, decimal scale/width, TIME range, and depth validation
+// - Shredded Variant reconstruction (value + typed_value merge, partial objects,
+//   nested arrays/objects, exact DECIMAL16/FLOAT/TIMESTAMP_NANOS/UUID/TIME)
+// - Explicit & auto shredding schema parser/inferrer + filter/extract pushdown
+// ============================================================================
+
+priv const VARIANT_MAX_DEPTH: u32 = 128u32
+priv const VARIANT_SHRED_MAX_DEPTH: u32 = 32u32
+priv const VARIANT_MAX_TIME_US: i64 = 86_400_000_000i64
+
+/// Decoded Parquet Variant metadata dictionary.
+@derive(Eq, Show)
+pub struct VariantMetadata {
+    pub version: u8 = 1u8
+    pub sorted_strings: bool = false
+    pub dict: Vec<str> = []
+}
+
+/// Typed Parquet Variant value covering all 21 spec primitive types + arrays + objects.
+@derive(Eq, Show)
+pub enum VariantVal {
+    Null
+    Bool(bool)
+    Int8(i8)
+    Int16(i16)
+    Int32(i32)
+    Int64(i64)
+    Float(u32)      // IEEE-754 f32 bits (preserves Eq)
+    Double(u64)     // IEEE-754 f64 bits (preserves Eq)
+    Decimal4 { scale: u8, unscaled: i32 }
+    Decimal8 { scale: u8, unscaled: i64 }
+    Decimal16 { scale: u8, le_bytes: Vec<u8> } // 16-byte LE two's-complement i128
+    Date(i32)
+    TimestampMicrosTz(i64)
+    TimestampMicrosNtz(i64)
+    Binary(Vec<u8>)
+    String(str)
+    TimeMicros(i64)
+    TimestampNanosTz(i64)
+    TimestampNanosNtz(i64)
+    Uuid(Vec<u8>)   // 16-byte BE
+    Array(Vec<VariantVal>)
+    Object(Vec<(str, VariantVal)>)
+}
+
+/// Arena node describing a Variant shredding target schema (flat arena, no boxing).
+/// `kind`: 0 = Unshredded, 1 = Primitive, 2 = List, 3 = Struct
+@derive(Eq, Show)
+pub struct VariantShredNode {
+    pub kind: u8 = 0u8
+    pub sql_type: str = ""
+    pub elem_node: u64 = 0
+    pub fields: Vec<(str, u64)> = []
+}
+
+/// Complete Variant shredding schema tree rooted at `root`.
+@derive(Eq, Show)
+pub struct VariantShredSchema {
+    pub nodes: Vec<VariantShredNode> = []
+    pub root: u64 = 0
+}
+
+/// Writer option specifying how a Parquet column should be encoded as VARIANT
+/// (`shred_type = ""` or `"NULL"` or `"VARIANT"` -> unshredded; `"AUTO"` -> auto-shred;
+/// otherwise explicit SQL shredding type like `"INT"`, `"STRUCT(a INT, b VARCHAR)"`, `"INT[]"`).
+@derive(Eq, Show)
+pub struct ParquetVariantColumnSpec {
+    pub col_idx: u64
+    pub shred_type: str = ""
+    pub auto_shred: bool = false
+}
+
+// ============================================================================
+// Low-level LE integer, 128-bit Decimal, f32, and Temporal Formatters
+// ============================================================================
+
+priv fn pv_read_uint_le(b: [u8], pos: u64, width: u64) -> u64 fails { Error } {
+    if width == 0 || width > 4 || pos > b.len() || width > b.len() - pos {
+        fail .Parquet {
+            message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $width bytes is out of bounds"
+        }
+    }
+    let acc: u64 = 0
+    for i in 0..width {
+        acc |= b[pos + i].to_u64() << (i * 8)
+    }
+    acc
+}
+
+priv fn pv_read_meta_uint_le(b: [u8], pos: u64, width: u64) -> u64 fails { Error } {
+    if width == 0 || width > 4 || pos > b.len() || width > b.len() - pos {
+        fail .Parquet {
+            message: "IO Error: Corrupted VARIANT 'metadata' buffer, read of $width bytes is out of bounds"
+        }
+    }
+    let acc: u64 = 0
+    for i in 0..width {
+        acc |= b[pos + i].to_u64() << (i * 8)
+    }
+    acc
+}
+
+priv fn pv_write_uint_le(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    for i in 0..width {
+        out.push_byte(((v >> (i * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn pv_min_offset_width(max_val: u64) -> u64 {
+    if max_val <= 0xFFu64 { 1 }
+    else if max_val <= 0xFFFFu64 { 2 }
+    else if max_val <= 0xFF_FFFFu64 { 3 }
+    else { 4 }
+}
+
+priv fn pv_is_valid_utf8(b: [u8]) -> bool {
+    (try std.bytes.validate_utf8(b)).is_ok()
+}
+
+/// Compare two strings in unsigned UTF-8 byte order (Parquet Variant spec key ordering).
+priv fn pv_cmp_utf8_unsigned(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len(), bb.len())
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    ab.len().cmp(bb.len())
+}
+
+/// Divide unsigned 128-bit `(hi, lo)` by 10, returning `((q_hi, q_lo), rem)`.
+priv fn pv_u128_div10(hi: u64, lo: u64) -> ((u64, u64), u8) {
+    let q_hi = hi / 10u64
+    let r_hi = hi % 10u64
+    // Combine r_hi (0..9) with upper 32 bits of lo, then lower 32 bits of lo
+    let lo_hi = lo >> 32
+    let lo_lo = lo & 0xFFFF_FFFFu64
+    let mid = (r_hi << 32) | lo_hi
+    let q_mid = mid / 10u64
+    let r_mid = mid % 10u64
+    let bot = (r_mid << 32) | lo_lo
+    let q_bot = bot / 10u64
+    let rem = (bot % 10u64).to_u8()
+    let q_lo = (q_mid << 32) | q_bot
+    ((q_hi, q_lo), rem)
+}
+
+/// Format an unsigned 128-bit `(hi, lo)` as base-10 digits (never empty).
+priv fn pv_u128_to_digits(hi_in: u64, lo_in: u64) -> str {
+    if hi_in == 0u64 && lo_in == 0u64 { return "0" }
+    let hi = hi_in
+    let lo = lo_in
+    let rev: Vec<u8> = Vec.with_capacity(40)
+    while hi != 0u64 || lo != 0u64 {
+        let ((nhi, nlo), rem) = pv_u128_div10(hi, lo)
+        rev.push('0' + rem)
+        hi = nhi
+        lo = nlo
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    out.to_str() ?? "0"
+}
+
+/// Decode 16-byte LE two's-complement signed integer into `(neg, hi, lo)`.
+@overflow(wrap)
+priv fn pv_i128_le_to_mag(b: [u8]) -> (bool, u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..8 {
+        if i < b.len() { lo |= b[i].to_u64() << (i * 8) }
+    }
+    for i in 0..8 {
+        if i + 8 < b.len() { hi |= b[i + 8].to_u64() << (i * 8) }
+    }
+    let neg = (hi & 0x8000_0000_0000_0000u64) != 0u64
+    if !neg {
+        return (false, hi, lo)
+    }
+    let inv_lo = ~lo
+    let inv_hi = ~hi
+    let mag_lo = inv_lo + 1u64
+    let carry: u64 = if mag_lo == 0u64 { 1u64 } else { 0u64 }
+    let mag_hi = inv_hi + carry
+    (true, mag_hi, mag_lo)
+}
+
+/// Decode big-endian two's-complement Parquet DECIMAL bytes (1..16 bytes) into 16-byte LE.
+priv fn pv_be_decimal_to_le16(be: [u8]) -> Vec<u8> {
+    let sign_ext: u8 = if !be.is_empty() && (be[0] & 0x80u8) != 0u8 { 0xFFu8 } else { 0x00u8 }
+    let le: Vec<u8> = Vec.with_capacity(16)
+    let n = be.len()
+    for i in 0..16 {
+        if i < n {
+            le.push(be[n - 1 - i])
+        } else {
+            le.push(sign_ext)
+        }
+    }
+    le
+}
+
+/// Check if unsigned 128-bit magnitude `(hi, lo)` fits within DECIMAL(38) (`< 10^38`).
+/// `10^38 = 0x4B3B_4CA8_5A86_C47A_098A_2240_0000_0000`.
+priv fn pv_u128_exceeds_dec38(hi: u64, lo: u64) -> bool {
+    let lim_hi = 0x4B3B_4CA8_5A86_C47Au64
+    let lim_lo = 0x098A_2240_0000_0000u64
+    if hi > lim_hi { return true }
+    if hi < lim_hi { return false }
+    lo >= lim_lo
+}
+
+/// Format `(neg, digits)` with decimal `scale` (preserves trailing zeros after decimal point per DuckDB DECIMAL).
+priv fn pv_format_decimal_digits(neg: bool, digits: str, scale: u8) -> str {
+    let sc = scale.to_u64()
+    let out = std.bytes.Bytes.with_capacity(digits.len() + sc + 4)
+    if neg && digits != "0" {
+        out.push_byte('-')
+    }
+    if sc == 0 {
+        out.push_str(digits)
+        return out.to_str() ?? "0"
+    }
+    let db: [u8] = digits
+    if db.len() <= sc {
+        out.push_str("0.")
+        for _ in 0..(sc - db.len()) { out.push_byte('0') }
+        out.push_bytes(db)
+    } else {
+        let split = db.len() - sc
+        out.push_bytes(db[0..split])
+        out.push_byte('.')
+        out.push_bytes(db[split..db.len()])
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn pv_format_dec4(scale: u8, unscaled: i32) -> str {
+    let neg = unscaled < 0
+    let mag: u64 = if neg {
+        if unscaled == std.i32.MIN { 2147483648u64 } else { (-unscaled).to_u64() }
+    } else {
+        unscaled.to_u64()
+    }
+    pv_format_decimal_digits(neg, "$mag", scale)
+}
+
+priv fn pv_format_dec8(scale: u8, unscaled: i64) -> str {
+    let neg = unscaled < 0
+    let mag: u64 = if neg {
+        if unscaled == std.i64.MIN { 9223372036854775808u64 } else { (-unscaled).to_u64() }
+    } else {
+        unscaled.to_u64()
+    }
+    pv_format_decimal_digits(neg, "$mag", scale)
+}
+
+priv fn pv_format_dec16(scale: u8, le_bytes: [u8]) -> str {
+    let (neg, hi, lo) = pv_i128_le_to_mag(le_bytes)
+    let digits = pv_u128_to_digits(hi, lo)
+    pv_format_decimal_digits(neg, digits, scale)
+}
+
+/// Format an IEEE-754 `f32` to its cleanest decimal representation (matches DuckDB FLOAT display,
+/// e.g. `-10.11f32` -> `"-10.11"`, `10.11f32` -> `"10.11"`, `0.0` -> `"0.0"`).
+pub fn format_f32_clean(bits: u32) -> str {
+    let f = std.f32.from_bits(bits)
+    let d = f.to_f64()
+    if std.f64.is_nan(d) { return "nan" }
+    if std.f64.is_infinite(d) { return if d < 0.0 { "-inf" } else { "inf" } }
+    if d == 0.0 { return if (bits & 0x8000_0000u32) != 0u32 { "-0.0" } else { "0.0" } }
+    // Try progressively higher decimal rounding precisions (1..7) until round-trip back to f32 matches bits.
+    let neg = d < 0.0
+    let abs_d = if neg { -d } else { d }
+    if abs_d >= 1.0e-4 && abs_d < 1.0e7 {
+        let pow10: f64 = 1.0
+        for dec in 0..8 {
+            let scaled = abs_d * pow10
+            let rounded = (scaled + 0.5).to_i64()
+            let cand_f64 = (rounded.to_f64()) / pow10
+            let signed_f64 = if neg { -cand_f64 } else { cand_f64 }
+            if std.f32.to_bits(signed_f64.to_f32()) == bits {
+                let s = pv_format_decimal_digits(neg, "$rounded", dec.to_u8())
+                if dec == 0 { return "$s.0" }
+                // Trim trailing fractional zeros keeping at least one digit after '.'
+                let sb: [u8] = s
+                let end = sb.len()
+                while end > 2 && sb[end - 1] == '0' && sb[end - 2] != '.' {
+                    end -= 1
+                }
+                let out = std.bytes.Bytes.with_capacity(end)
+                out.push_bytes(sb[0..end])
+                return out.to_str() ?? s
+            }
+            pow10 *= 10.0
+        }
+    }
+    columnar.format_f64_clean(d)
+}
+
+/// Format Parquet Variant `TIME_MICROS` (`0 <= us <= 86_400_000_000`, allowing `24:00:00`).
+priv fn pv_format_time_us(us: i64) -> str {
+    let secs = us / 1_000_000
+    let rem_us = us % 1_000_000
+    let hh = secs / 3600
+    let mm = (secs % 3600) / 60
+    let ss = secs % 60
+    let out = std.bytes.Bytes.with_capacity(20)
+    push_2digits(mut out, hh)
+    out.push_byte(':')
+    push_2digits(mut out, mm)
+    out.push_byte(':')
+    push_2digits(mut out, ss)
+    if rem_us > 0 {
+        let buf: Vec<u8> = Vec.with_capacity(6)
+        let rem = rem_us
+        for _ in 0..6 {
+            buf.push('0' + (rem % 10).to_u8())
+            rem /= 10
+        }
+        let trim_start: u64 = 0
+        while trim_start < buf.len() && buf[trim_start] == '0' { trim_start += 1 }
+        if trim_start < buf.len() {
+            out.push_byte('.')
+            let idx = buf.len()
+            while idx > trim_start {
+                idx -= 1
+                out.push_byte(buf[idx])
+            }
+        }
+    }
+    out.to_str() ?? "00:00:00"
+}
+
+/// Format Parquet Variant timestamp in microseconds (floor-div safe for negative pre-1970 values).
+priv fn pv_format_ts_us(us: i64, is_tz: bool) -> str {
+    let base = columnar.format_timestamp_us(us)
+    if is_tz { "$base+00" } else { base }
+}
+
+/// Format Parquet Variant timestamp in nanoseconds (exact 9 fractional digits, floor-div safe for pre-1970).
+priv fn pv_format_ts_ns(ns: i64, is_tz: bool) -> str {
+    let q = ns / 1_000_000_000i64
+    let r = ns % 1_000_000_000i64
+    let (secs, frac_ns) = if r < 0 { (q - 1, r + 1_000_000_000i64) } else { (q, r) }
+    let base = columnar.format_timestamp_us(secs * 1_000_000i64)
+    let out = std.bytes.Bytes.with_capacity(base.len() + 14)
+    out.push_str(base)
+    if frac_ns > 0 {
+        let buf: Vec<u8> = Vec.with_capacity(9)
+        let rem = frac_ns
+        for _ in 0..9 {
+            buf.push('0' + (rem % 10).to_u8())
+            rem /= 10
+        }
+        let trim_start: u64 = 0
+        while trim_start < buf.len() && buf[trim_start] == '0' { trim_start += 1 }
+        if trim_start < buf.len() {
+            out.push_byte('.')
+            let idx = buf.len()
+            while idx > trim_start {
+                idx -= 1
+                out.push_byte(buf[idx])
+            }
+        }
+    }
+    if is_tz { out.push_str("+00") }
+    out.to_str() ?? base
+}
+
+// ============================================================================
+// Metadata Dictionary Codec (Variant Encoding Spec §Metadata)
+// ============================================================================
+
+/// Decode and strictly validate a Parquet Variant binary `metadata` buffer.
+pub fn decode_variant_metadata(bytes: [u8]) -> VariantMetadata fails { Error } {
+    if bytes.is_empty() {
+        fail .Parquet { message: "IO Error: Corrupted VARIANT 'metadata' buffer, buffer is empty" }
+    }
+    let hdr = bytes[0]
+    let version = hdr & 0x0Fu8
+    if version != 1u8 {
+        fail .Parquet { message: "IO Error: Unsupported VARIANT metadata version $version" }
+    }
+    let sorted_strings = ((hdr >> 4) & 0x01u8) != 0u8
+    let off_sz = ((hdr >> 6) & 0x03u8).to_u64() + 1
+    let dict_size = pv_read_meta_uint_le(bytes, 1, off_sz)?
+    if dict_size > MAX_SAFE_ALLOC {
+        fail .Parquet { message: "IO Error: Corrupted VARIANT 'metadata' buffer, dictionary size $dict_size exceeds limit" }
+    }
+    let offs_start = 1 + off_sz
+    let offs_count = dict_size + 1
+    if offs_count > (bytes.len() - offs_start) / off_sz {
+        fail .Parquet {
+            message: "IO Error: Corrupted VARIANT 'metadata' buffer, read of ${offs_count * off_sz} bytes is out of bounds"
+        }
+    }
+    let data_start = offs_start + offs_count * off_sz
+    let data_avail = bytes.len() - data_start
+
+    let offsets: Vec<u64> = Vec.with_capacity(safe_cap(offs_count))
+    let prev_off: u64 = 0
+    for i in 0..offs_count {
+        let off = pv_read_meta_uint_le(bytes, offs_start + i * off_sz, off_sz)?
+        if i == 0 && off != 0 {
+            fail .Parquet {
+                message: "IO Error: Corrupted VARIANT 'metadata' buffer, first dictionary offset must be 0"
+            }
+        }
+        if i > 0 && off < prev_off {
+            fail .Parquet {
+                message: "IO Error: Corrupted VARIANT 'metadata' buffer, the next dictionary offset is smaller than the last offset"
+            }
+        }
+        if off > data_avail {
+            fail .Parquet {
+                message: "IO Error: Corrupted VARIANT 'metadata' buffer, dictionary offset $off exceeds buffer length $data_avail"
+            }
+        }
+        prev_off = off
+        offsets.push(off)
+    }
+
+    let dict: Vec<str> = Vec.with_capacity(safe_cap(dict_size))
+    for i in 0..dict_size {
+        let s0 = data_start + offsets[i]
+        let s1 = data_start + offsets[i + 1]
+        let slice = bytes[s0..s1]
+        if !pv_is_valid_utf8(slice) {
+            fail .Parquet {
+                message: "IO Error: Corrupted VARIANT 'metadata' buffer, a dictionary key isn't valid UTF8"
+            }
+        }
+        let s = try { std.text.from_utf8_slice(slice)? } catch {
+            _ => fail .Parquet {
+                message: "IO Error: Corrupted VARIANT 'metadata' buffer, a dictionary key isn't valid UTF8"
+            }
+        }
+        if sorted_strings && i > 0 && (pv_cmp_utf8_unsigned(dict[i - 1], s) is .Greater) {
+            fail .Parquet {
+                message: "IO Error: Corrupted VARIANT 'metadata' buffer, sorted_strings set but keys are not sorted"
+            }
+        }
+        dict.push(move s)
+    }
+    VariantMetadata { version, sorted_strings, dict: move dict }
+}
+
+/// Compute exact byte length consumed by a valid Variant metadata buffer at the front of `bytes`.
+pub fn variant_metadata_byte_len(bytes: [u8]) -> u64 fails { Error } {
+    if bytes.is_empty() {
+        fail .Parquet { message: "IO Error: Corrupted VARIANT 'metadata' buffer, buffer is empty" }
+    }
+    let hdr = bytes[0]
+    if (hdr & 0x0Fu8) != 1u8 {
+        fail .Parquet { message: "IO Error: Unsupported VARIANT metadata version ${hdr & 0x0Fu8}" }
+    }
+    let off_sz = ((hdr >> 6) & 0x03u8).to_u64() + 1
+    let dict_size = pv_read_meta_uint_le(bytes, 1, off_sz)?
+    let offs_start = 1 + off_sz
+    let offs_count = dict_size + 1
+    if offs_count > (bytes.len() - offs_start) / off_sz {
+        fail .Parquet { message: "IO Error: Corrupted VARIANT 'metadata' buffer, truncated offsets" }
+    }
+    let data_start = offs_start + offs_count * off_sz
+    let last_off = pv_read_meta_uint_le(bytes, offs_start + dict_size * off_sz, off_sz)?
+    if last_off > bytes.len() - data_start {
+        fail .Parquet { message: "IO Error: Corrupted VARIANT 'metadata' buffer, truncated dictionary strings" }
+    }
+    data_start + last_off
+}
+
+/// Encode a canonical sorted Variant metadata dictionary (version=1, `sorted_strings=true`).
+pub fn encode_variant_metadata(keys_in: [str]) -> Vec<u8> {
+    let uniq_set: Set<str> = Set.new()
+    let keys: Vec<str> = Vec.with_capacity(keys_in.len())
+    for k in keys_in {
+        if uniq_set.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort_by { a, b => pv_cmp_utf8_unsigned(a, b) }
+    let total_str_bytes: u64 = 0
+    for k in keys { total_str_bytes += k.len() }
+    let max_val = std.num.max(keys.len(), total_str_bytes)
+    let off_sz = pv_min_offset_width(max_val)
+    let sorted_flag: u8 = if !keys.is_empty() { 0x10u8 } else { 0x00u8 }
+    let hdr: u8 = 1u8 | sorted_flag | (((off_sz - 1).to_u8()) << 6)
+    let out = std.bytes.Bytes.with_capacity(1 + (keys.len() + 2) * off_sz + total_str_bytes)
+    out.push_byte(hdr)
+    pv_write_uint_le(mut out, keys.len(), off_sz)
+    let cur: u64 = 0
+    pv_write_uint_le(mut out, 0, off_sz)
+    for k in keys {
+        cur += k.len()
+        pv_write_uint_le(mut out, cur, off_sz)
+    }
+    for k in keys {
+        out.push_str(k)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Value Binary Codec (All 21 Primitives + ShortString + Object + Array)
+// ============================================================================
+
+priv fn decode_variant_value_at(
+    val: [u8],
+    meta: VariantMetadata,
+    depth: u32,
+) -> VariantVal fails { Error } {
+    if depth >= VARIANT_MAX_DEPTH {
+        fail .Parquet { message: "Invalid Input Error: VARIANT exceeds maximum recursion depth of 128" }
+    }
+    if val.is_empty() {
+        fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 1 bytes is out of bounds" }
+    }
+    let hdr = val[0]
+    let basic_type = hdr & 0x03u8
+    let vhdr = hdr >> 2
+
+    // Basic type 1: Short string (length 0..63 in vhdr)
+    if basic_type == 1u8 {
+        let slen = vhdr.to_u64()
+        if 1 + slen > val.len() {
+            fail .Parquet {
+                message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $slen bytes is out of bounds"
+            }
+        }
+        let sbytes = val[1..(1 + slen)]
+        if !pv_is_valid_utf8(sbytes) {
+            fail .Parquet { message: "IO Error: Can't decode Variant short-string, string isn't valid UTF8" }
+        }
+        let s = try { std.text.from_utf8_slice(sbytes)? } catch {
+            _ => fail .Parquet { message: "IO Error: Can't decode Variant short-string, string isn't valid UTF8" }
+        }
+        return .String(move s)
+    }
+
+    // Basic type 0: Primitive (0..20)
+    if basic_type == 0u8 {
+        if vhdr == 0u8 { return .Null }
+        if vhdr == 1u8 { return .Bool(true) }
+        if vhdr == 2u8 { return .Bool(false) }
+        if vhdr == 3u8 {
+            if val.len() < 2 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 1 bytes is out of bounds" }
+            }
+            return .Int8(val[1].to_i8())
+        }
+        if vhdr == 4u8 {
+            if val.len() < 3 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 2 bytes is out of bounds" }
+            }
+            let u = val[1].to_u16() | (val[2].to_u16() << 8)
+            return .Int16(u.to_i16())
+        }
+        if vhdr == 5u8 {
+            if val.len() < 5 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 4 bytes is out of bounds" }
+            }
+            return .Int32(read_i32_le(val, 1))
+        }
+        if vhdr == 6u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            return .Int64(read_i64_le(val, 1))
+        }
+        if vhdr == 7u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            return .Double(read_u64_le(val, 1))
+        }
+        if vhdr == 8u8 {
+            if val.len() < 6 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 5 bytes is out of bounds" }
+            }
+            let scale = val[1]
+            if scale > 38u8 {
+                fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, decimal scale $scale exceeds the maximum of 38" }
+            }
+            return .Decimal4 { scale, unscaled: read_i32_le(val, 2) }
+        }
+        if vhdr == 9u8 {
+            if val.len() < 10 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 9 bytes is out of bounds" }
+            }
+            let scale = val[1]
+            if scale > 38u8 {
+                fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, decimal scale $scale exceeds the maximum of 38" }
+            }
+            return .Decimal8 { scale, unscaled: read_i64_le(val, 2) }
+        }
+        if vhdr == 10u8 {
+            if val.len() < 18 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 17 bytes is out of bounds" }
+            }
+            let scale = val[1]
+            if scale > 38u8 {
+                fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, decimal scale $scale exceeds the maximum of 38" }
+            }
+            let le_bs: Vec<u8> = Vec.with_capacity(16)
+            for i in 0..16 { le_bs.push(val[2 + i]) }
+            let (_, hi, lo) = pv_i128_le_to_mag(le_bs.view_of())
+            if pv_u128_exceeds_dec38(hi, lo) {
+                fail .Parquet {
+                    message: "IO Error: Corrupted VARIANT 'value' buffer, DECIMAL16 value exceeds the maximum width of 38"
+                }
+            }
+            return .Decimal16 { scale, le_bytes: move le_bs }
+        }
+        if vhdr == 11u8 {
+            if val.len() < 5 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 4 bytes is out of bounds" }
+            }
+            return .Date(read_i32_le(val, 1))
+        }
+        if vhdr == 12u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            return .TimestampMicrosTz(read_i64_le(val, 1))
+        }
+        if vhdr == 13u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            return .TimestampMicrosNtz(read_i64_le(val, 1))
+        }
+        if vhdr == 14u8 {
+            if val.len() < 5 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 4 bytes is out of bounds" }
+            }
+            return .Float(read_u32_le(val, 1))
+        }
+        if vhdr == 15u8 || vhdr == 16u8 {
+            if val.len() < 5 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 4 bytes is out of bounds" }
+            }
+            let blen = read_u32_le(val, 1).to_u64()
+            if blen > val.len() - 5 {
+                fail .Parquet {
+                    message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $blen bytes is out of bounds"
+                }
+            }
+            let payload = val[5..(5 + blen)]
+            if vhdr == 15u8 {
+                let out_b: Vec<u8> = Vec.with_capacity(safe_cap(blen))
+                for i in 0..blen { out_b.push(payload[i]) }
+                return .Binary(move out_b)
+            }
+            if !pv_is_valid_utf8(payload) {
+                fail .Parquet { message: "IO Error: Can't decode Variant string, string isn't valid UTF8" }
+            }
+            let s = try { std.text.from_utf8_slice(payload)? } catch {
+                _ => fail .Parquet { message: "IO Error: Can't decode Variant string, string isn't valid UTF8" }
+            }
+            return .String(move s)
+        }
+        if vhdr == 17u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            let tv = read_i64_le(val, 1)
+            if tv < 0 || tv > VARIANT_MAX_TIME_US {
+                fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, TIME value ($tv) is out of range" }
+            }
+            return .TimeMicros(tv)
+        }
+        if vhdr == 18u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            return .TimestampNanosTz(read_i64_le(val, 1))
+        }
+        if vhdr == 19u8 {
+            if val.len() < 9 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 8 bytes is out of bounds" }
+            }
+            return .TimestampNanosNtz(read_i64_le(val, 1))
+        }
+        if vhdr == 20u8 {
+            if val.len() < 17 {
+                fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 16 bytes is out of bounds" }
+            }
+            let u: Vec<u8> = Vec.with_capacity(16)
+            for i in 0..16 { u.push(val[1 + i]) }
+            return .Uuid(move u)
+        }
+        fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, unsupported primitive type $vhdr" }
+    }
+
+    // Basic type 2: Object
+    if basic_type == 2u8 {
+        let off_sz = (vhdr & 0x03u8).to_u64() + 1
+        let id_sz = ((vhdr >> 2) & 0x03u8).to_u64() + 1
+        let is_large = ((vhdr >> 4) & 0x01u8) != 0u8
+        let cnt_sz: u64 = if is_large { 4 } else { 1 }
+        let num_elems = pv_read_uint_le(val, 1, cnt_sz)?
+        let ids_start = 1 + cnt_sz
+        if num_elems > MAX_SAFE_ALLOC {
+            fail .Parquet {
+                message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $num_elems bytes is out of bounds"
+            }
+        }
+        let ids_bytes = num_elems * id_sz
+        let offs_count = num_elems + 1
+        let offs_bytes = offs_count * off_sz
+        if ids_start > val.len() || ids_bytes > val.len() - ids_start {
+            fail .Parquet {
+                message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $ids_bytes bytes is out of bounds"
+            }
+        }
+        let offs_start = ids_start + ids_bytes
+        if offs_bytes > val.len() - offs_start {
+            fail .Parquet {
+                message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $offs_bytes bytes is out of bounds"
+            }
+        }
+        let data_start = offs_start + offs_bytes
+        let data_avail = val.len() - data_start
+
+        let fields: Vec<(str, VariantVal)> = Vec.with_capacity(safe_cap(num_elems))
+        for i in 0..num_elems {
+            let fid = pv_read_uint_le(val, ids_start + i * id_sz, id_sz)?
+            if fid >= meta.dict.len() {
+                fail .Parquet {
+                    message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, field_id $fid out of range (${meta.dict.len()})"
+                }
+            }
+            let o0 = pv_read_uint_le(val, offs_start + i * off_sz, off_sz)?
+            let o1 = pv_read_uint_le(val, offs_start + (i + 1) * off_sz, off_sz)?
+            if o0 > data_avail {
+                fail .Parquet {
+                    message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $o0 bytes is out of bounds"
+                }
+            }
+            // Note: Parquet Variant allows values to be stored out of order in the object payload;
+            // when monotonic o1 >= o0 we slice [o0..o1], otherwise [o0..data_avail] since each value is self-delimited.
+            let slice_end = if o1 >= o0 && o1 <= data_avail { o1 } else { data_avail }
+            let fv = decode_variant_value_at(val[(data_start + o0)..(data_start + slice_end)], meta, depth + 1u32)?
+            fields.push((meta.dict[fid].clone(), move fv))
+        }
+        fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+        return .Object(move fields)
+    }
+
+    // Basic type 3: Array
+    let off_sz = (vhdr & 0x03u8).to_u64() + 1
+    let is_large = ((vhdr >> 2) & 0x01u8) != 0u8
+    let cnt_sz: u64 = if is_large { 4 } else { 1 }
+    let num_elems = pv_read_uint_le(val, 1, cnt_sz)?
+    let offs_start = 1 + cnt_sz
+    if num_elems > MAX_SAFE_ALLOC {
+        fail .Parquet {
+            message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $num_elems bytes is out of bounds"
+        }
+    }
+    let offs_count = num_elems + 1
+    let offs_bytes = offs_count * off_sz
+    if offs_start > val.len() || offs_bytes > val.len() - offs_start {
+        fail .Parquet {
+            message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $offs_bytes bytes is out of bounds"
+        }
+    }
+    let data_start = offs_start + offs_bytes
+    let data_avail = val.len() - data_start
+
+    let elems: Vec<VariantVal> = Vec.with_capacity(safe_cap(num_elems))
+    for i in 0..num_elems {
+        let o0 = pv_read_uint_le(val, offs_start + i * off_sz, off_sz)?
+        let o1 = pv_read_uint_le(val, offs_start + (i + 1) * off_sz, off_sz)?
+        if o0 > data_avail || o1 > data_avail || o1 < o0 {
+            fail .Parquet {
+                message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, array offset [$o0..$o1] out of bounds ($data_avail)"
+            }
+        }
+        let ev = decode_variant_value_at(val[(data_start + o0)..(data_start + o1)], meta, depth + 1u32)?
+        elems.push(move ev)
+    }
+    .Array(move elems)
+}
+
+/// Decode a Parquet Variant `value` binary buffer using its parsed `VariantMetadata`.
+pub fn decode_variant_value(val: [u8], meta: VariantMetadata) -> VariantVal fails { Error } {
+    decode_variant_value_at(val, meta, 0u32)?
+}
+
+/// Decode a Parquet Variant `(metadata, value)` binary pair.
+pub fn decode_variant_bytes(meta_bytes: [u8], val_bytes: [u8]) -> VariantVal fails { Error } {
+    let meta = decode_variant_metadata(meta_bytes)?
+    decode_variant_value_at(val_bytes, meta, 0u32)?
+}
+
+/// Decode a concatenated Variant binary blob (`metadata || value`) as used by `variant_bytes_to_variant`.
+pub fn decode_variant_blob(blob: [u8]) -> VariantVal fails { Error } {
+    let mlen = variant_metadata_byte_len(blob)?
+    let meta = decode_variant_metadata(blob[0..mlen])?
+    decode_variant_value_at(blob[mlen..blob.len()], meta, 0u32)?
+}
+
+/// Fast structural validator for a standalone Variant `value` buffer without requiring metadata.
+pub fn validate_variant_value_bytes(val: [u8]) fails { Error } {
+    if val.is_empty() {
+        fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 1 bytes is out of bounds" }
+    }
+    let hdr = val[0]
+    let bt = hdr & 0x03u8
+    let vhdr = hdr >> 2
+    if bt == 1u8 {
+        let slen = vhdr.to_u64()
+        if 1 + slen > val.len() {
+            fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $slen bytes is out of bounds" }
+        }
+        if !pv_is_valid_utf8(val[1..(1 + slen)]) {
+            fail .Parquet { message: "IO Error: Can't decode Variant short-string, string isn't valid UTF8" }
+        }
+        return
+    }
+    if bt == 0u8 {
+        let need: u64 = match vhdr {
+            0u8 | 1u8 | 2u8 => 1
+            3u8 => 2
+            4u8 => 3
+            5u8 | 11u8 | 14u8 => 5
+            8u8 => 6
+            6u8 | 7u8 | 12u8 | 13u8 | 17u8 | 18u8 | 19u8 => 9
+            9u8 => 10
+            20u8 => 17
+            10u8 => 18
+            15u8 | 16u8 => {
+                if val.len() < 5 {
+                    fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 4 bytes is out of bounds" }
+                }
+                let blen = read_u32_le(val, 1).to_u64()
+                if blen > val.len() - 5 {
+                    fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $blen bytes is out of bounds" }
+                }
+                if vhdr == 16u8 && !pv_is_valid_utf8(val[5..(5 + blen)]) {
+                    fail .Parquet { message: "IO Error: Can't decode Variant string, string isn't valid UTF8" }
+                }
+                return
+            }
+            _ => fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, unsupported primitive type $vhdr" }
+        }
+        if val.len() < need {
+            fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of ${need - 1} bytes is out of bounds" }
+        }
+        if (vhdr == 8u8 || vhdr == 9u8 || vhdr == 10u8) && val[1] > 38u8 {
+            fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, decimal scale ${val[1]} exceeds the maximum of 38" }
+        }
+        if vhdr == 10u8 {
+            let (_, hi, lo) = pv_i128_le_to_mag(val[2..18])
+            if pv_u128_exceeds_dec38(hi, lo) {
+                fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, DECIMAL16 value exceeds the maximum width of 38" }
+            }
+        }
+        if vhdr == 17u8 {
+            let tv = read_i64_le(val, 1)
+            if tv < 0 || tv > VARIANT_MAX_TIME_US {
+                fail .Parquet { message: "IO Error: Corrupted VARIANT 'value' buffer, TIME value ($tv) is out of range" }
+            }
+        }
+        return
+    }
+    // Object (2) or Array (3) header/offset bounds check
+    let off_sz = (vhdr & 0x03u8).to_u64() + 1
+    let is_obj = bt == 2u8
+    let id_sz: u64 = if is_obj { ((vhdr >> 2) & 0x03u8).to_u64() + 1 } else { 0 }
+    let is_large = if is_obj { ((vhdr >> 4) & 0x01u8) != 0u8 } else { ((vhdr >> 2) & 0x01u8) != 0u8 }
+    let cnt_sz: u64 = if is_large { 4 } else { 1 }
+    let num_elems = pv_read_uint_le(val, 1, cnt_sz)?
+    if num_elems > MAX_SAFE_ALLOC {
+        fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $num_elems bytes is out of bounds" }
+    }
+    let need_hdr = 1 + cnt_sz + num_elems * id_sz + (num_elems + 1) * off_sz
+    if need_hdr > val.len() {
+        fail .Parquet { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $need_hdr bytes is out of bounds" }
+    }
+}
+
+// ============================================================================
+// Value Binary Encoder
+// ============================================================================
+
+priv fn pv_collect_keys(v: VariantVal, mut keys: Vec<str>, mut seen: Set<str>) {
+    match v {
+        .Object(fields) => {
+            for f in fields {
+                if seen.insert(f.0.clone()) { keys.push(f.0.clone()) }
+                pv_collect_keys(f.1, mut keys, mut seen)
+            }
+        }
+        .Array(elems) => {
+            for e in elems { pv_collect_keys(e, mut keys, mut seen) }
+        }
+        _ => {}
+    }
+}
+
+priv fn pv_encode_val_into(v: VariantVal, key_ids: Map<str, u64>, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0x00u8)
+        .Bool(true) => out.push_byte(0x04u8)
+        .Bool(false) => out.push_byte(0x08u8)
+        .Int8(x) => {
+            out.push_byte(3u8 << 2)
+            out.push_byte(x.to_u8())
+        }
+        .Int16(x) => {
+            out.push_byte(4u8 << 2)
+            out.push_u16_le(x.to_u16())
+        }
+        .Int32(x) => {
+            out.push_byte(5u8 << 2)
+            out.push_u32_le(x.to_u32())
+        }
+        .Int64(x) => {
+            out.push_byte(6u8 << 2)
+            out.push_u64_le(x.to_u64())
+        }
+        .Double(bits) => {
+            out.push_byte(7u8 << 2)
+            out.push_u64_le(bits)
+        }
+        .Decimal4 { scale, unscaled } => {
+            out.push_byte(8u8 << 2)
+            out.push_byte(scale)
+            out.push_u32_le(unscaled.to_u32())
+        }
+        .Decimal8 { scale, unscaled } => {
+            out.push_byte(9u8 << 2)
+            out.push_byte(scale)
+            out.push_u64_le(unscaled.to_u64())
+        }
+        .Decimal16 { scale, le_bytes } => {
+            out.push_byte(10u8 << 2)
+            out.push_byte(scale)
+            for i in 0..16 {
+                out.push_byte(if i < le_bytes.len() { le_bytes[i] } else { 0u8 })
+            }
+        }
+        .Date(days) => {
+            out.push_byte(11u8 << 2)
+            out.push_u32_le(days.to_u32())
+        }
+        .TimestampMicrosTz(us) => {
+            out.push_byte(12u8 << 2)
+            out.push_u64_le(us.to_u64())
+        }
+        .TimestampMicrosNtz(us) => {
+            out.push_byte(13u8 << 2)
+            out.push_u64_le(us.to_u64())
+        }
+        .Float(bits) => {
+            out.push_byte(14u8 << 2)
+            out.push_u32_le(bits)
+        }
+        .Binary(bs) => {
+            out.push_byte(15u8 << 2)
+            out.push_u32_le(bs.len().to_u32())
+            out.push_bytes(bs.view_of())
+        }
+        .String(s) => {
+            let sb: [u8] = s
+            if sb.len() <= 63 {
+                out.push_byte(((sb.len().to_u8()) << 2) | 1u8)
+                out.push_bytes(sb)
+            } else {
+                out.push_byte(16u8 << 2)
+                out.push_u32_le(sb.len().to_u32())
+                out.push_bytes(sb)
+            }
+        }
+        .TimeMicros(us) => {
+            out.push_byte(17u8 << 2)
+            out.push_u64_le(us.to_u64())
+        }
+        .TimestampNanosTz(ns) => {
+            out.push_byte(18u8 << 2)
+            out.push_u64_le(ns.to_u64())
+        }
+        .TimestampNanosNtz(ns) => {
+            out.push_byte(19u8 << 2)
+            out.push_u64_le(ns.to_u64())
+        }
+        .Uuid(bs) => {
+            out.push_byte(20u8 << 2)
+            for i in 0..16 {
+                out.push_byte(if i < bs.len() { bs[i] } else { 0u8 })
+            }
+        }
+        .Array(elems) => {
+            let enc_elems: Vec<Vec<u8>> = Vec.with_capacity(elems.len())
+            let total_data: u64 = 0
+            for e in elems {
+                let eb = std.bytes.Bytes.new()
+                pv_encode_val_into(e, key_ids, mut eb)
+                let ev = std.bytes.Bytes.into_vec(move eb)
+                total_data += ev.len()
+                enc_elems.push(move ev)
+            }
+            let off_sz = pv_min_offset_width(total_data)
+            let is_large = elems.len() > 255
+            let hdr: u8 = 3u8 | (((off_sz - 1).to_u8()) << 2) | (if is_large { 0x10u8 } else { 0u8 })
+            out.push_byte(hdr)
+            pv_write_uint_le(mut out, elems.len(), if is_large { 4 } else { 1 })
+            let cur: u64 = 0
+            pv_write_uint_le(mut out, 0, off_sz)
+            for ev in enc_elems {
+                cur += ev.len()
+                pv_write_uint_le(mut out, cur, off_sz)
+            }
+            for ev in enc_elems { out.push_bytes(ev.view_of()) }
+        }
+        .Object(fields_in) => {
+            let sorted = fields_in.clone()
+            sorted.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+            // Deduplicate keys (last wins) while preserving unsigned UTF-8 sorted order
+            let dedup: Vec<(str, VariantVal)> = Vec.with_capacity(sorted.len())
+            for f in sorted {
+                if !dedup.is_empty() && dedup[dedup.len() - 1].0 == f.0 {
+                    dedup[dedup.len() - 1] = f.clone()
+                } else {
+                    dedup.push(f.clone())
+                }
+            }
+            let fids: Vec<u64> = Vec.with_capacity(dedup.len())
+            let max_fid: u64 = 0
+            let enc_vals: Vec<Vec<u8>> = Vec.with_capacity(dedup.len())
+            let total_data: u64 = 0
+            for f in dedup {
+                let fid = key_ids.lookup(f.0) ?? 0
+                if fid > max_fid { max_fid = fid }
+                fids.push(fid)
+                let fb = std.bytes.Bytes.new()
+                pv_encode_val_into(f.1, key_ids, mut fb)
+                let fv = std.bytes.Bytes.into_vec(move fb)
+                total_data += fv.len()
+                enc_vals.push(move fv)
+            }
+            let off_sz = pv_min_offset_width(total_data)
+            let id_sz = pv_min_offset_width(max_fid)
+            let is_large = dedup.len() > 255
+            let hdr: u8 = 2u8
+                | (((off_sz - 1).to_u8()) << 2)
+                | (((id_sz - 1).to_u8()) << 4)
+                | (if is_large { 0x40u8 } else { 0u8 })
+            out.push_byte(hdr)
+            pv_write_uint_le(mut out, dedup.len(), if is_large { 4 } else { 1 })
+            for fid in fids { pv_write_uint_le(mut out, fid, id_sz) }
+            let cur: u64 = 0
+            pv_write_uint_le(mut out, 0, off_sz)
+            for fv in enc_vals {
+                cur += fv.len()
+                pv_write_uint_le(mut out, cur, off_sz)
+            }
+            for fv in enc_vals { out.push_bytes(fv.view_of()) }
+        }
+    }
+}
+
+/// Encode a `VariantVal` using an existing dictionary key->id map.
+pub fn encode_variant_value(v: VariantVal, key_ids: Map<str, u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pv_encode_val_into(v, key_ids, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a `VariantVal` into a self-contained `(metadata_bytes, value_bytes)` Parquet Variant pair.
+pub fn encode_variant_pair(v: VariantVal) -> (Vec<u8>, Vec<u8>) {
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    pv_collect_keys(v, mut keys, mut seen)
+    keys.sort_by { a, b => pv_cmp_utf8_unsigned(a, b) }
+    let key_ids: Map<str, u64> = Map.new()
+    for i in 0..keys.len() { key_ids.insert(keys[i].clone(), i) }
+    let meta = encode_variant_metadata(keys.view_of())
+    let val = encode_variant_value(v, key_ids)
+    (move meta, move val)
+}
+
+// ============================================================================
+// Formatting VariantVal <-> DuckBlood Column Representation
+// ============================================================================
+
+priv fn pv_push_json_val(v: VariantVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int8(x) => out.push_i64(x.to_i64())
+        .Int16(x) => out.push_i64(x.to_i64())
+        .Int32(x) => out.push_i64(x.to_i64())
+        .Int64(x) => out.push_i64(x)
+        .Float(bits) => {
+            let s = format_f32_clean(bits)
+            if s == "nan" || s == "inf" || s == "-inf" { std.json.push_str(mut out, s) }
+            else { out.push_str(s) }
+        }
+        .Double(bits) => {
+            let d = std.f64.from_bits(bits)
+            if std.f64.is_finite(d) { out.push_str(columnar.format_f64_clean(d)) }
+            else { std.json.push_str(mut out, columnar.format_f64_clean(d)) }
+        }
+        .Decimal4 { scale, unscaled } => out.push_str(pv_format_dec4(scale, unscaled))
+        .Decimal8 { scale, unscaled } => out.push_str(pv_format_dec8(scale, unscaled))
+        .Decimal16 { scale, le_bytes } => out.push_str(pv_format_dec16(scale, le_bytes.view_of()))
+        .Date(days) => std.json.push_str(mut out, columnar.format_date_days(days.to_i64()))
+        .TimestampMicrosTz(us) => std.json.push_str(mut out, pv_format_ts_us(us, true))
+        .TimestampMicrosNtz(us) => std.json.push_str(mut out, pv_format_ts_us(us, false))
+        .TimestampNanosTz(ns) => std.json.push_str(mut out, pv_format_ts_ns(ns, true))
+        .TimestampNanosNtz(ns) => std.json.push_str(mut out, pv_format_ts_ns(ns, false))
+        .TimeMicros(us) => std.json.push_str(mut out, pv_format_time_us(us))
+        .Binary(bs) => std.json.push_str(mut out, columnar.format_blob_display(bs.view_of()))
+        .Uuid(bs) => std.json.push_str(mut out, format_uuid_bytes(bs.view_of()))
+        .String(s) => std.json.push_str(mut out, s)
+        .Array(elems) => {
+            out.push_byte('[')
+            for i in 0..elems.len() {
+                if i > 0 { out.push_byte(',') }
+                pv_push_json_val(elems[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object(fields) => {
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, fields[i].0)
+                out.push_byte(':')
+                pv_push_json_val(fields[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Render a top-level `VariantVal` to DuckBlood's `Varchar` column value (`.None` for Variant NULL).
+pub fn variant_val_to_duck_str(v: VariantVal) -> Option<str> {
+    match v {
+        .Null => .None
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Int8(x) => .Some("$x")
+        .Int16(x) => .Some("$x")
+        .Int32(x) => .Some("$x")
+        .Int64(x) => .Some("$x")
+        .Float(bits) => .Some(format_f32_clean(bits))
+        .Double(bits) => .Some(columnar.format_f64_clean(std.f64.from_bits(bits)))
+        .Decimal4 { scale, unscaled } => .Some(pv_format_dec4(scale, unscaled))
+        .Decimal8 { scale, unscaled } => .Some(pv_format_dec8(scale, unscaled))
+        .Decimal16 { scale, le_bytes } => .Some(pv_format_dec16(scale, le_bytes.view_of()))
+        .Date(days) => .Some(columnar.format_date_days(days.to_i64()))
+        .TimestampMicrosTz(us) => .Some(pv_format_ts_us(us, true))
+        .TimestampMicrosNtz(us) => .Some(pv_format_ts_us(us, false))
+        .TimestampNanosTz(ns) => .Some(pv_format_ts_ns(ns, true))
+        .TimestampNanosNtz(ns) => .Some(pv_format_ts_ns(ns, false))
+        .TimeMicros(us) => .Some(pv_format_time_us(us))
+        .Binary(bs) => .Some(columnar.format_blob_display(bs.view_of()))
+        .Uuid(bs) => .Some(format_uuid_bytes(bs.view_of()))
+        .String(s) => .Some(s.clone())
+        .Array(_) | .Object(_) => {
+            let out = std.bytes.Bytes.new()
+            pv_push_json_val(v, mut out)
+            .Some(out.to_str() ?? "")
+        }
+    }
+}
+
+/// Convert a DuckBlood `Varchar` / JSON Variant string back into a `VariantVal` for Parquet writing.
+pub fn variant_val_from_duck_str(raw: str) -> VariantVal {
+    let t = raw.trim()
+    if t == "null" || t == "NULL" { return .Null }
+    if t == "true" { return .Bool(true) }
+    if t == "false" { return .Bool(false) }
+    if t.starts_with("{") && t.ends_with("}") && json_valid(t) {
+        let entries = json_each_entries(t)
+        let fields: Vec<(str, VariantVal)> = Vec.with_capacity(entries.len())
+        for e in entries {
+            let fv = pv_from_json_token(e.1, e.2)
+            fields.push((e.0.clone(), move fv))
+        }
+        fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+        return .Object(move fields)
+    }
+    if t.starts_with("[") && t.ends_with("]") && json_valid(t) {
+        let items = json_array_elements(t)
+        let elems: Vec<VariantVal> = Vec.with_capacity(items.len())
+        for it in items {
+            let ty = json_type(it, .None) ?? "VARCHAR"
+            elems.push(pv_from_json_token(it, ty))
+        }
+        return .Array(move elems)
+    }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 && json_valid(t) {
+        if json_extract_unquoted(t, "$") is .Some(unq) {
+            return .String(move unq)
+        }
+    }
+    if (try std.num.parse_i64(t)).ok() is .Some(iv) {
+        if iv >= -2147483648i64 && iv <= 2147483647i64 {
+            return .Int32(iv.to_i32())
+        }
+        return .Int64(iv)
+    }
+    if (t.contains(".") || t.contains("e") || t.contains("E")) && (try std.num.parse_f64(t)).ok() is .Some(fv) {
+        return .Double(std.f64.to_bits(fv))
+    }
+    .String(raw.clone())
+}
+
+priv fn pv_from_json_token(raw: str, jtype: str) -> VariantVal {
+    let t = raw.trim()
+    if jtype == "NULL" || t == "null" { return .Null }
+    if jtype == "BOOLEAN" || t == "true" || t == "false" { return .Bool(t == "true") }
+    if jtype == "VARCHAR" {
+        if json_extract_unquoted(t, "$") is .Some(s) { return .String(move s) }
+        return .String(t.clone())
+    }
+    if jtype == "OBJECT" {
+        let entries = json_each_entries(t)
+        let fields: Vec<(str, VariantVal)> = Vec.with_capacity(entries.len())
+        for e in entries { fields.push((e.0.clone(), pv_from_json_token(e.1, e.2))) }
+        fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+        return .Object(move fields)
+    }
+    if jtype == "ARRAY" {
+        let items = json_array_elements(t)
+        let elems: Vec<VariantVal> = Vec.with_capacity(items.len())
+        for it in items {
+            let ty = json_type(it, .None) ?? "VARCHAR"
+            elems.push(pv_from_json_token(it, ty))
+        }
+        return .Array(move elems)
+    }
+    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
+        if (try std.num.parse_i64(t)).ok() is .Some(iv) {
+            if iv >= -2147483648i64 && iv <= 2147483647i64 { return .Int32(iv.to_i32()) }
+            return .Int64(iv)
+        }
+    }
+    if (try std.num.parse_f64(t)).ok() is .Some(fv) {
+        return .Double(std.f64.to_bits(fv))
+    }
+    .String(t.clone())
+}
+
+/// Convert a `columnar.Value` (from a DuckBlood DataChunk) into a `VariantVal`.
+pub fn variant_val_from_columnar(v: columnar.Value) -> VariantVal {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int64(x) => if x >= -2147483648i64 && x <= 2147483647i64 { .Int32(x.to_i32()) } else { .Int64(x) }
+        .Float64(d) => .Double(std.f64.to_bits(d))
+        .Date(d) => .Date(d.to_i32())
+        .Timestamp(us) => .TimestampMicrosNtz(us)
+        .Blob(bs) => .Binary(bs.clone())
+        .Varchar(s) => variant_val_from_duck_str(s)
+    }
+}
+
+// ============================================================================
+// Variant Shredding Reconstruction, Merge, Extract & Pushdown
+// ============================================================================
+
+/// Merge a shredded Variant `(value, typed_value)` pair per VariantShredding.md:
+/// - `(None, None)` -> missing (returns `.None` so object fields can omit it; top-level treats `.None` as `VariantVal.Null`)
+/// - `(Some(vb), None)` -> decoded unshredded Variant
+/// - `(None, Some(tv))` -> shredded typed value
+/// - `(Some(vb), Some(tv))` -> partially shredded Object union (disjoint keys merged & sorted)
+pub fn merge_shredded_variant(
+    meta: VariantMetadata,
+    val_opt: Option<[u8]>,
+    typed_opt: Option<VariantVal>,
+) -> Option<VariantVal> fails { Error } {
+    match val_opt {
+        .None => match typed_opt {
+            .None => .None
+            .Some(tv) => .Some(tv.clone())
+        }
+        .Some(vb) => match typed_opt {
+            .None => .Some(decode_variant_value_at(vb, meta, 0u32)?)
+            .Some(tv) => {
+                let unshred = decode_variant_value_at(vb, meta, 0u32)?
+                match (unshred, tv) {
+                    (.Object(u_fields), .Object(t_fields)) => {
+                        let merged: Vec<(str, VariantVal)> = Vec.with_capacity(u_fields.len() + t_fields.len())
+                        let seen: Set<str> = Set.new()
+                        for tf in t_fields {
+                            let _ = seen.insert(tf.0.clone())
+                            merged.push(tf.clone())
+                        }
+                        for uf in u_fields {
+                            if !seen.contains(uf.0) {
+                                merged.push(uf.clone())
+                            }
+                        }
+                        merged.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+                        .Some(.Object(move merged))
+                    }
+                    (_, other_tv) => .Some(other_tv.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Extract a named field from a decoded `VariantVal.Object` (case-sensitive binary search).
+pub fn variant_extract_field(v: VariantVal, key: str) -> Option<VariantVal> {
+    let .Object(fields) = v else { return .None }
+    let lo: u64 = 0
+    let hi: u64 = fields.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        match pv_cmp_utf8_unsigned(fields[mid].0, key) {
+            .Equal => return .Some(fields[mid].1.clone())
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// Extract a 0-based element from a decoded `VariantVal.Array`.
+pub fn variant_extract_index(v: VariantVal, idx: u64) -> Option<VariantVal> {
+    let .Array(elems) = v else { return .None }
+    if idx < elems.len() { .Some(elems[idx].clone()) } else { .None }
+}

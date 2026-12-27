@@ -2499,6 +2499,23 @@ priv fn sniff_comment_char(data: [u8], options: CsvOptions, base_lm: LexMode) ->
 priv fn sniff_delimiter(data: [u8], base_lm: LexMode, allow_preamble: bool) -> Option<u8> {
     let (d, cols) = probe_delim_best(data, base_lm, allow_preamble)
     if cols >= 2 { return .Some(d) }
+    // Fall back to CleverCSV multi-hypothesis pattern x type sniffer (handles tabs, messy quotes, escaped dialects)
+    let sn_opts = CsvOptions {
+        auto_detect: false
+        has_quote: base_lm.has_quote
+        quote: base_lm.quote
+        has_escape: base_lm.has_escape
+        escape: base_lm.escape
+        comment: base_lm.comment
+        comment_specified: base_lm.comment != 0u8
+        skip: base_lm.skip_lines
+        strict_mode: base_lm.strict_mode
+    }
+    let sn = sniff_csv_bytes(data, sn_opts)
+    if sn.uniform_cols && sn.num_columns >= 2 && sn.delimiter.len() == 1 && sn.skip_rows == base_lm.skip_lines {
+        let db: [u8] = sn.delimiter
+        return .Some(db[0])
+    }
     .None
 }
 
@@ -3886,6 +3903,48 @@ pub fn read_csv_bytes_with_rejects(
 /// `escape_mode`, `column_count_mismatch`, `unescaped_quote`, `unterminated_quote`, `dateformat`,
 /// `timestampformat`, `ignore_errors`, `strict_mode`, `allow_quoted_nulls`, `force_not_null`,
 /// and `file_row_number` into 2048-row `DataChunk`s.
+/// Build a `CsvDfaDialect` from `CsvOptions` (single- or multi-byte delimiter, quote, escape, comment, newline).
+pub fn csv_dfa_dialect_from_options(options: CsvOptions) -> CsvDfaDialect {
+    let (nl_m_raw, _) = encode_nl_mask(options.new_line, options.new_line_list.view_of())
+    let dfa_nl: u8 = if nl_m_raw == 1u8 { CSV_NL_LF }
+        else if nl_m_raw == 4u8 { CSV_NL_CR }
+        else if nl_m_raw == 2u8 { CSV_NL_CRLF }
+        else { CSV_NL_ANY }
+    let d0 = options.delimiter
+    let d1 = 0u8
+    let d2 = 0u8
+    let d3 = 0u8
+    let dlen: u8 = 1u8
+    if !options.delim_str.is_empty() {
+        let db: [u8] = options.delim_str
+        dlen = std.num.min(db.len(), 4).to_u8()
+        if db.len() >= 1 { d0 = db[0] }
+        if db.len() >= 2 { d1 = db[1] }
+        if db.len() >= 3 { d2 = db[2] }
+        if db.len() >= 4 { d3 = db[3] }
+    }
+    let em = csv_to_lower(options.escape_mode.trim())
+    let uq = csv_to_lower(options.unescaped_quote.trim())
+    let utq = csv_to_lower(options.unterminated_quote.trim())
+    CsvDfaDialect {
+        delim0: d0
+        delim1: d1
+        delim2: d2
+        delim3: d3
+        delim_len: dlen
+        has_quote: options.has_quote
+        quote: options.quote
+        has_escape: options.has_escape
+        escape: options.escape
+        comment: options.comment
+        nl_mask: dfa_nl
+        strict_mode: options.strict_mode
+        escape_anywhere: em == "anywhere"
+        ignore_unescaped_quote: uq == "ignore" || uq == "escape" || !options.strict_mode
+        unterminated_as_value: utq == "value" || !options.strict_mode
+    }
+}
+
 pub fn read_csv_bytes(
     data: [u8],
     options: CsvOptions,
