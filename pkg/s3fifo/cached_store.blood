@@ -32,8 +32,10 @@ pub struct CacheCore {
     pub config: CacheConfig
     pub blocks: ShardedBlockCache
     pub meta: std.sync.Mutex<MetaState>
-    pub flights: std.sync.Mutex<InFlightState>
-    pub flight_wake: std.sync.WaitFlag
+    pub head_flights: std.sync.SingleFlight<str, ObjectMeta, Error>
+    pub fill_flights: std.sync.SingleFlight<str, Vec<u8>, Error>
+    pub coalesced_heads: std.sync.Atomic<u64>
+    pub coalesced_fills: std.sync.Atomic<u64>
     pub range_requests: std.sync.Atomic<u64>
     pub coalesced_origin_spans: std.sync.Atomic<u64>
     pub bytes_requested: std.sync.Atomic<u64>
@@ -46,8 +48,10 @@ pub fn CacheCore.new(config: CacheConfig) -> CacheCore {
         config
         blocks: ShardedBlockCache.new(config.max_bytes, config.chunk_size)
         meta: std.sync.Mutex.new(MetaState.new())
-        flights: std.sync.Mutex.new(InFlightState.new())
-        flight_wake: std.sync.WaitFlag.new()
+        head_flights: std.sync.SingleFlight.new<str, ObjectMeta, Error>()
+        fill_flights: std.sync.SingleFlight.new<str, Vec<u8>, Error>()
+        coalesced_heads: std.sync.Atomic.new(0u64)
+        coalesced_fills: std.sync.Atomic.new(0u64)
         range_requests: std.sync.Atomic.new(0u64)
         coalesced_origin_spans: std.sync.Atomic.new(0u64)
         bytes_requested: std.sync.Atomic.new(0u64)
@@ -59,8 +63,8 @@ pub fn CacheCore.new(config: CacheConfig) -> CacheCore {
 pub fn CacheCore.close(move core: CacheCore) {
     ShardedBlockCache.close(move core.blocks)
     let _ = std.sync.Mutex.into_inner(move core.meta)
-    let _ = std.sync.Mutex.into_inner(move core.flights)
-    std.sync.WaitFlag.close(move core.flight_wake)
+    std.sync.SingleFlight.release(move core.head_flights)
+    std.sync.SingleFlight.release(move core.fill_flights)
 }
 
 /// Thread-safe, scan-resistant object cache handle (`Shared<CacheCore>`).
@@ -93,10 +97,8 @@ pub fn ObjectCache.release(move c: ObjectCache) {
 priv fn clear_core(core: CacheCore) {
     core.blocks.clear()
     std.sync.Mutex.with(core.meta, { mut st => st.clear() })
-    std.sync.Mutex.with(core.flights, { mut fl =>
-        fl.coalesced_heads = 0
-        fl.coalesced_fills = 0
-    })
+    core.coalesced_heads.store(0u64, .Relaxed)
+    core.coalesced_fills.store(0u64, .Relaxed)
     core.range_requests.store(0u64, .Relaxed)
     core.coalesced_origin_spans.store(0u64, .Relaxed)
     core.bytes_requested.store(0u64, .Relaxed)
@@ -122,9 +124,6 @@ priv fn core_stats(core: CacheCore) -> CacheStats {
             st.readahead_prefetches,
         )
     })
-    let (ch, cf) = std.sync.Mutex.with(core.flights, { mut fl =>
-        (fl.coalesced_heads, fl.coalesced_fills)
-    })
     CacheStats {
         block: blk
         chunk_size: core.config.chunk_size
@@ -136,8 +135,8 @@ priv fn core_stats(core: CacheCore) -> CacheStats {
         aux_hits: xh
         aux_misses: xm
         readahead_prefetches: ra
-        coalesced_heads: ch
-        coalesced_fills: cf
+        coalesced_heads: core.coalesced_heads.load(.Relaxed)
+        coalesced_fills: core.coalesced_fills.load(.Relaxed)
         range_requests: core.range_requests.load(.Relaxed)
         coalesced_origin_spans: core.coalesced_origin_spans.load(.Relaxed)
         bytes_requested: core.bytes_requested.load(.Relaxed)
@@ -196,45 +195,17 @@ pub fn ObjectCache.put_aux(c: ObjectCache, uri: str, etag: str, aux_tag: str, mo
     c.core.with { core => put_aux_core(core, k, data) }
 }
 
-priv fn claim_flight(core: CacheCore, key: str, is_head: bool) -> FlightClaim {
-    std.sync.Mutex.with(core.flights, { mut fl =>
-        if fl.active.contains(key) {
-            if is_head { fl.coalesced_heads += 1 } else { fl.coalesced_fills += 1 }
-            FlightClaim.Follower
-        } else {
-            fl.active.insert(key.clone(), 1)
-            FlightClaim.Leader
-        }
-    })
-}
-
-priv fn finish_flight(core: CacheCore, key: str) {
-    std.sync.Mutex.with(core.flights, { mut fl =>
-        let _ = fl.active.remove(key)
-    })
-    core.flight_wake.notify_all()
-}
-
-priv fn wait_for_flight(core: CacheCore, key: str) {
-    let tries: u64 = 0
-    while tries < 200 {
-        let still_active = std.sync.Mutex.with(core.flights, { mut fl => fl.active.contains(key) })
-        if !still_active { return }
-        let _ = core.flight_wake.wait_timeout(5_000_000)
-        tries += 1
-    }
-}
-
 priv fn lookup_meta_cached(
     core: CacheCore,
     uri: str,
     now_ns: u64,
+    count_miss: bool,
 ) -> Option<Result<ObjectMeta, Error>> {
     let ttl = core.config.metadata_ttl_ns
     let neg_ttl = core.config.negative_ttl_ns
     std.sync.Mutex.with(core.meta, { mut st =>
         let .Some(entry) = st.metas.get_view(uri) else {
-            st.meta_misses += 1
+            if count_miss { st.meta_misses += 1 }
             return .None
         }
         match entry {
@@ -243,7 +214,7 @@ priv fn lookup_meta_cached(
                     st.meta_hits += 1
                     .Some(.Ok(meta.clone()))
                 } else {
-                    st.meta_misses += 1
+                    if count_miss { st.meta_misses += 1 }
                     .None
                 }
             }
@@ -252,7 +223,7 @@ priv fn lookup_meta_cached(
                     st.negative_hits += 1
                     .Some(.Err(.NotFound { uri: uri.clone() }))
                 } else {
-                    st.meta_misses += 1
+                    if count_miss { st.meta_misses += 1 }
                     .None
                 }
             }
@@ -309,7 +280,7 @@ priv fn head_physical(
     uri: str,
 ) -> ObjectMeta needs { ObjectStore, std.sys.Clock } fails { Error } {
     let now_ns = std.sys.Clock.now()
-    let cached = c.core.with { core => lookup_meta_cached(core, uri, now_ns) }
+    let cached = c.core.with { core => lookup_meta_cached(core, uri, now_ns, true) }
     if move cached is .Some(res) {
         return match move res {
             .Ok(m) => m
@@ -317,34 +288,43 @@ priv fn head_physical(
         }
     }
 
-    let flight_key = "head:$uri"
-    let claim = c.core.with { core => claim_flight(core, flight_key, true) }
-    if claim is .Follower {
-        c.core.with { core => wait_for_flight(core, flight_key) }
-        let after = c.core.with { core => lookup_meta_cached(core, uri, std.sys.Clock.now()) }
-        if move after is .Some(res) {
-            return match move res {
-                .Ok(m) => m
-                .Err(e) => fail e
+    let sf = c.core.with { core => core.head_flights.share() }
+    defer sf.release()
+    let ran = false
+    let fetched = try {
+        sf.run_cloned(uri.clone()) {
+            ran = true
+            let recheck = c.core.with { core => lookup_meta_cached(core, uri, std.sys.Clock.now(), false) }
+            if move recheck is .Some(res) {
+                return res
             }
-        }
-        // Fallback if leader failed transiently.
-        return ObjectStore.head(uri)?
+            let res = try ObjectStore.head(uri)
+            c.core.with { core =>
+                match res {
+                    .Ok(m) => store_meta_positive(core, uri, m.clone(), std.sys.Clock.now())
+                    .Err(.NotFound { .. }) => store_meta_not_found(core, uri, std.sys.Clock.now())
+                    .Err(_) => {}
+                }
+            }
+            res
+        }?
+    } catch {
+        std.tasks.Cancelled {} => .Err(Error.Io { message: "singleflight head cancelled" })
     }
-
-    let fetched = try ObjectStore.head(uri)
-    c.core.with { core =>
-        match fetched {
-            .Ok(m) => store_meta_positive(core, uri, m.clone(), std.sys.Clock.now())
-            .Err(.NotFound { .. }) => store_meta_not_found(core, uri, std.sys.Clock.now())
-            .Err(_) => {}
-        }
-        finish_flight(core, flight_key)
+    if !ran {
+        let _ = c.core.with { core => core.coalesced_heads.fetch_add(1u64, .Relaxed) }
     }
     match move fetched {
         .Ok(m) => m
         .Err(e) => fail e
     }
+}
+
+priv fn slice_vec_range(v: [u8], range: ByteRange) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(range.length)
+    let end = std.num.min(range.offset + range.length, v.len())
+    for i in range.offset..end { out.push(v[i]) }
+    out
 }
 
 /// Read an aligned byte range from a physical (non-archive-member) object using the S3-FIFO cache,
@@ -373,51 +353,53 @@ priv fn read_physical_range(
         let hit = c.core.with { core => core.blocks.get(whole_key) }
         if hit is .Some(whole_bytes) {
             let _ = c.core.with { core => core.bytes_from_cache.fetch_add(clamped.length, .Relaxed) }
-            let out: Vec<u8> = Vec.with_capacity(clamped.length)
-            let v = whole_bytes.view_of()
-            let end = clamped.offset + clamped.length
-            for i in clamped.offset..end { out.push(v[i]) }
-            return out
+            return slice_vec_range(whole_bytes.view_of(), clamped)
         }
 
-        // Singleflight fill of small whole file.
+        // Singleflight fill of small whole file (zero-copy sharing across concurrent followers).
         let fk = "whole:${meta.uri}:${meta.etag}"
-        let claim = c.core.with { core => claim_flight(core, fk, false) }
-        if claim is .Follower {
-            c.core.with { core => wait_for_flight(core, fk) }
-            let after = c.core.with { core => core.blocks.get(whole_key) }
-            if after is .Some(whole_bytes) {
-                let _ = c.core.with { core => core.bytes_from_cache.fetch_add(clamped.length, .Relaxed) }
-                let out: Vec<u8> = Vec.with_capacity(clamped.length)
-                let v = whole_bytes.view_of()
-                let end = clamped.offset + clamped.length
-                for i in clamped.offset..end { out.push(v[i]) }
+        let sf = c.core.with { core => core.fill_flights.share() }
+        defer sf.release()
+        let ran = false
+        let fetched = try {
+            sf.run_shared(move fk) {
+                ran = true
+                let res = try ObjectStore.read_range(
+                    meta.uri,
+                    ByteRange { offset: 0, length: meta.size },
+                )
+                if res is .Ok(raw) {
+                    c.core.with { core =>
+                        let _ = core.coalesced_origin_spans.fetch_add(1u64, .Relaxed)
+                        let _ = core.bytes_from_origin.fetch_add(raw.len(), .Relaxed)
+                        core.blocks.put(whole_key, raw.clone())
+                    }
+                }
+                res
+            }?
+        } catch {
+            std.tasks.Cancelled {} => .Err(std.sync.Shared.new(Error.Io { message: "singleflight fill cancelled" }))
+        }
+        if !ran {
+            let _ = c.core.with { core =>
+                let _ = core.coalesced_fills.fetch_add(1u64, .Relaxed)
+                if fetched is .Ok(_) {
+                    let _ = core.bytes_from_cache.fetch_add(clamped.length, .Relaxed)
+                }
+            }
+        }
+        match move fetched {
+            .Ok(shared_raw) => {
+                let out = shared_raw.with { whole_bytes => slice_vec_range(whole_bytes.view_of(), clamped) }
+                shared_raw.release()
                 return out
             }
-        }
-        let fetched = try ObjectStore.read_range(
-            meta.uri,
-            ByteRange { offset: 0, length: meta.size },
-        )
-        if claim is .Leader {
-            c.core.with { core =>
-                if fetched is .Ok(raw) {
-                    let _ = core.coalesced_origin_spans.fetch_add(1u64, .Relaxed)
-                    let _ = core.bytes_from_origin.fetch_add(raw.len(), .Relaxed)
-                    core.blocks.put(whole_key, raw.clone())
-                }
-                finish_flight(core, fk)
+            .Err(shared_err) => {
+                let err = shared_err.with { e => e.clone() }
+                shared_err.release()
+                fail err
             }
         }
-        let whole_bytes = match move fetched {
-            .Ok(b) => b
-            .Err(e) => fail e
-        }
-        let out: Vec<u8> = Vec.with_capacity(clamped.length)
-        let v = whole_bytes.view_of()
-        let end = clamped.offset + clamped.length
-        for i in clamped.offset..end { out.push(v[i]) }
-        return out
     }
 
     // Fast path 2: Aligned range-chunk blocks in S3-FIFO with coalesced multi-block fills.
@@ -516,41 +498,44 @@ priv fn fetch_and_populate_spans(
     if spans.is_empty() { return }
     let step = std.num.max(chunk_size, 4096)
 
-    // Single-span fast path avoids task spawn overhead.
+    // Single-span fast path avoids task spawn overhead and coalesces concurrent identical fills.
     if spans.len() == 1 {
         let sp = spans[0]
         let fk = "span:${meta.uri}:${meta.etag}:${sp.first_block}-${sp.last_block}"
-        let claim = c.core.with { core => claim_flight(core, fk, false) }
-        if claim is .Follower {
-            c.core.with { core => wait_for_flight(core, fk) }
-            let all_present = true
-            for b in sp.first_block..=sp.last_block {
-                let bk = BlockKey { uri_hash, etag_hash, block_idx: b.to_i64() }
-                let hit = c.core.with { core => core.blocks.get(bk) }
-                if move hit is .Some(bytes) {
-                    fetched_map.insert(b, move bytes)
-                } else {
-                    all_present = false
+        let sf = c.core.with { core => core.fill_flights.share() }
+        defer sf.release()
+        let ran = false
+        let raw_res = try {
+            sf.run_shared(move fk) {
+                ran = true
+                let res = try ObjectStore.read_range(meta.uri, sp.byte_range)
+                if res is .Ok(raw) {
+                    c.core.with { core =>
+                        let _ = core.coalesced_origin_spans.fetch_add(1u64, .Relaxed)
+                        let _ = core.bytes_from_origin.fetch_add(raw.len(), .Relaxed)
+                    }
+                    populate_span_blocks_cache(c, sp, raw.view_of(), step, uri_hash, etag_hash)
                 }
+                res
+            }?
+        } catch {
+            std.tasks.Cancelled {} => .Err(std.sync.Shared.new(Error.Io { message: "singleflight span fill cancelled" }))
+        }
+        if !ran {
+            let _ = c.core.with { core => core.coalesced_fills.fetch_add(1u64, .Relaxed) }
+        }
+        match move raw_res {
+            .Ok(shared_raw) => {
+                shared_raw.with { raw => split_span_into_map(sp, raw.view_of(), step, mut fetched_map) }
+                shared_raw.release()
+                return
             }
-            if all_present { return }
-        }
-        let raw_res = try ObjectStore.read_range(meta.uri, sp.byte_range)
-        if claim is .Leader {
-            c.core.with { core =>
-                if raw_res is .Ok(raw) {
-                    let _ = core.coalesced_origin_spans.fetch_add(1u64, .Relaxed)
-                    let _ = core.bytes_from_origin.fetch_add(raw.len(), .Relaxed)
-                }
-                finish_flight(core, fk)
+            .Err(shared_err) => {
+                let err = shared_err.with { e => e.clone() }
+                shared_err.release()
+                fail err
             }
         }
-        let raw = match move raw_res {
-            .Ok(b) => b
-            .Err(e) => fail e
-        }
-        split_span_into_blocks(c, sp, raw.view_of(), step, uri_hash, etag_hash, mut fetched_map)
-        return
     }
 
     // Parallel bounded pull window for multi-span fetches (e.g. multi-column Parquet row groups).
@@ -567,32 +552,54 @@ priv fn fetch_and_populate_spans(
             let _ = core.coalesced_origin_spans.fetch_add(1u64, .Relaxed)
             let _ = core.bytes_from_origin.fetch_add(raw.len(), .Relaxed)
         }
-        split_span_into_blocks(c, sp, raw.view_of(), step, uri_hash, etag_hash, mut fetched_map)
+        populate_span_blocks_cache(c, sp, raw.view_of(), step, uri_hash, etag_hash)
+        split_span_into_map(sp, raw.view_of(), step, mut fetched_map)
     }
 }
 
-priv fn split_span_into_blocks(
+priv fn span_block_bounds(base_off: u64, raw_len: u64, b: u64, step: u64) -> Option<(u64, u64)> {
+    let b_start = b * step
+    if b_start < base_off { return .None }
+    let rel_start = b_start - base_off
+    if rel_start >= raw_len { return .None }
+    .Some((rel_start, std.num.min(rel_start + step, raw_len)))
+}
+
+priv fn populate_span_blocks_cache(
     c: ObjectCache,
     sp: FetchSpan,
     raw: [u8],
     step: u64,
     uri_hash: u64,
     etag_hash: u64,
+) {
+    let base_off = sp.byte_range.offset
+    for b in sp.first_block..=sp.last_block {
+        let .Some((rel_start, rel_end)) = span_block_bounds(base_off, raw.len(), b, step) else {
+            continue
+        }
+        let bk = BlockKey { uri_hash, etag_hash, block_idx: b.to_i64() }
+        c.core.with { core =>
+            let bvec: Vec<u8> = Vec.with_capacity(rel_end - rel_start)
+            for j in rel_start..rel_end { bvec.push(raw[j]) }
+            core.blocks.put(bk, move bvec)
+        }
+    }
+}
+
+priv fn split_span_into_map(
+    sp: FetchSpan,
+    raw: [u8],
+    step: u64,
     mut fetched_map: Map<u64, Vec<u8>>,
 ) {
     let base_off = sp.byte_range.offset
     for b in sp.first_block..=sp.last_block {
-        let b_start = b * step
-        if b_start < base_off { continue }
-        let rel_start = b_start - base_off
-        if rel_start >= raw.len() { break }
-        let rel_end = std.num.min(rel_start + step, raw.len())
-        let bvec: Vec<u8> = Vec.with_capacity(rel_end - rel_start)
-        for j in rel_start..rel_end {
-            bvec.push(raw[j])
+        let .Some((rel_start, rel_end)) = span_block_bounds(base_off, raw.len(), b, step) else {
+            continue
         }
-        let bk = BlockKey { uri_hash, etag_hash, block_idx: b.to_i64() }
-        c.core.with { core => core.blocks.put(bk, bvec.clone()) }
+        let bvec: Vec<u8> = Vec.with_capacity(rel_end - rel_start)
+        for j in rel_start..rel_end { bvec.push(raw[j]) }
         fetched_map.insert(b, move bvec)
     }
 }
@@ -663,51 +670,9 @@ priv fn build_tar_index_ranged(
     c: ObjectCache,
     meta: ObjectMeta,
 ) -> ArchiveIndex needs { ObjectStore, std.tasks.Tasks } fails { Error } {
-    let members: Vec<ArchiveMember> = []
-    let by_path: Map<str, u64> = Map.new()
-    let pending_long_path: Option<str> = .None
-    let off: u64 = 0
-    while off + 512 <= meta.size {
-        let hdr = read_physical_range(c, meta, ByteRange { offset: off, length: 512 })?
-        let .Some((member, tflag, next_off)) = parse_tar_header_ext(hdr.view_of(), off) else {
-            break
-        }
-        if tflag == 'x' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
-            let pax = read_physical_range(
-                c,
-                meta,
-                ByteRange { offset: member.data_offset, length: member.uncomp_size },
-            )?
-            pending_long_path = parse_pax_path(pax.view_of())
-        } else if tflag == 'L' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
-            let lname = read_physical_range(
-                c,
-                meta,
-                ByteRange { offset: member.data_offset, length: member.uncomp_size },
-            )?
-            let p = parse_gnu_longname(lname.view_of())
-            if !p.is_empty() { pending_long_path = .Some(p) }
-        } else {
-            if pending_long_path is .Some(lp) && (tflag == 0u8 || tflag == '0') {
-                member.path = lp.clone()
-                pending_long_path = .None
-            }
-            if !member.path.is_empty() {
-                let idx = members.len()
-                by_path.insert(member.path.clone(), idx)
-                members.push(move member)
-            }
-        }
-        if next_off <= off { break }
-        off = next_off
-    }
-    ArchiveIndex {
-        kind: .Tar
-        archive_size: meta.size
-        archive_etag: meta.etag.clone()
-        members
-        by_path
-    }
+    index_tar_ranged(meta.size, meta.size, meta.etag, .Tar) { off, len =>
+        try read_physical_range(c, meta, ByteRange { offset: off, length: len })
+    }?
 }
 
 priv fn read_seekable_zstd_range(
@@ -785,43 +750,9 @@ priv fn build_tar_zst_index_ranged(
     if parsed_res is .Err(_) {
         // Streaming fallback for standard non-seekable `.tar.zst` archives (no 0x8F92EAB1 seek table).
         let decomp = load_nonseekable_tar_zst_bytes(c, meta)?
-        let dv = decomp.view_of()
-        let members: Vec<ArchiveMember> = []
-        let by_path: Map<str, u64> = Map.new()
-        let pending_long_path: Option<str> = .None
-        let off: u64 = 0
-        while off + 512 <= dv.len() {
-            let .Some((member, tflag, next_off)) = parse_tar_header_ext(dv[off..(off + 512)], off) else {
-                break
-            }
-            if tflag == 'x' && member.data_offset + member.uncomp_size <= dv.len() {
-                pending_long_path = parse_pax_path(dv[member.data_offset..(member.data_offset + member.uncomp_size)])
-            } else if tflag == 'L' && member.data_offset + member.uncomp_size <= dv.len() {
-                let p = parse_gnu_longname(dv[member.data_offset..(member.data_offset + member.uncomp_size)])
-                if !p.is_empty() { pending_long_path = .Some(p) }
-            } else {
-                if pending_long_path is .Some(lp) && (tflag == 0u8 || tflag == '0') {
-                    member.path = lp.clone()
-                    pending_long_path = .None
-                }
-                if !member.path.is_empty() {
-                    let idx = members.len()
-                    by_path.insert(member.path.clone(), idx)
-                    members.push(move member)
-                }
-            }
-            if next_off <= off { break }
-            off = next_off
-        }
-        return ArchiveIndex {
-            kind: .TarZst
-            archive_size: meta.size
-            archive_etag: meta.etag.clone()
-            members
-            by_path
-            seek_frames: []
-            seek_total_decomp: dv.len()
-        }
+        let idx = parse_tar_index(meta.size, meta.etag, .TarZst, decomp.view_of())?
+        idx.seek_total_decomp = decomp.len()
+        return idx
     }
     let parsed = match move parsed_res {
         .Ok(p) => p
@@ -845,45 +776,12 @@ priv fn build_tar_zst_index_ranged(
         }
     }
 
-    let members: Vec<ArchiveMember> = []
-    let by_path: Map<str, u64> = Map.new()
-    let pending_long_path: Option<str> = .None
-    let off: u64 = 0
-    while off + 512 <= total_decomp {
-        let hdr = read_seekable_zstd_range(c, meta, frames.view_of(), off, 512)?
-        let .Some((member, tflag, next_off)) = parse_tar_header_ext(hdr.view_of(), off) else {
-            break
-        }
-        if tflag == 'x' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
-            let pax = read_seekable_zstd_range(c, meta, frames.view_of(), member.data_offset, member.uncomp_size)?
-            pending_long_path = parse_pax_path(pax.view_of())
-        } else if tflag == 'L' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
-            let lname = read_seekable_zstd_range(c, meta, frames.view_of(), member.data_offset, member.uncomp_size)?
-            let p = parse_gnu_longname(lname.view_of())
-            if !p.is_empty() { pending_long_path = .Some(p) }
-        } else {
-            if pending_long_path is .Some(lp) && (tflag == 0u8 || tflag == '0') {
-                member.path = lp.clone()
-                pending_long_path = .None
-            }
-            if !member.path.is_empty() {
-                let idx = members.len()
-                by_path.insert(member.path.clone(), idx)
-                members.push(move member)
-            }
-        }
-        if next_off <= off { break }
-        off = next_off
-    }
-    ArchiveIndex {
-        kind: .TarZst
-        archive_size: meta.size
-        archive_etag: meta.etag.clone()
-        members
-        by_path
-        seek_frames: move frames
-        seek_total_decomp: total_decomp
-    }
+    let idx = index_tar_ranged(total_decomp, meta.size, meta.etag, .TarZst) { off, len =>
+        try read_seekable_zstd_range(c, meta, frames.view_of(), off, len)
+    }?
+    idx.seek_frames = move frames
+    idx.seek_total_decomp = total_decomp
+    idx
 }
 
 /// Resolve metadata for any URI (regular object OR archive virtual folder member).

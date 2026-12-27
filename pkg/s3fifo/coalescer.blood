@@ -197,22 +197,3 @@ pub fn MetaState.clear(mut st: MetaState) {
     st.aux_misses = 0
     st.readahead_prefetches = 0
 }
-
-/// In-flight singleflight deduplication state.
-/// Coalesces concurrent `HEAD` requests and identical range-block fills across worker threads.
-pub struct InFlightState {
-    pub active: Map<str, u64> = Map.new()
-    pub coalesced_heads: u64 = 0
-    pub coalesced_fills: u64 = 0
-}
-
-pub fn InFlightState.new() -> InFlightState {
-    InFlightState {}
-}
-
-/// Outcome of trying to claim a singleflight key.
-@derive(Copy, Eq, Show)
-pub enum FlightClaim {
-    Leader
-    Follower
-}

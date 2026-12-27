@@ -1,14 +1,14 @@
 # blood-s3fifo (`s3fifo`)
 
-Pure-[Blood](https://github.com/anomalyco/blood) (`caps: [.Clock, .Scheduler]`, zero runtime dependencies, zero FFI) **16-shard S3-FIFO** scan-resistant block cache, aligned range coalescer, singleflight deduplicator, and capability-typed `ObjectStore` VFS abstraction.
+Pure-[Blood](https://github.com/anomalyco/blood) (`caps: [.Clock, .Scheduler]`, zero FFI) **16-shard S3-FIFO** scan-resistant block cache, aligned range coalescer, singleflight deduplicator, and capability-typed `ObjectStore` VFS abstraction.
 
 ## Features
 
 - **16-shard cache-line-padded S3-FIFO (`ShardedBlockCache` / `S3FifoShard`)** — Small (10% FIFO) + Main (90% FIFO with 2-bit saturating frequency counters) + bounded Ghost ring buffer using intrusive `Vec<Slot>` indexing (O(1) operations, zero pointer chasing, zero RC). Retains **100% of a hot working set vs. 0% for LRU** under 4x-capacity one-hit sequential scan pollution, with immutable `(uri_hash, etag_hash, block_idx)` block keys that eliminate stale reads without cross-worker invalidation.
 - **Aligned range coalescer & adaptive readahead** — aligns arbitrary byte ranges to fixed chunks, merges adjacent/near-adjacent missing blocks (within `coalesce_gap_bytes`, capped at `max_coalesced_fetch`) into minimal Range GETs, runs multi-span batch reads in parallel via `std.tasks.par_map`, and ramps sequential readahead automatically.
-- **Singleflight deduplication** — coalesces concurrent `HEAD` calls, whole-file fills, and range-span fills across worker threads via `std.sync.WaitFlag`.
+- **Singleflight deduplication** — coalesces concurrent `HEAD` calls, whole-file fills, and range-span fills across worker threads via `std.sync.SingleFlight` with zero-copy `Shared` fan-out.
 - **TTL metadata, negative tombstones & auxiliary cache** — caches positive `HEAD` metadata (`metadata_ttl_ns`), negative `NotFound` tombstones (`negative_ttl_ns`), and immutable auxiliary artifacts (such as Parquet footers or decoded dictionaries) keyed by `(uri, etag, aux_tag)`.
-- **Zero-extraction Archive Virtual Folders** — resolves `.zip` (Store cut-through, Deflate, Zstd method 93 + IEEE CRC32), `.tar` (USTAR, POSIX PAX `'x'`, GNU LongName `'L'`), and `.tar.zst`/`.tzst` (Seekable Zstd `0x8F92EAB1` frame-level random access with streaming fallback) directly over ranged reads without downloading whole archives.
+- **Zero-extraction Archive Virtual Folders** — resolves `.zip` (Store cut-through, Deflate, Zstd method 93 + IEEE CRC32; Store/Deflate builder via upstream `pkg/zip`), `.tar` (USTAR, POSIX PAX `'x'`/`'g'`, GNU LongName `'L'` via upstream `pkg/tar`), and `.tar.zst`/`.tzst` (Seekable Zstd `0x8F92EAB1` frame-level random access with streaming fallback) directly over ranged reads without downloading whole archives.
 - **Capability-typed `ObjectStore` VFS** — `pub shareable service ObjectStore` plus a deterministic in-memory `ObjectStore.Memory` layer (`MemoryStoreHandle`) with monotonic versioned ETags and exact origin I/O metrics for testing and benchmarks.
 - **Exhaustive `verify.Model<S, A>` formal & PBT proof** — verified with Blood's `verify` package via exhaustive BFS state-space exploration (`Spec.explore`), full transition-graph conformance against `S3FifoShard` (`Spec.conform`), stateful simulation with `ReachTracker` invariants (including strict ghost-ring ↔ `ghost_set` bijection across ring wraparound), full `ObjectCache` stateful read/write/delete soundness, and randomized scan-pollution resistance checks.
 
@@ -89,7 +89,7 @@ if cache.get(key) is .Some(hit) {
 | **S3-FIFO Core** | `S3FifoShard`, `ShardedBlockCache`, `LruBlockCache`, `BlockKey`, `PutOutcome`, `BlockCacheStats`, `BLOCK_SHARDS`, `WHOLE_FILE_BLOCK`, `hash_str64` |
 | **Object Cache** | `ObjectCache`, `CacheConfig`, `CacheStats`, `CacheCore`, `FetchSpan`, `aligned_blocks_for_range`, `block_byte_range`, `coalesce_missing_blocks`, `clip_block_bytes` |
 | **ObjectStore VFS** | `ObjectStore` (`shareable service`), `ObjectStore.Memory`, `MemoryStoreHandle`, `MemoryStoreState`, `ByteRange`, `ObjectMeta`, `ObjectEntry`, `OriginMetrics`, `RecordedOp`, `Error` |
-| **URI & Archives** | `Uri`, `Scheme`, `ArchiveKind`, `S3UrlConfig`, `ArchiveIndex`, `ArchiveMember`, `SeekFrame`, `ArchiveInput`, `build_zip_archive`, `build_tar_archive`, `build_seekable_zstd`, `parse_zip_index_from_tail`, `parse_seekable_zstd_table`, `parse_tar_header_ext` |
+| **URI & Archives** | `Uri`, `Scheme`, `ArchiveKind`, `S3UrlConfig`, `ArchiveIndex`, `ArchiveMember`, `SeekFrame`, `ArchiveInput`, `build_zip_archive`, `build_tar_archive`, `build_seekable_zstd`, `parse_zip_index_from_tail`, `parse_seekable_zstd_table`, `parse_tar_index`, `index_tar_ranged` |
 
 ## Development
 

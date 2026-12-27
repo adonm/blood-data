@@ -63,21 +63,6 @@ priv fn strip_leading_slash(s: str) -> str {
     }
 }
 
-priv fn read_u16_le(b: [u8], at: u64) -> u16 {
-    b[at].to_u16() | (b[at + 1].to_u16() << 8)
-}
-
-priv fn read_u32_le(b: [u8], at: u64) -> u32 {
-    b[at].to_u32()
-        | (b[at + 1].to_u32() << 8)
-        | (b[at + 2].to_u32() << 16)
-        | (b[at + 3].to_u32() << 24)
-}
-
-priv fn read_u64_le(b: [u8], at: u64) -> u64 {
-    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
-}
-
 /// Parse a ZIP32/ZIP64 Central Directory from tail bytes (and fetch CD bytes if CD starts before tail).
 pub fn parse_zip_index_from_tail(
     archive_size: u64,
@@ -94,8 +79,8 @@ pub fn parse_zip_index_from_tail(
     loop (back: u64 = 0) {
         if back > max_back { break }
         let pos = tail.len() - 22 - back
-        if read_u32_le(tail, pos) == 0x06054b50u32 {
-            let comment_len = read_u16_le(tail, pos + 20).to_u64()
+        if std.bytes.load_u32_le(tail, pos) == 0x06054b50u32 {
+            let comment_len = std.bytes.load_u16_le(tail, pos + 20).to_u64()
             if pos + 22 + comment_len == tail.len() {
                 eocd_rel = pos
                 break
@@ -107,17 +92,17 @@ pub fn parse_zip_index_from_tail(
         fail .Archive { message: "ZIP EOCD signature not found" }
     }
 
-    let cd_size: u64 = read_u32_le(tail, eocd_rel + 12).to_u64()
-    let cd_offset: u64 = read_u32_le(tail, eocd_rel + 16).to_u64()
+    let cd_size: u64 = std.bytes.load_u32_le(tail, eocd_rel + 12).to_u64()
+    let cd_offset: u64 = std.bytes.load_u32_le(tail, eocd_rel + 16).to_u64()
 
     // Check for ZIP64 EOCD Locator (20 bytes immediately preceding EOCD).
-    if eocd_rel >= 20 && read_u32_le(tail, eocd_rel - 20) == 0x07064b50u32 {
-        let z64_eocd_off = read_u64_le(tail, eocd_rel - 12)
+    if eocd_rel >= 20 && std.bytes.load_u32_le(tail, eocd_rel - 20) == 0x07064b50u32 {
+        let z64_eocd_off = std.bytes.load_u64_le(tail, eocd_rel - 12)
         if z64_eocd_off >= tail_offset && z64_eocd_off - tail_offset + 56 <= tail.len() {
             let rel = z64_eocd_off - tail_offset
-            if read_u32_le(tail, rel) == 0x06064b50u32 {
-                cd_size = read_u64_le(tail, rel + 40)
-                cd_offset = read_u64_le(tail, rel + 48)
+            if std.bytes.load_u32_le(tail, rel) == 0x06064b50u32 {
+                cd_size = std.bytes.load_u64_le(tail, rel + 40)
+                cd_offset = std.bytes.load_u64_le(tail, rel + 48)
             }
         }
     }
@@ -144,17 +129,17 @@ pub fn parse_zip_central_directory(
     let by_path: Map<str, u64> = Map.new()
     let pos: u64 = 0
     while pos + 46 <= cd.len() {
-        if read_u32_le(cd, pos) != 0x02014b50u32 {
+        if std.bytes.load_u32_le(cd, pos) != 0x02014b50u32 {
             break
         }
-        let method = read_u16_le(cd, pos + 10)
-        let crc32 = read_u32_le(cd, pos + 16)
-        let comp32 = read_u32_le(cd, pos + 20)
-        let uncomp32 = read_u32_le(cd, pos + 24)
-        let name_len = read_u16_le(cd, pos + 28).to_u64()
-        let extra_len = read_u16_le(cd, pos + 30).to_u64()
-        let comment_len = read_u16_le(cd, pos + 32).to_u64()
-        let lho32 = read_u32_le(cd, pos + 42)
+        let method = std.bytes.load_u16_le(cd, pos + 10)
+        let crc32 = std.bytes.load_u32_le(cd, pos + 16)
+        let comp32 = std.bytes.load_u32_le(cd, pos + 20)
+        let uncomp32 = std.bytes.load_u32_le(cd, pos + 24)
+        let name_len = std.bytes.load_u16_le(cd, pos + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(cd, pos + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(cd, pos + 32).to_u64()
+        let lho32 = std.bytes.load_u32_le(cd, pos + 42)
         let rec_end = pos + 46 + name_len + extra_len + comment_len
         if rec_end > cd.len() {
             fail .Archive { message: "truncated ZIP central directory record" }
@@ -171,21 +156,21 @@ pub fn parse_zip_central_directory(
             let extra = cd[(pos + 46 + name_len)..(pos + 46 + name_len + extra_len)]
             let ep: u64 = 0
             while ep + 4 <= extra.len() {
-                let tag = read_u16_le(extra, ep)
-                let sz = read_u16_le(extra, ep + 2).to_u64()
+                let tag = std.bytes.load_u16_le(extra, ep)
+                let sz = std.bytes.load_u16_le(extra, ep + 2).to_u64()
                 if ep + 4 + sz > extra.len() { break }
                 if tag == 0x0001u16 {
                     let fp = ep + 4
                     if uncomp32 == 0xFFFFFFFFu32 && fp + 8 <= ep + 4 + sz {
-                        uncomp_size = read_u64_le(extra, fp)
+                        uncomp_size = std.bytes.load_u64_le(extra, fp)
                         fp += 8
                     }
                     if comp32 == 0xFFFFFFFFu32 && fp + 8 <= ep + 4 + sz {
-                        comp_size = read_u64_le(extra, fp)
+                        comp_size = std.bytes.load_u64_le(extra, fp)
                         fp += 8
                     }
                     if lho32 == 0xFFFFFFFFu32 && fp + 8 <= ep + 4 + sz {
-                        local_header_offset = read_u64_le(extra, fp)
+                        local_header_offset = std.bytes.load_u64_le(extra, fp)
                     }
                 }
                 ep += 4 + sz
@@ -219,11 +204,11 @@ pub fn parse_zip_central_directory(
 
 /// Resolve the exact byte offset where a ZIP member's payload starts from its 30-byte local header.
 pub fn zip_local_data_offset(local_header_offset: u64, hdr: [u8]) -> u64 fails { Error } {
-    if hdr.len() < 30 || read_u32_le(hdr, 0) != 0x04034b50u32 {
+    if hdr.len() < 30 || std.bytes.load_u32_le(hdr, 0) != 0x04034b50u32 {
         fail .Archive { message: "invalid ZIP local file header" }
     }
-    let name_len = read_u16_le(hdr, 26).to_u64()
-    let extra_len = read_u16_le(hdr, 28).to_u64()
+    let name_len = std.bytes.load_u16_le(hdr, 26).to_u64()
+    let extra_len = std.bytes.load_u16_le(hdr, 28).to_u64()
     local_header_offset + 30 + name_len + extra_len
 }
 
@@ -266,13 +251,13 @@ pub fn parse_seekable_zstd_table(
     if tail.len() < 17 {
         fail .Archive { message: "seekable zstd tail too small" }
     }
-    let fmagic = read_u32_le(tail, tail.len() - 4)
+    let fmagic = std.bytes.load_u32_le(tail, tail.len() - 4)
     if fmagic != ZSTD_SEEKABLE_FOOTER_MAGIC {
         fail .Archive { message: "not a seekable zstd archive (missing 0x8F92EAB1 footer)" }
     }
     let desc = tail[tail.len() - 5]
     let has_checksum = (desc & 0x80u8) != 0u8
-    let num_frames = read_u32_le(tail, tail.len() - 9).to_u64()
+    let num_frames = std.bytes.load_u32_le(tail, tail.len() - 9).to_u64()
     let entry_size: u64 = if has_checksum { 12 } else { 8 }
     let table_payload = num_frames * entry_size + 9
     let frame_total = 8 + table_payload
@@ -284,7 +269,10 @@ pub fn parse_seekable_zstd_table(
         return .Err(ByteRange { offset: table_start, length: frame_total })
     }
     let rel = table_start - tail_offset
-    if read_u32_le(tail, rel) != ZSTD_SKIPPABLE_MAGIC {
+    if rel + frame_total > tail.len() {
+        fail .Archive { message: "seekable zstd jump table truncated in tail buffer" }
+    }
+    if std.bytes.load_u32_le(tail, rel) != ZSTD_SKIPPABLE_MAGIC {
         fail .Archive { message: "missing seekable zstd skippable frame magic" }
     }
     let frames: Vec<SeekFrame> = Vec.with_capacity(num_frames)
@@ -292,8 +280,8 @@ pub fn parse_seekable_zstd_table(
     let decomp_off: u64 = 0
     let p = rel + 8
     for _i in 0..num_frames {
-        let cs = read_u32_le(tail, p).to_u64()
-        let ds = read_u32_le(tail, p + 4).to_u64()
+        let cs = std.bytes.load_u32_le(tail, p).to_u64()
+        let ds = std.bytes.load_u32_le(tail, p + 4).to_u64()
         frames.push(SeekFrame {
             comp_offset: comp_off
             comp_size: cs
@@ -327,90 +315,134 @@ pub fn seekable_frame_span(frames: [SeekFrame], offset: u64, length: u64) -> Opt
     .Some((first, last))
 }
 
-/// Parse an octal ASCII TAR header numeric field (with GNU base-256 fallback).
-priv fn parse_tar_num(field: [u8]) -> u64 {
-    if !field.is_empty() && (field[0] & 0x80u8) != 0u8 {
-        let acc: u64 = 0
-        for i in 1..field.len() {
-            acc = (acc << 8) | field[i].to_u64()
-        }
-        return acc
-    }
-    let acc: u64 = 0
-    for i in 0..field.len() {
-        let c = field[i]
-        if c == 0u8 { break }
-        if c >= '0' && c <= '7' {
-            acc = acc * 8 + (c - '0').to_u64()
-        }
-    }
-    acc
-}
-
-priv fn tar_cstr(field: [u8]) -> str {
-    let end: u64 = 0
-    while end < field.len() && field[end] != 0u8 {
-        end += 1
-    }
-    std.text.from_utf8_lossy(field[0..end])
-}
-
-/// Parse a POSIX PAX extended header payload (`<len> path=<val>\n`) to extract a long `path`.
-pub fn parse_pax_path(pax_bytes: [u8]) -> Option<str> {
-    let text = std.text.from_utf8_lossy(pax_bytes)
-    let lines = text.lines()
-    for line in lines {
-        if (try line.find(" path=")).ok() is .Some(pos) {
-            let v: view str = line[(pos + 6)..line.len()]
-            let p = strip_leading_slash(v.to_owned())
-            if !p.is_empty() { return .Some(p) }
-        }
-    }
-    .None
-}
-
-/// Parse a GNU LongName (`'L'`) TAR member payload into a clean path string.
-pub fn parse_gnu_longname(bytes: [u8]) -> str {
-    strip_leading_slash(tar_cstr(bytes))
-}
-
-/// Parse a 512-byte TAR header block, returning `(member, typeflag, next_header_offset)`.
-/// Supports USTAR prefix, POSIX PAX extended headers (`'x'`), and GNU LongName (`'L'`).
-pub fn parse_tar_header_ext(hdr: [u8], header_offset: u64) -> Option<(ArchiveMember, u8, u64)> {
-    if hdr.len() < 512 { return .None }
-    let all_zero = for i in 0..512 {
-        if hdr[i] != 0u8 { break false }
-    } else {
-        true
-    }
-    if all_zero { return .None }
-    let name = tar_cstr(hdr[0..100])
-    let prefix = tar_cstr(hdr[345..500])
-    let full = if prefix.is_empty() { name } else { "$prefix/$name" }
-    let size = parse_tar_num(hdr[124..136])
-    let typeflag = hdr[156]
-    let data_offset = header_offset + 512
-    let padded = ((size + 511) / 512) * 512
-    let next_offset = data_offset + padded
-    let is_file = typeflag == 0u8 || typeflag == '0'
-    let clean = strip_leading_slash(full)
-    let member = ArchiveMember {
-        path: if is_file { clean } else { "" }
+/// Record a regular-file `tar.Header` at its resolved payload `data_offset`.
+priv fn push_tar_member(
+    mut members: Vec<ArchiveMember>,
+    mut by_path: Map<str, u64>,
+    header: tar.Header,
+    data_offset: u64,
+) {
+    if !(header.kind is .Regular) { return }
+    let clean = strip_leading_slash(header.path)
+    if clean.is_empty() { return }
+    let header_offset = if data_offset >= tar.BLOCK_SIZE { data_offset - tar.BLOCK_SIZE } else { 0 }
+    let idx = members.len()
+    by_path.insert(clean.clone(), idx)
+    members.push(ArchiveMember {
+        path: move clean
         method: ZIP_METHOD_STORE
-        comp_size: size
-        uncomp_size: size
+        comp_size: header.size
+        uncomp_size: header.size
         local_header_offset: header_offset
         data_offset
         has_data_offset: true
-    }
-    .Some((move member, typeflag, next_offset))
+    })
 }
 
-/// Parse a 512-byte TAR header block. Returns `.None` on an all-zero end-of-archive block.
-pub fn parse_tar_header(hdr: [u8], header_offset: u64) -> Option<(ArchiveMember, u64)> {
-    match parse_tar_header_ext(hdr, header_offset) {
-        .Some((m, _, next_off)) => .Some((move m, next_off))
-        .None => .None
+/// Index an in-memory USTAR/GNU/PAX TAR archive into an `ArchiveIndex` using upstream `pkg/tar`.
+pub fn parse_tar_index(
+    archive_size: u64,
+    archive_etag: str,
+    kind: ArchiveKind,
+    data: [u8],
+) -> ArchiveIndex fails { Error } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    r.push(data)
+    r.finish()
+    let members: Vec<ArchiveMember> = []
+    let by_path: Map<str, u64> = Map.new()
+    loop {
+        let step = try { r.next()? } catch {
+            e => fail .Archive { message: "TAR parse error: ${std.text.show(e)}" }
+        }
+        match step {
+            .Entry { header } => push_tar_member(mut members, mut by_path, header, r.offset())
+            .Data { .. } | .EntryEnd => {}
+            .End | .NeedMore => break
+        }
+    }
+    ArchiveIndex {
+        kind
+        archive_size
+        archive_etag: archive_etag.clone()
+        members
+        by_path
+    }
+}
+
+/// Advance `r` and `cursor` past an entry's payload and 512-byte alignment padding without origin I/O.
+priv fn skip_tar_entry_body(
+    mut r: tar.Reader,
+    cursor: u64,
+    total_tar_size: u64,
+    zero_pad: [u8],
+) -> u64 fails { Error } {
+    let next = cursor + r.skip_data()
+    if next > total_tar_size {
+        fail .Archive { message: "TAR entry payload exceeds archive size" }
+    }
+    let rem = next % tar.BLOCK_SIZE
+    if rem == 0 { return next }
+    let pad = tar.BLOCK_SIZE - rem
+    if next + pad <= total_tar_size {
+        r.push(zero_pad[0..pad])
+        return next + pad
+    }
+    r.finish()
+    next
+}
+
+/// Index a seekable USTAR/GNU/PAX TAR stream via ranged reads using upstream `pkg/tar` + `Reader.skip_data`.
+/// Reads only 512-byte headers and PAX/GNU extension blocks, skipping regular file payloads without I/O.
+@inline
+pub fn index_tar_ranged(
+    total_tar_size: u64,
+    archive_size: u64,
+    archive_etag: str,
+    kind: ArchiveKind,
+    read_block: (u64, u64) -> Result<Vec<u8>, Error>,
+) -> ArchiveIndex fails { Error } {
+    let r = tar.Reader.with_options(tar.Options.raw())
+    let members: Vec<ArchiveMember> = []
+    let by_path: Map<str, u64> = Map.new()
+    let cursor: u64 = 0
+    let zero_pad: [u8; 512] = [0u8; 512]
+    loop {
+        let step = try { r.next()? } catch {
+            e => fail .Archive { message: "TAR parse error: ${std.text.show(e)}" }
+        }
+        match step {
+            .Entry { header } => {
+                push_tar_member(mut members, mut by_path, header, r.offset())
+                cursor = skip_tar_entry_body(mut r, cursor, total_tar_size, zero_pad)?
+            }
+            .Data { .. } | .EntryEnd => {}
+            .End => break
+            .NeedMore => {
+                if cursor >= total_tar_size {
+                    r.finish()
+                    continue
+                }
+                let to_read = std.num.min(tar.BLOCK_SIZE, total_tar_size - cursor)
+                let chunk = match move read_block(cursor, to_read) {
+                    .Ok(b) => b
+                    .Err(e) => fail e
+                }
+                if chunk.is_empty() {
+                    r.finish()
+                } else {
+                    cursor += chunk.len()
+                    r.push(chunk.view_of())
+                }
+            }
+        }
+    }
+    ArchiveIndex {
+        kind
+        archive_size
+        archive_etag: archive_etag.clone()
+        members
+        by_path
     }
 }
 
@@ -421,7 +453,23 @@ pub struct ArchiveInput {
 }
 
 /// Build a valid ZIP archive using `method` (`ZIP_METHOD_STORE`, `ZIP_METHOD_DEFLATE`, or `ZIP_METHOD_ZSTD`).
+/// Store and Deflate delegate to upstream `pkg/zip` (deterministic ZIP32/ZIP64); Zstd (method 93)
+/// uses `std.compress.zstd` directly because `pkg/zip` only emits Store/Deflate.
 pub fn build_zip_archive(entries: Vec<ArchiveInput>, method: u16) -> Vec<u8> {
+    if method == ZIP_METHOD_STORE || method == ZIP_METHOD_DEFLATE {
+        let zm: zip.Method = if method == ZIP_METHOD_DEFLATE { .Deflated } else { .Stored }
+        let built: Result<Vec<u8>, zip.Error> = try {
+            let arc = zip.Archive.new()
+            for i in 0..entries.len() {
+                arc.put(entries[i].path, entries[i].data.view_of(), zm)?
+            }
+            zip.Archive.to_bytes(arc)
+        }
+        return match move built {
+            .Ok(bytes) => bytes
+            .Err(_) => []
+        }
+    }
     let out = std.bytes.Bytes.new()
     let cd = std.bytes.Bytes.new()
     let count: u16 = 0u16
@@ -429,9 +477,7 @@ pub fn build_zip_archive(entries: Vec<ArchiveInput>, method: u16) -> Vec<u8> {
         let name_bytes: [u8] = entries[i].path
         let raw = entries[i].data.view_of()
         let crc = std.hash.crc32(raw)
-        let comp: Vec<u8> = if method == ZIP_METHOD_DEFLATE {
-            std.compress.deflate.deflate(raw)
-        } else if method == ZIP_METHOD_ZSTD {
+        let comp: Vec<u8> = if method == ZIP_METHOD_ZSTD {
             std.compress.zstd.compress(raw)
         } else {
             entries[i].data.clone()
@@ -488,51 +534,22 @@ pub fn build_zip_archive(entries: Vec<ArchiveInput>, method: u16) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn write_octal(mut buf: [u8], val: u64, width: u64) {
-    let v = val
-    // Write NUL terminator at width-1, digits right-to-left.
-    buf[width - 1] = 0u8
-    loop (i: u64 = width - 1) {
-        if i == 0 { break }
-        let idx = i - 1
-        buf[idx] = '0' + (v % 8).to_u8()
-        v /= 8
-        continue(idx)
-    }
-}
-
-/// Build a valid USTAR TAR archive from `entries`.
+/// Build a valid TAR archive (USTAR with automatic PAX extensions when needed) using upstream `pkg/tar`.
 pub fn build_tar_archive(entries: Vec<ArchiveInput>) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    for i in 0..entries.len() {
-        let hdr: [u8; 512] = [0u8; 512]
-        let name_b: [u8] = entries[i].path
-        let copy_len = std.num.min(name_b.len(), 100)
-        for j in 0..copy_len { hdr[j] = name_b[j] }
-        write_octal(mut hdr[100..108], 0o644, 8)
-        write_octal(mut hdr[108..116], 0, 8)
-        write_octal(mut hdr[116..124], 0, 8)
-        write_octal(mut hdr[124..136], entries[i].data.len(), 12)
-        write_octal(mut hdr[136..148], 0, 12)
-        for j in 148..156 { hdr[j] = ' ' }
-        hdr[156] = '0'
-        let magic = b"ustar\x0000"
-        for j in 0..8 { hdr[257 + j] = magic[j] }
-        let csum: u64 = 0
-        for j in 0..512 { csum += hdr[j].to_u64() }
-        write_octal(mut hdr[148..155], csum, 7)
-        hdr[155] = ' '
-        out.push_bytes(hdr)
-        out.push_bytes(entries[i].data.view_of())
-        let rem = entries[i].data.len() % 512
-        if rem > 0 {
-            let pad = 512 - rem
-            for _p in 0..pad { out.push_byte(0u8) }
+    let built: Result<Vec<u8>, tar.Error> = try {
+        let out: Vec<u8> = []
+        let w = tar.Writer.with_options(tar.Options.raw())
+        for i in 0..entries.len() {
+            let h = tar.Header.file(entries[i].path, entries[i].data.len())
+            w.write_entry(h, entries[i].data.view_of(), mut out)?
         }
+        w.finish(mut out)?
+        out
     }
-    // Two 512-byte zero blocks mark end-of-archive.
-    for _z in 0..1024 { out.push_byte(0u8) }
-    std.bytes.Bytes.into_vec(move out)
+    match move built {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
 }
 
 /// Encode `raw` bytes into an official Seekable Zstandard archive (`0x8F92EAB1` jump table)
