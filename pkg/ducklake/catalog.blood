@@ -353,7 +353,34 @@ pub fn open_or_create(
     std.tasks.Tasks,
 } fails { Error } {
     let base = trim_slash(data_path)
-    // 1. If `catalog_uri` points to an existing SQLite metadata DB in ObjectStore, load it authoritatively!
+    // 1. Prefer portable manifest at `${data_path}/_ducklake_catalog.json` when present (handles
+    //    transactional ROLLBACK manifest restores cleanly and keeps SQLite image synchronized).
+    let manifest = "$base/_ducklake_catalog.json"
+    let loaded = try cache.read_all(manifest)
+    if move loaded is .Ok(raw) {
+        let st = CatalogState.decode_auto(raw.view_of(), catalog_name, catalog_uri)?
+        if !base.is_empty() && st.data_path.is_empty() { st.data_path = base }
+        if CatalogState.sqlite_path_from_uri(catalog_uri) is .Some(sq_uri) {
+            if !sq_uri.is_empty() && sq_uri != ":memory:" {
+                let rel = st.to_relational_catalog()
+                if (try s3fifo.ObjectStore.read_all(sq_uri)).ok() is .Some(prev_sq) && CatalogState.is_sqlite_bytes(prev_sq.view_of()) {
+                    if probe_sqlite_bytes_version(prev_sq.view_of()) is .Some(prev_ver) {
+                        if DuckLakeVersion.parse(prev_ver) is .Some(dv) {
+                            rel.version = dv
+                            for i in 0..rel.metadata.len() {
+                                if rel.metadata[i].key == "version" { rel.metadata[i].value = prev_ver.clone() }
+                            }
+                        }
+                    }
+                }
+                if (try encode_relational_sqlite_bytes(rel)).ok() is .Some(sq_bytes) {
+                    let _ = (try cache.put(sq_uri, sq_bytes.view_of())).ok()
+                }
+            }
+        }
+        return st
+    }
+    // 2. Otherwise check existing SQLite metadata DB at `catalog_uri` in ObjectStore
     if CatalogState.sqlite_path_from_uri(catalog_uri) is .Some(sq_uri) {
         if (try cache.read_all(sq_uri)).ok() is .Some(raw_sq) {
             if CatalogState.is_sqlite_bytes(raw_sq.view_of()) {
@@ -362,12 +389,6 @@ pub fn open_or_create(
                 return st
             }
         }
-    }
-    // 2. Fallback to existing portable manifest at `${data_path}/_ducklake_catalog.json` (auto-decodes SQLite or JSON)
-    let manifest = "$base/_ducklake_catalog.json"
-    let loaded = try cache.read_all(manifest)
-    if move loaded is .Ok(raw) {
-        return CatalogState.decode_auto(raw.view_of(), catalog_name, catalog_uri)?
     }
     let st = CatalogState {
         catalog_name: catalog_name.clone()
@@ -508,7 +529,18 @@ pub fn persist_catalog(
 ) needs { s3fifo.ObjectStore, std.sys.Clock } fails { Error } {
     if CatalogState.sqlite_path_from_uri(st.catalog_uri) is .Some(sq_uri) {
         if !sq_uri.is_empty() && sq_uri != ":memory:" {
-            if (try st.save_sqlite_bytes()).ok() is .Some(sq_bytes) {
+            let rel = st.to_relational_catalog()
+            if (try s3fifo.ObjectStore.read_all(sq_uri)).ok() is .Some(prev_sq) && CatalogState.is_sqlite_bytes(prev_sq.view_of()) {
+                if probe_sqlite_bytes_version(prev_sq.view_of()) is .Some(prev_ver) {
+                    if DuckLakeVersion.parse(prev_ver) is .Some(dv) {
+                        rel.version = dv
+                        for i in 0..rel.metadata.len() {
+                            if rel.metadata[i].key == "version" { rel.metadata[i].value = prev_ver.clone() }
+                        }
+                    }
+                }
+            }
+            if (try encode_relational_sqlite_bytes(rel)).ok() is .Some(sq_bytes) {
                 let _ = (try cache.put(sq_uri, sq_bytes.view_of())).ok()
             }
         }
