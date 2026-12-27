@@ -6,5 +6,9 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
