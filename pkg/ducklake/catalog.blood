@@ -411,15 +411,46 @@ pub fn open_authoritative(
     // 1. Check authoritative SQLite DB at `catalog_uri` if SQLite URI
     if CatalogState.sqlite_path_from_uri(catalog_uri) is .Some(sq_uri) {
         if (try cache.read_all(sq_uri)).ok() is .Some(raw_sq) && CatalogState.is_sqlite_bytes(raw_sq.view_of()) {
+            let sq_target = if target_version.trim().is_empty() {
+                match probe_sqlite_bytes_version(raw_sq.view_of()) {
+                    .Some(found_v) => {
+                        if DuckLakeVersion.parse(found_v) is .Some(dv) && dv.rank() >= DuckLakeVersion.V1_0.rank() {
+                            found_v
+                        } else {
+                            DEFAULT_TARGET_VERSION
+                        }
+                    }
+                    .None => DEFAULT_TARGET_VERSION
+                }
+            } else {
+                eff_target.clone()
+            }
             let (conn, rep) = CatalogConn.open_sqlite_bytes(
                 raw_sq.view_of(),
                 catalog_name,
                 catalog_uri,
                 base,
-                eff_target,
+                sq_target,
                 automatic_migration,
                 now_us,
             )?
+            // Reconcile with newer JSON manifest if a transitional writer updated `_ducklake_catalog.json` directly
+            if !base.is_empty() {
+                let manifest_sync = "$base/_ducklake_catalog.json"
+                if (try cache.read_all(manifest_sync)).ok() is .Some(mraw) {
+                    if (try CatalogState.decode_auto(mraw.view_of(), catalog_name, catalog_uri)).ok() is .Some(mst) {
+                        let cur_head = conn.head_snapshot()
+                        let cur_tbls = conn.snapshot().tables.len()
+                        if mst.current_snapshot > cur_head
+                            || (mst.current_snapshot == cur_head && mst.tables.len() >= cur_tbls && !mst.tables.is_empty())
+                        {
+                            let mrel = mst.to_relational_catalog()
+                            mrel.version = conn.snapshot().version.clone()
+                            let _ = (try conn.save_snapshot_mem(mrel)).ok()
+                        }
+                    }
+                }
+            }
             if rep.migrated {
                 let migrated_bytes = conn.to_sqlite_bytes()?
                 let _ = (try cache.put(sq_uri, migrated_bytes.view_of())).ok()
@@ -447,7 +478,12 @@ pub fn open_authoritative(
         let st = CatalogState.decode_auto(raw.view_of(), catalog_name, catalog_uri)?
         let rel = st.to_relational_catalog()
         let mem = MemoryCatalog.from_relational(rel)
-        let rep = mem.migrate_to(eff_target, automatic_migration)?
+        let mem_target = if target_version.trim().is_empty() {
+            mem.detect_version() ?? DEFAULT_TARGET_VERSION
+        } else {
+            eff_target.clone()
+        }
+        let rep = mem.migrate_to(mem_target, automatic_migration)?
         return (.Memory(move mem), rep)
     }
     let ver = DuckLakeVersion.parse(eff_target) ?? .V1_0
