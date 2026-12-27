@@ -1,0 +1,939 @@
+namespace formats
+
+// ============================================================================
+// Unified CSV 256x19 State-Transition DFA + SWAR Skip + Block Boundary Monoid
+// Mirrors DuckDB CSV Parser 2.0 (PR #10209 / #10258):
+// - Flat 256 * 19 = 4,864-byte state transition table (L1-resident)
+// - Cached dialect tables keyed by FNV-1a dialect hash (`CsvDfaCache`)
+// - Portable 8-byte SWAR stop-byte fast-skip in STANDARD/QUOTED/COMMENT states
+// - Exact associative block-scan boundary monoid for parallel chunks & small
+//   buffer_size (handles lone \r, \r\n, \n, quoted newlines, escaped quotes)
+// - Preserves raw byte spans including embedded NUL (0x00) verbatim
+// ============================================================================
+
+pub const CSV_DFA_NUM_STATES: u64 = 19
+
+// 19 DFA States
+pub const CSV_ST_STANDARD: u8 = 0u8
+pub const CSV_ST_DELIMITER: u8 = 1u8
+pub const CSV_ST_RECORD_SEP: u8 = 2u8
+pub const CSV_ST_CARRIAGE_RET: u8 = 3u8
+pub const CSV_ST_QUOTED: u8 = 4u8
+pub const CSV_ST_UNQUOTED: u8 = 5u8
+pub const CSV_ST_ESCAPE: u8 = 6u8
+pub const CSV_ST_INVALID: u8 = 7u8
+pub const CSV_ST_NOT_SET: u8 = 8u8
+pub const CSV_ST_EMPTY_SPACE: u8 = 9u8
+pub const CSV_ST_COMMENT: u8 = 10u8
+pub const CSV_ST_QUOTED_NL: u8 = 11u8
+pub const CSV_ST_MAYBE_QUOTED: u8 = 12u8
+pub const CSV_ST_DELIM_2: u8 = 13u8
+pub const CSV_ST_DELIM_3: u8 = 14u8
+pub const CSV_ST_DELIM_4: u8 = 15u8
+pub const CSV_ST_UNQUOTED_ESC: u8 = 16u8
+pub const CSV_ST_CR_IN_QUOTE: u8 = 17u8
+pub const CSV_ST_FIELD_START: u8 = 18u8
+
+// Newline bitmask flags (same convention as csv_reader.blood)
+pub const CSV_NL_LF: u8 = 1u8
+pub const CSV_NL_CR: u8 = 2u8
+pub const CSV_NL_CRLF: u8 = 4u8
+pub const CSV_NL_ANY: u8 = 7u8
+
+/// Dialect options that uniquely determine a compiled 256x19 CSV DFA table.
+@derive(Copy, Eq, Hash, Show)
+pub struct CsvDfaDialect {
+    pub delim0: u8 = ','
+    pub delim1: u8 = 0u8
+    pub delim2: u8 = 0u8
+    pub delim3: u8 = 0u8
+    pub delim_len: u8 = 1u8
+    pub has_quote: bool = true
+    pub quote: u8 = '"'
+    pub has_escape: bool = true
+    pub escape: u8 = '"'
+    pub comment: u8 = 0u8
+    pub nl_mask: u8 = CSV_NL_ANY
+    pub strict_mode: bool = true
+    pub escape_anywhere: bool = false
+    pub ignore_unescaped_quote: bool = false
+    pub unterminated_as_value: bool = false
+}
+
+/// Compiled 256x19 CSV DFA transition table + fast-skip byte tables.
+pub struct CsvDfa {
+    pub dialect: CsvDfaDialect
+    pub dialect_hash: u64
+    /// Flat 256 * 19 = 4,864-byte transition table indexed by `byte * 19 + state`.
+    pub table: Vec<u8>
+    /// 256-entry fast-skip masks: 1 = safe to skip without state change.
+    pub skip_std: Vec<u8>
+    pub skip_quoted: Vec<u8>
+    pub skip_comment: Vec<u8>
+    /// Broadcast u64 stop-byte patterns for 8-byte SWAR fast-skip.
+    pub swar_delim: u64
+    pub swar_quote: u64
+    pub swar_escape: u64
+    pub swar_cr: u64
+    pub swar_lf: u64
+    pub swar_comment: u64
+}
+
+/// Small bounded cache of compiled 256x19 CSV DFAs (reused across sniffer & scan).
+pub struct CsvDfaCache {
+    pub entries: Map<u64, CsvDfa> = Map.new()
+}
+
+pub fn CsvDfaCache.new() -> CsvDfaCache {
+    CsvDfaCache { entries: Map.new() }
+}
+
+/// FNV-1a 64-bit hash of a `CsvDfaDialect`.
+@overflow(wrap)
+pub fn csv_dfa_dialect_hash(d: CsvDfaDialect) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    let bytes: [u8; 15] = [
+        d.delim0, d.delim1, d.delim2, d.delim3, d.delim_len,
+        if d.has_quote { 1u8 } else { 0u8 }, d.quote,
+        if d.has_escape { 1u8 } else { 0u8 }, d.escape,
+        d.comment, d.nl_mask,
+        if d.strict_mode { 1u8 } else { 0u8 },
+        if d.escape_anywhere { 1u8 } else { 0u8 },
+        if d.ignore_unescaped_quote { 1u8 } else { 0u8 },
+        if d.unterminated_as_value { 1u8 } else { 0u8 },
+    ]
+    for b in bytes {
+        h ^= b.to_u64()
+        h *= prime
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn swar_broadcast(b: u8) -> u64 {
+    b.to_u64() * 0x0101_0101_0101_0101u64
+}
+
+/// Mycroft SWAR zero-byte detector: non-zero iff any of the 8 lanes in `x` equals `0x00`.
+@overflow(wrap)
+priv fn swar_has_zero(x: u64) -> bool {
+    (((x - 0x0101_0101_0101_0101u64) & (~x)) & 0x8080_8080_8080_8080u64) != 0u64
+}
+
+priv fn swar_has_byte(word: u64, pattern: u64) -> bool {
+    swar_has_zero(word ^ pattern)
+}
+
+priv fn swar_load_u64(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1].to_u64() << 8)
+        | (data[pos + 2].to_u64() << 16)
+        | (data[pos + 3].to_u64() << 24)
+        | (data[pos + 4].to_u64() << 32)
+        | (data[pos + 5].to_u64() << 40)
+        | (data[pos + 6].to_u64() << 48)
+        | (data[pos + 7].to_u64() << 56)
+}
+
+priv fn dfa_set(mut tbl: Vec<u8>, byte: u64, st: u8, next: u8) {
+    tbl[byte * CSV_DFA_NUM_STATES + st.to_u64()] = next
+}
+
+/// Compile a 256x19 transition table and skip masks for `dialect`.
+pub fn build_csv_dfa(dialect: CsvDfaDialect) -> CsvDfa {
+    let table: Vec<u8> = Vec.with_capacity(256 * CSV_DFA_NUM_STATES)
+    for _ in 0..(256 * CSV_DFA_NUM_STATES) { table.push(CSV_ST_STANDARD) }
+    let skip_std: Vec<u8> = Vec.with_capacity(256)
+    let skip_quoted: Vec<u8> = Vec.with_capacity(256)
+    let skip_comment: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        skip_std.push(1u8)
+        skip_quoted.push(1u8)
+        skip_comment.push(1u8)
+    }
+
+    let allow_lf = (dialect.nl_mask & CSV_NL_LF) != 0u8
+    let allow_cr = (dialect.nl_mask & CSV_NL_CR) != 0u8
+    let allow_crlf = (dialect.nl_mask & CSV_NL_CRLF) != 0u8
+    let same_qe = dialect.has_quote && dialect.has_escape && dialect.escape == dialect.quote
+
+    // 1. Default transitions for every byte across all 19 states
+    for b in 0..256 {
+        dfa_set(mut table, b, CSV_ST_NOT_SET, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_FIELD_START, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_STANDARD, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_DELIMITER, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_RECORD_SEP, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_CARRIAGE_RET, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_EMPTY_SPACE, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_QUOTED, CSV_ST_QUOTED)
+        dfa_set(mut table, b, CSV_ST_QUOTED_NL, CSV_ST_QUOTED)
+        dfa_set(mut table, b, CSV_ST_CR_IN_QUOTE, CSV_ST_QUOTED)
+        dfa_set(mut table, b, CSV_ST_ESCAPE, CSV_ST_QUOTED)
+        dfa_set(mut table, b, CSV_ST_UNQUOTED_ESC, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_COMMENT, CSV_ST_COMMENT)
+        dfa_set(mut table, b, CSV_ST_INVALID, CSV_ST_INVALID)
+        dfa_set(mut table, b, CSV_ST_MAYBE_QUOTED, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_DELIM_2, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_DELIM_3, CSV_ST_STANDARD)
+        dfa_set(mut table, b, CSV_ST_DELIM_4, CSV_ST_STANDARD)
+        // After closing quote (`UNQUOTED`), any non-delim/non-newline byte is invalid in strict mode,
+        // or resumes quoted/standard in relaxed mode.
+        dfa_set(
+            mut table,
+            b,
+            CSV_ST_UNQUOTED,
+            if dialect.strict_mode && !dialect.ignore_unescaped_quote { CSV_ST_INVALID } else { CSV_ST_STANDARD },
+        )
+    }
+
+    // 2. Leading space/tab in EMPTY_SPACE (only when not delimiter)
+    let ws_chars: [u8; 2] = [' ', '\t']
+    for wsb in ws_chars {
+        let ws = wsb.to_u64()
+        if dialect.delim_len != 1u8 || ws != dialect.delim0.to_u64() {
+            dfa_set(mut table, ws, CSV_ST_EMPTY_SPACE, CSV_ST_EMPTY_SPACE)
+        }
+    }
+
+    // 3. Newline bytes (`\n` and `\r`)
+    let lf: u64 = 10
+    let cr: u64 = 13
+    skip_std[lf] = 0u8
+    skip_std[cr] = 0u8
+    skip_comment[lf] = 0u8
+    skip_comment[cr] = 0u8
+    // Track CR/LF inside quoted fields for exact line accounting & CRLF normalization
+    skip_quoted[lf] = 0u8
+    skip_quoted[cr] = 0u8
+
+    if allow_lf {
+        for st in [CSV_ST_NOT_SET, CSV_ST_FIELD_START, CSV_ST_STANDARD, CSV_ST_DELIMITER, CSV_ST_RECORD_SEP, CSV_ST_UNQUOTED, CSV_ST_EMPTY_SPACE, CSV_ST_MAYBE_QUOTED, CSV_ST_COMMENT] {
+            dfa_set(mut table, lf, st, CSV_ST_RECORD_SEP)
+        }
+    }
+    if allow_lf || allow_crlf {
+        dfa_set(mut table, lf, CSV_ST_CARRIAGE_RET, CSV_ST_RECORD_SEP)
+    }
+    if allow_cr || allow_crlf {
+        for st in [CSV_ST_NOT_SET, CSV_ST_FIELD_START, CSV_ST_STANDARD, CSV_ST_DELIMITER, CSV_ST_RECORD_SEP, CSV_ST_CARRIAGE_RET, CSV_ST_UNQUOTED, CSV_ST_EMPTY_SPACE, CSV_ST_MAYBE_QUOTED, CSV_ST_COMMENT] {
+            dfa_set(mut table, cr, st, CSV_ST_CARRIAGE_RET)
+        }
+    }
+    dfa_set(mut table, lf, CSV_ST_QUOTED, CSV_ST_QUOTED_NL)
+    dfa_set(mut table, cr, CSV_ST_QUOTED, CSV_ST_CR_IN_QUOTE)
+    dfa_set(mut table, lf, CSV_ST_CR_IN_QUOTE, CSV_ST_QUOTED_NL)
+    dfa_set(mut table, cr, CSV_ST_CR_IN_QUOTE, CSV_ST_CR_IN_QUOTE)
+    dfa_set(mut table, lf, CSV_ST_QUOTED_NL, CSV_ST_QUOTED_NL)
+    dfa_set(mut table, cr, CSV_ST_QUOTED_NL, CSV_ST_CR_IN_QUOTE)
+
+    // 4. Delimiter byte(s)
+    if dialect.delim_len >= 1u8 {
+        let d0 = dialect.delim0.to_u64()
+        skip_std[d0] = 0u8
+        let next_d0: u8 = if dialect.delim_len == 1u8 { CSV_ST_DELIMITER } else { CSV_ST_DELIM_2 }
+        for st in [CSV_ST_NOT_SET, CSV_ST_FIELD_START, CSV_ST_STANDARD, CSV_ST_DELIMITER, CSV_ST_RECORD_SEP, CSV_ST_CARRIAGE_RET, CSV_ST_UNQUOTED, CSV_ST_EMPTY_SPACE, CSV_ST_MAYBE_QUOTED] {
+            dfa_set(mut table, d0, st, next_d0)
+        }
+        if dialect.delim_len >= 2u8 {
+            let d1 = dialect.delim1.to_u64()
+            dfa_set(mut table, d1, CSV_ST_DELIM_2, if dialect.delim_len == 2u8 { CSV_ST_DELIMITER } else { CSV_ST_DELIM_3 })
+        }
+        if dialect.delim_len >= 3u8 {
+            let d2 = dialect.delim2.to_u64()
+            dfa_set(mut table, d2, CSV_ST_DELIM_3, if dialect.delim_len == 3u8 { CSV_ST_DELIMITER } else { CSV_ST_DELIM_4 })
+        }
+        if dialect.delim_len >= 4u8 {
+            let d3 = dialect.delim3.to_u64()
+            dfa_set(mut table, d3, CSV_ST_DELIM_4, CSV_ST_DELIMITER)
+        }
+    }
+
+    // 5. Quote byte
+    if dialect.has_quote {
+        let q = dialect.quote.to_u64()
+        skip_std[q] = 0u8
+        skip_quoted[q] = 0u8
+        // Entering quoted field at field boundary
+        for st in [CSV_ST_NOT_SET, CSV_ST_FIELD_START, CSV_ST_DELIMITER, CSV_ST_RECORD_SEP, CSV_ST_CARRIAGE_RET] {
+            dfa_set(mut table, q, st, CSV_ST_QUOTED)
+        }
+        // Inside unquoted field: strict mode flags quote as INVALID unless relaxed/ignore_unescaped_quote
+        dfa_set(
+            mut table,
+            q,
+            CSV_ST_STANDARD,
+            if dialect.strict_mode && !dialect.ignore_unescaped_quote { CSV_ST_INVALID } else { CSV_ST_STANDARD },
+        )
+        // Inside quoted field: closing quote moves to UNQUOTED
+        dfa_set(mut table, q, CSV_ST_QUOTED, CSV_ST_UNQUOTED)
+        dfa_set(mut table, q, CSV_ST_QUOTED_NL, CSV_ST_UNQUOTED)
+        dfa_set(mut table, q, CSV_ST_CR_IN_QUOTE, CSV_ST_UNQUOTED)
+        // Doubled quote (`""`) when escape == quote re-enters QUOTED
+        if same_qe {
+            dfa_set(mut table, q, CSV_ST_UNQUOTED, CSV_ST_QUOTED)
+        }
+    }
+
+    // 6. Non-quote escape byte (e.g. `\`)
+    if dialect.has_escape && !same_qe {
+        let esc = dialect.escape.to_u64()
+        skip_quoted[esc] = 0u8
+        dfa_set(mut table, esc, CSV_ST_QUOTED, CSV_ST_ESCAPE)
+        dfa_set(mut table, esc, CSV_ST_QUOTED_NL, CSV_ST_ESCAPE)
+        dfa_set(mut table, esc, CSV_ST_CR_IN_QUOTE, CSV_ST_ESCAPE)
+        if dialect.escape_anywhere {
+            skip_std[esc] = 0u8
+            for st in [CSV_ST_NOT_SET, CSV_ST_FIELD_START, CSV_ST_STANDARD, CSV_ST_DELIMITER, CSV_ST_RECORD_SEP, CSV_ST_CARRIAGE_RET] {
+                dfa_set(mut table, esc, st, CSV_ST_UNQUOTED_ESC)
+            }
+        }
+    }
+
+    // 7. Comment byte (only triggers at start of record)
+    if dialect.comment != 0u8 {
+        let cm = dialect.comment.to_u64()
+        skip_std[cm] = 0u8
+        dfa_set(mut table, cm, CSV_ST_NOT_SET, CSV_ST_COMMENT)
+        dfa_set(mut table, cm, CSV_ST_RECORD_SEP, CSV_ST_COMMENT)
+        dfa_set(mut table, cm, CSV_ST_CARRIAGE_RET, CSV_ST_COMMENT)
+    }
+
+    CsvDfa {
+        dialect
+        dialect_hash: csv_dfa_dialect_hash(dialect)
+        table: move table
+        skip_std: move skip_std
+        skip_quoted: move skip_quoted
+        skip_comment: move skip_comment
+        swar_delim: if dialect.delim_len >= 1u8 { swar_broadcast(dialect.delim0) } else { swar_broadcast('\n') }
+        swar_quote: if dialect.has_quote { swar_broadcast(dialect.quote) } else { swar_broadcast('\n') }
+        swar_escape: if dialect.has_escape { swar_broadcast(dialect.escape) } else { swar_broadcast('\n') }
+        swar_cr: swar_broadcast('\r')
+        swar_lf: swar_broadcast('\n')
+        swar_comment: if dialect.comment != 0u8 { swar_broadcast(dialect.comment) } else { swar_broadcast('\n') }
+    }
+}
+
+/// Fetch or build & cache a compiled `CsvDfa` for `dialect`.
+pub fn CsvDfaCache.get_or_build(mut cache: CsvDfaCache, dialect: CsvDfaDialect) -> CsvDfa {
+    let h = csv_dfa_dialect_hash(dialect)
+    if cache.entries.get_view(h) is .Some(existing) {
+        if existing.dialect == dialect {
+            return existing.to_owned()
+        }
+    }
+    if cache.entries.len() >= 64 {
+        cache.entries = Map.new()
+    }
+    let dfa = build_csv_dfa(dialect)
+    cache.entries.insert(h, dfa.clone())
+    dfa
+}
+
+/// Single-byte DFA transition lookup (`O(1)`, branchless index).
+pub fn CsvDfa.step(dfa: CsvDfa, state: u8, byte: u8) -> u8 {
+    dfa.table[byte.to_u64() * CSV_DFA_NUM_STATES + state.to_u64()]
+}
+
+/// SWAR 8-byte unquoted fast-skip: advances `pos` across runs of ordinary bytes
+/// containing no delimiter, quote, escape-anywhere, `\r`, or `\n` (preserves NUL verbatim!).
+pub fn CsvDfa.swar_skip_standard(dfa: CsvDfa, data: [u8], pos_in: u64, end: u64) -> u64 {
+    let p = pos_in
+    let d_pat = dfa.swar_delim
+    let q_pat = dfa.swar_quote
+    let cr_pat = dfa.swar_cr
+    let lf_pat = dfa.swar_lf
+    let esc_any = dfa.dialect.escape_anywhere && dfa.dialect.has_escape
+    let esc_pat = dfa.swar_escape
+    let has_d = dfa.dialect.delim_len >= 1u8
+    let has_q = dfa.dialect.has_quote
+
+    while p + 8 <= end {
+        let w = swar_load_u64(data, p)
+        if swar_has_byte(w, lf_pat) || swar_has_byte(w, cr_pat) { break }
+        if has_d && swar_has_byte(w, d_pat) { break }
+        if has_q && swar_has_byte(w, q_pat) { break }
+        if esc_any && swar_has_byte(w, esc_pat) { break }
+        p += 8
+    }
+    while p < end && dfa.skip_std[data[p].to_u64()] != 0u8 {
+        p += 1
+    }
+    p
+}
+
+/// SWAR 8-byte quoted-field fast-skip: advances `pos` across bytes containing no quote, escape, `\r`, or `\n`.
+pub fn CsvDfa.swar_skip_quoted(dfa: CsvDfa, data: [u8], pos_in: u64, end: u64) -> u64 {
+    let p = pos_in
+    let q_pat = dfa.swar_quote
+    let e_pat = dfa.swar_escape
+    let cr_pat = dfa.swar_cr
+    let lf_pat = dfa.swar_lf
+    let has_e = dfa.dialect.has_escape && dfa.dialect.escape != dfa.dialect.quote
+    while p + 8 <= end {
+        let w = swar_load_u64(data, p)
+        if swar_has_byte(w, q_pat) || swar_has_byte(w, lf_pat) || swar_has_byte(w, cr_pat) { break }
+        if has_e && swar_has_byte(w, e_pat) { break }
+        p += 8
+    }
+    while p < end && dfa.skip_quoted[data[p].to_u64()] != 0u8 {
+        p += 1
+    }
+    p
+}
+
+/// SWAR 8-byte comment-line fast-skip: advances `pos` to the next `\r` or `\n`.
+pub fn CsvDfa.swar_skip_comment(dfa: CsvDfa, data: [u8], pos_in: u64, end: u64) -> u64 {
+    let p = pos_in
+    let cr_pat = dfa.swar_cr
+    let lf_pat = dfa.swar_lf
+    while p + 8 <= end {
+        let w = swar_load_u64(data, p)
+        if swar_has_byte(w, lf_pat) || swar_has_byte(w, cr_pat) { break }
+        p += 8
+    }
+    while p < end && dfa.skip_comment[data[p].to_u64()] != 0u8 {
+        p += 1
+    }
+    p
+}
+
+// ============================================================================
+// Exact Block-Scan Boundary Monoid (Handles Lone CR, CRLF, Quoted Newlines, Small buffer_size)
+// ============================================================================
+
+/// Summary of one block under a specific entry state (unquoted vs in-quote).
+@derive(Copy, Eq, Show)
+pub struct CsvBlockBranch {
+    pub end_in_quote: bool = false
+    pub end_after_cr: bool = false
+    pub end_in_escape: bool = false
+    pub has_record_end: bool = false
+    pub first_rec_end: u64 = 0
+    pub last_rec_end: u64 = 0
+    pub record_count: u64 = 0
+    pub line_count: u64 = 0
+}
+
+/// Associative block summary capturing transitions for both possible entry quoting states.
+@derive(Eq, Show)
+pub struct CsvBlockSummary {
+    pub start: u64
+    pub end: u64
+    pub from_unquoted: CsvBlockBranch
+    pub from_quoted: CsvBlockBranch
+}
+
+priv fn scan_block_branch(
+    dfa: CsvDfa,
+    data: [u8],
+    start: u64,
+    end: u64,
+    start_in_quote: bool,
+) -> CsvBlockBranch {
+    let br = CsvBlockBranch { end_in_quote: start_in_quote }
+    let in_quote = start_in_quote
+    let in_esc = false
+    let prev_cr = false
+    let at_field_start = !start_in_quote
+    let d = dfa.dialect
+    let same_qe = d.has_quote && d.has_escape && d.escape == d.quote
+    let allow_lf = (d.nl_mask & CSV_NL_LF) != 0u8
+    let allow_cr = (d.nl_mask & CSV_NL_CR) != 0u8
+    let allow_crlf = (d.nl_mask & CSV_NL_CRLF) != 0u8
+
+    let p = start
+    while p < end {
+        if !in_quote && !in_esc && !prev_cr && !at_field_start {
+            let np = dfa.swar_skip_standard(data, p, end)
+            if np > p { p = np; continue }
+        } else if in_quote && !in_esc {
+            let np = dfa.swar_skip_quoted(data, p, end)
+            if np > p { p = np; continue }
+        }
+        let b = data[p]
+        if prev_cr {
+            prev_cr = false
+            if b == '\n' && (allow_crlf || allow_lf) {
+                // Completes CRLF started at previous byte
+                if !br.has_record_end { br.first_rec_end = p + 1 }
+                br.has_record_end = true
+                br.last_rec_end = p + 1
+                at_field_start = true
+                p += 1
+                continue
+            }
+            // Previous `\r` was a lone CR record separator
+            if !br.has_record_end { br.first_rec_end = p }
+            br.has_record_end = true
+            br.last_rec_end = p
+            br.record_count += 1
+            br.line_count += 1
+            at_field_start = true
+            // Fall through to process current byte `b`!
+        }
+
+        if in_esc {
+            in_esc = false
+            if b == '\n' { br.line_count += 1 }
+            p += 1
+            continue
+        }
+
+        if in_quote {
+            if d.has_escape && !same_qe && b == d.escape {
+                in_esc = true
+                p += 1
+                continue
+            }
+            if d.has_quote && b == d.quote {
+                if same_qe && p + 1 < end && data[p + 1] == d.quote {
+                    p += 2
+                    continue
+                }
+                in_quote = false
+                at_field_start = false
+                p += 1
+                continue
+            }
+            if b == '\n' { br.line_count += 1 }
+            else if b == '\r' && (p + 1 >= end || data[p + 1] != '\n') { br.line_count += 1 }
+            p += 1
+            continue
+        }
+
+        // Unquoted state
+        if d.has_quote && at_field_start && b == d.quote {
+            in_quote = true
+            at_field_start = false
+            p += 1
+            continue
+        }
+        if d.escape_anywhere && d.has_escape && !same_qe && b == d.escape {
+            in_esc = true
+            at_field_start = false
+            p += 1
+            continue
+        }
+        if b == '\r' && (allow_cr || allow_crlf) {
+            if p + 1 < end && data[p + 1] == '\n' {
+                if !br.has_record_end { br.first_rec_end = p + 2 }
+                br.has_record_end = true
+                br.last_rec_end = p + 2
+                br.record_count += 1
+                br.line_count += 1
+                at_field_start = true
+                p += 2
+                continue
+            }
+            if p + 1 == end && allow_crlf {
+                prev_cr = true
+                p += 1
+                continue
+            }
+            if allow_cr {
+                if !br.has_record_end { br.first_rec_end = p + 1 }
+                br.has_record_end = true
+                br.last_rec_end = p + 1
+                br.record_count += 1
+                br.line_count += 1
+                at_field_start = true
+                p += 1
+                continue
+            }
+        }
+        if b == '\n' && allow_lf {
+            if !br.has_record_end { br.first_rec_end = p + 1 }
+            br.has_record_end = true
+            br.last_rec_end = p + 1
+            br.record_count += 1
+            br.line_count += 1
+            at_field_start = true
+            p += 1
+            continue
+        }
+        if d.delim_len >= 1u8 && b == d.delim0 {
+            if d.delim_len == 1u8 {
+                at_field_start = true
+                p += 1
+                continue
+            }
+            let matched = p + d.delim_len.to_u64() <= end
+                && (d.delim_len < 2u8 || data[p + 1] == d.delim1)
+                && (d.delim_len < 3u8 || data[p + 2] == d.delim2)
+                && (d.delim_len < 4u8 || data[p + 3] == d.delim3)
+            if matched {
+                at_field_start = true
+                p += d.delim_len.to_u64()
+                continue
+            }
+        }
+        at_field_start = false
+        p += 1
+    }
+    br.end_in_quote = in_quote
+    br.end_after_cr = prev_cr
+    br.end_in_escape = in_esc
+    br
+}
+
+/// Compute exact boundary summary for `data[start..end]`.
+pub fn compute_csv_block_summary(dfa: CsvDfa, data: [u8], start: u64, end: u64) -> CsvBlockSummary {
+    CsvBlockSummary {
+        start
+        end
+        from_unquoted: scan_block_branch(dfa, data, start, end, false)
+        from_quoted: scan_block_branch(dfa, data, start, end, true)
+    }
+}
+
+/// Compute exact record-aligned chunk ranges `(safe_start, safe_end, base_line)` across `data[data_start..data_end]`
+/// targeting `block_size` bytes per chunk (even for tiny `buffer_size` or multi-line quoted fields!).
+pub fn find_csv_parallel_boundaries(
+    dfa: CsvDfa,
+    data: [u8],
+    data_start: u64,
+    data_end: u64,
+    block_size: u64,
+) -> Vec<(u64, u64, u64)> {
+    if data_start >= data_end { return [] }
+    let bsz = std.num.max(block_size, 64)
+    if data_end - data_start <= bsz {
+        return [(data_start, data_end, 1)]
+    }
+    let blocks: Vec<CsvBlockSummary> = []
+    let pos = data_start
+    while pos < data_end {
+        let nxt = std.num.min(pos + bsz, data_end)
+        blocks.push(compute_csv_block_summary(dfa, data, pos, nxt))
+        pos = nxt
+    }
+    // Prefix scan propagating exact `in_quote` & `after_cr` state across blocks!
+    let cuts: Vec<(u64, u64, u64)> = []
+    let cur_start = data_start
+    let cur_base_line: u64 = 1
+    let cur_in_quote = false
+    let cur_after_cr = false
+    let line_acc: u64 = 1
+
+    for bi in 0..blocks.len() {
+        let blk = blocks[bi]
+        let br = if cur_in_quote { blk.from_quoted } else { blk.from_unquoted }
+        let cross_crlf = cur_after_cr && blk.start < data_end && data[blk.start] == '\n'
+        let next_in_quote = br.end_in_quote
+        let next_after_cr = br.end_after_cr
+        let blk_lines = br.line_count + (if cur_after_cr && !cross_crlf { 1 } else { 0 })
+
+        if bi + 1 < blocks.len() && br.has_record_end {
+            let cut_at = br.last_rec_end
+            if cut_at > cur_start && cut_at < data_end {
+                cuts.push((cur_start, cut_at, cur_base_line))
+                cur_start = cut_at
+                cur_base_line = line_acc + blk_lines
+            }
+        }
+        line_acc += blk_lines
+        cur_in_quote = next_in_quote
+        cur_after_cr = next_after_cr
+    }
+    if cur_start < data_end {
+        cuts.push((cur_start, data_end, cur_base_line))
+    }
+    cuts
+}
+
+// ============================================================================
+// Unified Byte-Exact DFA Record Scanner (Preserves Embedded NUL Verbatim!)
+// ============================================================================
+
+/// One parsed CSV cell carrying exact unescaped raw bytes (NUL-safe!) and quote metadata.
+pub struct CsvDfaCell {
+    pub bytes: Vec<u8>
+    pub quoted: bool
+}
+
+/// One parsed CSV record emitted by the unified 256x19 DFA scanner.
+pub struct CsvDfaRow {
+    pub cells: Vec<CsvDfaCell>
+    pub line_no: u64
+    pub byte_offset: u64
+    pub raw_line: Vec<u8>
+    pub had_error: bool
+    pub error_type: str
+    pub error_msg: str
+    pub is_comment: bool
+}
+
+/// Convert a `CsvDfaCell`'s raw bytes into a `str` preserving embedded NUL (`\0`) bytes verbatim!
+pub fn csv_cell_bytes_to_str(bs: [u8]) -> str {
+    try { std.text.from_utf8_slice(bs)? } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(bs)
+    }
+}
+
+/// Scan `data[start..end]` using the compiled 256x19 `CsvDfa` + SWAR fast-skip into byte-exact records.
+/// Stops after `max_rows` records if `max_rows > 0` (used by sniffer for zero-copy bounded sampling!).
+pub fn dfa_scan_csv_slice(
+    dfa: CsvDfa,
+    data: [u8],
+    start: u64,
+    end: u64,
+    skip_lines: u64,
+    base_line: u64,
+    max_rows: u64,
+) -> Vec<CsvDfaRow> {
+    let rows: Vec<CsvDfaRow> = []
+    if start >= end { return rows }
+    let d = dfa.dialect
+    let same_qe = d.has_quote && d.has_escape && d.escape == d.quote
+    let allow_lf = (d.nl_mask & CSV_NL_LF) != 0u8
+    let allow_cr = (d.nl_mask & CSV_NL_CR) != 0u8
+    let allow_crlf = (d.nl_mask & CSV_NL_CRLF) != 0u8
+
+    let p = start
+    // Strip UTF-8 BOM at offset 0
+    if p == 0 && end >= 3 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        p = 3
+    }
+    let line_no = base_line
+
+    // Skip preamble lines (respecting quoted newlines? DuckDB `skip` skips raw physical lines!)
+    let skipped: u64 = 0
+    while skipped < skip_lines && p < end {
+        let np = dfa.swar_skip_comment(data, p, end)
+        p = np
+        if p < end {
+            if data[p] == '\r' {
+                p += 1
+                if p < end && data[p] == '\n' { p += 1 }
+            } else if data[p] == '\n' {
+                p += 1
+            }
+        }
+        skipped += 1
+        line_no += 1
+    }
+
+    let cell_buf: Vec<u8> = []
+    while p < end {
+        if max_rows > 0 && rows.len() >= max_rows { break }
+        let rec_start = p
+        let rec_line = line_no
+
+        // Comment line check at record start
+        if d.comment != 0u8 && data[p] == d.comment {
+            p = dfa.swar_skip_comment(data, p + 1, end)
+            if p < end {
+                if data[p] == '\r' {
+                    p += 1
+                    if p < end && data[p] == '\n' { p += 1 }
+                } else if data[p] == '\n' {
+                    p += 1
+                }
+            }
+            line_no += 1
+            continue
+        }
+
+        let cells: Vec<CsvDfaCell> = []
+        let had_err = false
+        let err_ty = ""
+        let err_msg = ""
+        let in_quote = false
+        let field_quoted = false
+        let at_field_start = true
+        let after_close_quote = false
+        cell_buf.clear()
+
+        while p < end {
+            // SWAR fast-skip inside unquoted field body
+            if !in_quote && !after_close_quote && !at_field_start {
+                let np = dfa.swar_skip_standard(data, p, end)
+                if np > p {
+                    for k in p..np { cell_buf.push(data[k]) }
+                    p = np
+                    if p >= end { break }
+                }
+            } else if in_quote {
+                let np = dfa.swar_skip_quoted(data, p, end)
+                if np > p {
+                    for k in p..np { cell_buf.push(data[k]) }
+                    p = np
+                    if p >= end { break }
+                }
+            }
+
+            let b = data[p]
+            if in_quote {
+                if d.has_escape && !same_qe && b == d.escape {
+                    if p + 1 < end {
+                        let nxt = data[p + 1]
+                        if nxt == '\n' { line_no += 1 }
+                        cell_buf.push(nxt)
+                        p += 2
+                        continue
+                    }
+                    // Trailing lone escape at EOF
+                    cell_buf.push(b)
+                    p += 1
+                    continue
+                }
+                if d.has_quote && b == d.quote {
+                    if same_qe && p + 1 < end && data[p + 1] == d.quote {
+                        cell_buf.push(d.quote)
+                        p += 2
+                        continue
+                    }
+                    in_quote = false
+                    after_close_quote = true
+                    p += 1
+                    continue
+                }
+                // Embedded newline inside quoted field
+                if b == '\r' {
+                    if p + 1 < end && data[p + 1] == '\n' {
+                        cell_buf.push('\r')
+                        cell_buf.push('\n')
+                        line_no += 1
+                        p += 2
+                        continue
+                    }
+                    cell_buf.push('\r')
+                    line_no += 1
+                    p += 1
+                    continue
+                }
+                if b == '\n' {
+                    cell_buf.push('\n')
+                    line_no += 1
+                    p += 1
+                    continue
+                }
+                cell_buf.push(b)
+                p += 1
+                continue
+            }
+
+            // Unquoted state: check newline first
+            if b == '\r' && (allow_cr || allow_crlf) {
+                if p + 1 < end && data[p + 1] == '\n' {
+                    p += 2
+                    line_no += 1
+                    break
+                }
+                if allow_cr {
+                    p += 1
+                    line_no += 1
+                    break
+                }
+                // Strict CRLF-only mode with lone CR
+                if d.strict_mode {
+                    had_err = true
+                    err_ty = "UNTERMINATED QUOTES"
+                    err_msg = "Invalid newline character"
+                }
+                p += 1
+                line_no += 1
+                break
+            }
+            if b == '\n' && allow_lf {
+                p += 1
+                line_no += 1
+                break
+            }
+
+            // Check delimiter (1..4 bytes)
+            if d.delim_len >= 1u8 && b == d.delim0 {
+                let dlen = d.delim_len.to_u64()
+                let d_ok = dlen == 1 || (p + dlen <= end
+                    && (dlen < 2 || data[p + 1] == d.delim1)
+                    && (dlen < 3 || data[p + 2] == d.delim2)
+                    && (dlen < 4 || data[p + 3] == d.delim3))
+                if d_ok {
+                    cells.push(CsvDfaCell { bytes: std.mem.take(mut cell_buf), quoted: field_quoted })
+                    field_quoted = false
+                    at_field_start = true
+                    after_close_quote = false
+                    p += dlen
+                    continue
+                }
+            }
+
+            // Quote at field start
+            if d.has_quote && at_field_start && b == d.quote {
+                in_quote = true
+                field_quoted = true
+                at_field_start = false
+                after_close_quote = false
+                p += 1
+                continue
+            }
+
+            // Unquoted escape when escape_mode='anywhere'
+            if d.escape_anywhere && d.has_escape && !same_qe && b == d.escape {
+                if p + 1 < end {
+                    cell_buf.push(data[p + 1])
+                    at_field_start = false
+                    after_close_quote = false
+                    p += 2
+                    continue
+                }
+            }
+
+            // Quote mid-field or trailing characters after closing quote
+            if after_close_quote {
+                if d.strict_mode && !d.ignore_unescaped_quote {
+                    had_err = true
+                    err_ty = "UNQUOTED VALUE"
+                    err_msg = "Value with unterminated quote found"
+                } else {
+                    // Relaxed mode: preserve quote & trailing text cleanly
+                    if d.has_quote { cell_buf.push(d.quote) }
+                    cell_buf.push(b)
+                    after_close_quote = false
+                    p += 1
+                    continue
+                }
+            } else if d.has_quote && b == d.quote && d.strict_mode && !d.ignore_unescaped_quote {
+                had_err = true
+                err_ty = "UNQUOTED VALUE"
+                err_msg = "Unescaped quote in unquoted field"
+            }
+
+            cell_buf.push(b)
+            at_field_start = false
+            p += 1
+        }
+
+        if in_quote && !d.unterminated_as_value {
+            had_err = true
+            err_ty = "UNTERMINATED QUOTES"
+            err_msg = "Unterminated quote at end of file"
+        }
+
+        // Flush final cell of record
+        cells.push(CsvDfaCell { bytes: cell_buf.clone(), quoted: field_quoted })
+
+        let rec_end = p
+        let raw_line: Vec<u8> = Vec.with_capacity(std.num.min(rec_end - rec_start, 4096))
+        let raw_lim = std.num.min(rec_end, rec_start + 4096)
+        for k in rec_start..raw_lim {
+            let c = data[k]
+            if c == '\r' || c == '\n' { break }
+            raw_line.push(c)
+        }
+        rows.push(CsvDfaRow {
+            cells: move cells
+            line_no: rec_line
+            byte_offset: rec_start
+            raw_line: move raw_line
+            had_error: had_err
+            error_type: move err_ty
+            error_msg: move err_msg
+            is_comment: false
+        })
+    }
+    rows
+}

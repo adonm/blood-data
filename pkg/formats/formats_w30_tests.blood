@@ -1,0 +1,365 @@
+namespace formats
+
+// ============================================================================
+// Wave 30 Track 30D Unit Tests:
+// 1. Parquet Variant binary codec (all 21 primitive types + object/array/short-str)
+// 2. Parquet Variant strict validation (corrupt metadata/value/scale/decimal16/TIME/UTF8)
+// 3. Parquet Variant shredding reconstruction, merge, explicit & auto SHREDDING write/read
+// 4. Typed Dremel nested reader (STRUCT/LIST/MAP/REPEATED), subtree leaf projection,
+//    and `file_row_number` / `filename` virtual columns
+// 5. Unified 256x19 CSV DFA + SWAR skip + exact block-scan boundary monoid
+// 6. CleverCSV multi-hypothesis dialect, type, temporal & header sniffer
+// ============================================================================
+
+test "w30d parquet variant binary codec roundtrips all 21 primitive types and containers" {
+    let uuid_bs: Vec<u8> = [
+        0xF2u8, 0x4Fu8, 0x9Bu8, 0x64u8, 0x81u8, 0xFAu8, 0x49u8, 0xD1u8,
+        0xB7u8, 0x4Eu8, 0x8Cu8, 0x09u8, 0xA6u8, 0xE3u8, 0x1Cu8, 0x56u8,
+    ]
+    let dec16_le: Vec<u8> = [
+        0x15u8, 0x81u8, 0xE9u8, 0x7Du8, 0xF4u8, 0x10u8, 0x22u8, 0x11u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let vals: Vec<VariantVal> = [
+        .Null,
+        .Bool(true),
+        .Bool(false),
+        .Int8(-34i8),
+        .Int16(-1234i16),
+        .Int32(12345i32),
+        .Int64(-9876543210i64),
+        .Float(std.f32.to_bits(-10.11f32)),
+        .Double(std.f64.to_bits(14.3)),
+        .Decimal4 { scale: 3u8, unscaled: 123456789i32 },
+        .Decimal8 { scale: 9u8, unscaled: -123456789987654321i64 },
+        .Decimal16 { scale: 9u8, le_bytes: dec16_le },
+        .Date(20034i32),
+        .TimestampMicrosTz(1730982834123456i64),
+        .TimestampMicrosNtz(-383400365876544i64),
+        .Binary([0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8]),
+        .String("iceberg"),
+        .String("this string is definitely longer than sixty three bytes so it uses the long string primitive encoding"),
+        .TimeMicros(45234123456i64),
+        .TimestampNanosTz(1730982834123456789i64),
+        .TimestampNanosNtz(-383400365876543211i64),
+        .Uuid(uuid_bs),
+    ]
+    for v in vals {
+        let (mb, vb) = encode_variant_pair(v.clone())
+        let dec = decode_variant_bytes(mb.view_of(), vb.view_of())?
+        assert dec == v
+    }
+
+    // Verify canonical DuckDB string formatting on tricky types
+    assert variant_val_to_duck_str(.Float(std.f32.to_bits(-10.11f32))) == .Some("-10.11")
+    assert variant_val_to_duck_str(.Decimal4 { scale: 3u8, unscaled: 123456789i32 }) == .Some("123456.789")
+    assert variant_val_to_duck_str(.Binary([0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8])) == .Some("\\x0A\\x0B\\x0C\\x0D")
+    assert variant_val_to_duck_str(.TimeMicros(86_400_000_000i64)) == .Some("24:00:00")
+    assert variant_val_to_duck_str(.Null).is_none()
+
+    // Nested object with unsorted input keys -> canonical unsigned UTF-8 sorted output + extract
+    let obj = VariantVal.Object([
+        ("z_key", .Array([.String("iceberg"), .Int32(34i32), .Null])),
+        ("a_key", .Int64(123456789i64)),
+    ])
+    let (omb, ovb) = encode_variant_pair(obj)
+    let odec = decode_variant_bytes(omb.view_of(), ovb.view_of())?
+    assert variant_extract_field(odec, "a_key") == .Some(.Int64(123456789i64))
+    let arr_opt = variant_extract_field(odec, "z_key")
+    assert arr_opt.is_some()
+    if arr_opt is .Some(av) {
+        assert variant_extract_index(av, 0) == .Some(.String("iceberg"))
+        assert variant_extract_index(av, 2) == .Some(.Null)
+    }
+}
+
+test "w30d parquet variant strict validation rejects corrupt metadata and values" {
+    // Out-of-order dictionary offsets
+    let bad_meta: [u8; 10] = [0x01u8, 0x02u8, 0xC8u8, 0x05u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_variant_blob(bad_meta)).is_err()
+
+    // Invalid UTF-8 in short string
+    let bad_utf8_ss: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x05u8, 0xFFu8]
+    assert (try decode_variant_blob(bad_utf8_ss)).is_err()
+
+    // Decimal scale > 38
+    let bad_scale: [u8; 9] = [0x01u8, 0x00u8, 0x00u8, 0x20u8, 0xFFu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_variant_blob(bad_scale)).is_err()
+
+    // DECIMAL16 magnitude > 10^38 - 1 (INT128_MAX)
+    let bad_dec16: [u8; 21] = [
+        0x01u8, 0x00u8, 0x00u8, 0x28u8, 0x00u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+    ]
+    assert (try decode_variant_blob(bad_dec16)).is_err()
+
+    // TIME value < 0 and > 86400000000
+    let bad_time_neg: [u8; 12] = [0x01u8, 0x00u8, 0x00u8, 0x44u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert (try decode_variant_blob(bad_time_neg)).is_err()
+    let bad_time_hi: [u8; 12] = [0x01u8, 0x00u8, 0x00u8, 0x44u8, 0x01u8, 0x60u8, 0xD7u8, 0x1Du8, 0x14u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_variant_blob(bad_time_hi)).is_err()
+    // Exactly 24:00:00 IS valid
+    let ok_time_24: [u8; 12] = [0x01u8, 0x00u8, 0x00u8, 0x44u8, 0x00u8, 0x60u8, 0xD7u8, 0x1Du8, 0x14u8, 0x00u8, 0x00u8, 0x00u8]
+    assert decode_variant_blob(ok_time_24)? == .TimeMicros(86_400_000_000i64)
+
+    // Invalid UTF-8 dictionary key
+    let bad_key: [u8; 13] = [0x01u8, 0x01u8, 0x00u8, 0x02u8, 0xFFu8, 0xFEu8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x02u8, 0x0Cu8, 0x05u8]
+    assert (try decode_variant_blob(bad_key)).is_err()
+}
+
+test "w30d parquet variant shredding merge and writer/reader roundtrips" {
+    // 1. Partially shredded object merge (union disjoint keys & sort)
+    let (mb, vb) = encode_variant_pair(.Object([("extra", .String("hello"))]))
+    let meta = decode_variant_metadata(mb.view_of())?
+    let typed = VariantVal.Object([("a", .Int32(42i32))])
+    let merged = merge_shredded_variant(meta, .Some(vb.view_of()), .Some(typed))?
+    assert merged == .Some(.Object([("a", .Int32(42i32)), ("extra", .String("hello"))]))
+
+    // 2. End-to-end Parquet writer + reader roundtrip: unshredded, explicit INT, explicit STRUCT, and AUTO
+    let sc = columnar.Schema.new([
+        columnar.ColumnDef { name: "id", ty: .Int64 },
+        columnar.ColumnDef { name: "v", ty: .Varchar },
+    ])
+    let c_id = columnar.ColumnVector.from_i64([1i64, 2i64, 3i64, 4i64])
+    let c_v = columnar.ColumnVector.with_capacity(.Varchar, 4)
+    c_v.push_str("{\"a\":10,\"extra\":\"x\"}")
+    c_v.push_str("{\"a\":20,\"b\":\"ok\"}")
+    c_v.push_null()
+    c_v.push_str("42")
+    let ch = columnar.DataChunk.from_columns([move c_id, move c_v])
+
+    // Unshredded write + read
+    let unshred_bytes = write_parquet_bytes_with_options(
+        sc,
+        [ch.clone()],
+        ParquetWriteOptions {
+            codec: .Zstd
+            variant_columns: [ParquetVariantColumnSpec { col_idx: 1, shred_type: "NULL" }]
+        },
+    )?
+    // Struct-shredded write + read (partial shredding!)
+    let struct_bytes = write_parquet_bytes_with_options(
+        sc,
+        [ch.clone()],
+        ParquetWriteOptions {
+            codec: .Uncompressed
+            variant_columns: [ParquetVariantColumnSpec { col_idx: 1, shred_type: "STRUCT(a BIGINT, b VARCHAR)" }]
+        },
+    )?
+    // Auto-shredded write + read (all INTs -> auto-shreds to INTEGER/BIGINT)
+    let c_id2 = columnar.ColumnVector.from_i64([1i64, 2i64])
+    let c_v2 = columnar.ColumnVector.from_str(["100", "200"])
+    let ch2 = columnar.DataChunk.from_columns([move c_id2, move c_v2])
+    let auto_bytes = write_parquet_bytes_with_options(
+        sc,
+        [move ch2],
+        ParquetWriteOptions {
+            codec: .Snappy
+            variant_columns: [ParquetVariantColumnSpec { col_idx: 1, auto_shred: true }]
+        },
+    )?
+
+    let mh = s3fifo.MemoryStoreHandle.new()
+    let _ = mh.put("mem://v_unshred.parquet", unshred_bytes.view_of())
+    let _ = mh.put("mem://v_struct.parquet", struct_bytes.view_of())
+    let _ = mh.put("mem://v_auto.parquet", auto_bytes.view_of())
+    let inner = mh.inner.share()
+    let cache = s3fifo.ObjectCache.new(s3fifo.CacheConfig.default())
+    let run_res = provide {
+        s3fifo.ObjectStore.Memory(move inner)
+        std.tasks.SimClock
+        std.tasks.Tasks.Deterministic
+    } {
+        try {
+            let r_un = read_parquet_ranged(cache, "mem://v_unshred.parquet", [], [])?
+            assert r_un.chunks.len() == 1
+            assert r_un.chunks[0].row_count == 4
+            assert r_un.chunks[0].columns[1].get_value(0).key_eq(.Varchar("{\"a\":10,\"extra\":\"x\"}"))
+            assert r_un.chunks[0].columns[1].get_value(2) is .Null
+            assert r_un.chunks[0].columns[1].get_value(3).key_eq(.Varchar("42"))
+
+            let r_st = read_parquet_ranged(cache, "mem://v_struct.parquet", [], [])?
+            assert r_st.chunks[0].row_count == 4
+            assert r_st.chunks[0].columns[1].get_value(0).key_eq(.Varchar("{\"a\":10,\"extra\":\"x\"}"))
+            assert r_st.chunks[0].columns[1].get_value(1).key_eq(.Varchar("{\"a\":20,\"b\":\"ok\"}"))
+            assert r_st.chunks[0].columns[1].get_value(2) is .Null
+            assert r_st.chunks[0].columns[1].get_value(3).key_eq(.Varchar("42"))
+
+            let (f_auto, _, _) = read_parquet_footer(cache, "mem://v_auto.parquet")?
+            let v_node = f_auto.root_children[1]
+            assert f_auto.schema_nodes[v_node].logical_kind == 4u8
+            assert variant_leaf_is_fully_shredded(f_auto, 0, v_node, []).is_some()
+            let r_au = read_parquet_ranged(cache, "mem://v_auto.parquet", [], [])?
+            assert r_au.chunks[0].columns[1].get_value(0).key_eq(.Varchar("100"))
+            assert r_au.chunks[0].columns[1].get_value(1).key_eq(.Varchar("200"))
+        }
+    }
+    cache.release()
+    mh.release()
+    let _ = run_res?
+}
+
+test "w30d typed dremel nested reader subtree leaf projection and virtual columns" {
+    // Build a synthetic ParquetSchemaNode tree for: OPTIONAL STRUCT s { a: INT64, b: VARCHAR }, OPTIONAL LIST nums
+    let leaves: Vec<ParquetLeaf> = [
+        ParquetLeaf { name: "s.a", physical_type: .Int64, logical_type: .Int64, max_def_level: 2u16, max_rep_level: 0u16, type_length: 0 },
+        ParquetLeaf { name: "s.b", physical_type: .ByteArray, logical_type: .Varchar, max_def_level: 2u16, max_rep_level: 0u16, type_length: 0 },
+        ParquetLeaf { name: "nums.list.element", physical_type: .Int64, logical_type: .Int64, max_def_level: 3u16, max_rep_level: 1u16, type_length: 0 },
+    ]
+    let nodes: Vec<ParquetSchemaNode> = [
+        // 0: s (OPTIONAL STRUCT)
+        ParquetSchemaNode { name: "s", repetition: 1, num_children: 2, logical_kind: 1u8, def_level: 1u16, rep_level: 0u16, leaf_idx: -1, child_indices: [1, 2] },
+        // 1: s.a
+        ParquetSchemaNode { name: "a", repetition: 1, num_children: 0, logical_kind: 0u8, def_level: 2u16, rep_level: 0u16, leaf_idx: 0 },
+        // 2: s.b
+        ParquetSchemaNode { name: "b", repetition: 1, num_children: 0, logical_kind: 0u8, def_level: 2u16, rep_level: 0u16, leaf_idx: 1 },
+        // 3: nums (OPTIONAL 3-level LIST)
+        ParquetSchemaNode { name: "nums", repetition: 1, num_children: 1, logical_kind: 2u8, def_level: 1u16, rep_level: 0u16, leaf_idx: -1, child_indices: [4] },
+        // 4: list (REPEATED group)
+        ParquetSchemaNode { name: "list", repetition: 2, num_children: 1, logical_kind: 1u8, def_level: 2u16, rep_level: 1u16, leaf_idx: -1, child_indices: [5] },
+        // 5: element (OPTIONAL leaf)
+        ParquetSchemaNode { name: "element", repetition: 1, num_children: 0, logical_kind: 0u8, def_level: 3u16, rep_level: 1u16, leaf_idx: 2 },
+    ]
+    assert parquet_schema_node_sql_type(nodes.view_of(), leaves.view_of(), 0) == "STRUCT(a BIGINT, b VARCHAR)"
+    assert parquet_schema_node_sql_type(nodes.view_of(), leaves.view_of(), 3) == "BIGINT[]"
+
+    // Row 0: s={a:10, b:"hi"}, nums=[1, 2]; Row 1: s=NULL, nums=[]; Row 2: s={a:30, b:NULL}, nums=NULL
+    let st_a: Vec<DremelEntry> = [
+        DremelEntry { val: .Int64(10), def: 2u16, rep: 0u16 },
+        DremelEntry { val: .Null, def: 0u16, rep: 0u16 },
+        DremelEntry { val: .Int64(30), def: 2u16, rep: 0u16 },
+    ]
+    let st_b: Vec<DremelEntry> = [
+        DremelEntry { val: .Varchar("hi"), def: 2u16, rep: 0u16 },
+        DremelEntry { val: .Null, def: 0u16, rep: 0u16 },
+        DremelEntry { val: .Null, def: 1u16, rep: 0u16 },
+    ]
+    let st_n: Vec<DremelEntry> = [
+        DremelEntry { val: .Int64(1), def: 3u16, rep: 0u16 },
+        DremelEntry { val: .Int64(2), def: 3u16, rep: 1u16 },
+        DremelEntry { val: .Null, def: 1u16, rep: 0u16 },
+        DremelEntry { val: .Null, def: 0u16, rep: 0u16 },
+    ]
+    let streams: Vec<Vec<DremelEntry>> = [move st_a, move st_b, move st_n]
+
+    // Subtree leaf projection: project ONLY `s.a` (prunes leaf `s.b`!)
+    let footer = ParquetFooter {
+        version: 2
+        num_rows: 3
+        leaves: leaves.clone()
+        row_groups: []
+        schema_nodes: nodes.clone()
+        root_children: [0, 3]
+        has_nested_cols: true
+    }
+    let fprune: Map<u64, Vec<str>> = Map.new()
+    fprune.insert(0, ["a"])
+    let plan = plan_parquet_subtree_projection(footer, [0], fprune)
+    assert plan.leaf_list == [0] // leaf 1 (`s.b`) and leaf 2 (`nums`) completely pruned!
+
+    let typed_s_pruned = assemble_typed_nested_column(
+        nodes.view_of(), leaves.view_of(), 0, streams.view_of(), plan.projected_leaf_set, plan.struct_field_filters, 3,
+    )
+    let vec_s_pruned = typed_nested_column_to_vector(typed_s_pruned)
+    assert vec_s_pruned.get_value(0).key_eq(.Varchar("{\"a\":10}"))
+    assert vec_s_pruned.get_value(1) is .Null
+    assert vec_s_pruned.get_value(2).key_eq(.Varchar("{\"a\":30}"))
+
+    // Typed LIST assembly: [1,2], [], NULL
+    let typed_l = assemble_typed_nested_column(
+        nodes.view_of(), leaves.view_of(), 3, streams.view_of(), Set.new(), Map.new(), 3,
+    )
+    let vec_l = typed_nested_column_to_vector(typed_l)
+    assert vec_l.get_value(0).key_eq(.Varchar("[1,2]"))
+    assert vec_l.get_value(1).key_eq(.Varchar("[]"))
+    assert vec_l.get_value(2) is .Null
+
+    // Virtual columns (`file_row_number` & `filename`)
+    let rn_vec = build_file_row_number_vector(100, 3)
+    assert rn_vec.get_value(0).key_eq(.Int64(100))
+    assert rn_vec.get_value(2).key_eq(.Int64(102))
+    let fn_vec = build_filename_vector("s3://bucket/data.parquet", 2)
+    assert fn_vec.get_value(1).key_eq(.Varchar("s3://bucket/data.parquet"))
+}
+
+test "w30d unified 256x19 csv dfa swar skip boundary handoff and nul bytes" {
+    let cache = CsvDfaCache.new()
+    let dial = CsvDfaDialect { delim0: ',', delim_len: 1u8, has_quote: true, quote: '"', has_escape: true, escape: '"' }
+    let dfa = cache.get_or_build(dial)
+    assert dfa.table.len() == 256 * 19
+    // Cache hit returns identical dialect hash
+    let dfa2 = cache.get_or_build(dial)
+    assert dfa2.dialect_hash == dfa.dialect_hash
+
+    // 1. Embedded NUL bytes preserved verbatim (never turned into spaces!)
+    let nul_csv: Vec<u8> = [
+        'a', ',', 'b', '\n',
+        'v', 'a', 'l', 0u8, '2', ',', '"', 0u8, 'w', 'o', 'r', 'l', 'd', 0u8, '"', '\n',
+    ]
+    let nul_rows = dfa_scan_csv_slice(dfa, nul_csv.view_of(), 0, nul_csv.len(), 0, 1, 0)
+    assert nul_rows.len() == 2
+    assert nul_rows[1].cells[0].bytes == ['v', 'a', 'l', 0u8, '2']
+    assert nul_rows[1].cells[1].bytes == [0u8, 'w', 'o', 'r', 'l', 'd', 0u8]
+
+    // 2. Exact block-scan boundary handoff across tiny buffer_size with quoted newlines & lone CR
+    let tricky = "id,txt\r\"1\",\"hello\r\nworld\"\r\"2\",\"line1\rline2\"\r\"3\",\"plain\"\r"
+    let tb: [u8] = tricky
+    let bounds = find_csv_parallel_boundaries(dfa, tb, 0, tb.len(), 16)
+    let total_rows: u64 = 0
+    for b in bounds {
+        let chunk_rows = dfa_scan_csv_slice(dfa, tb, b.0, b.1, 0, b.2, 0)
+        total_rows += chunk_rows.len()
+    }
+    assert total_rows == 4
+
+    // 3. SWAR skip over long unquoted lines + comment lines + escape_mode='anywhere'
+    let esc_dial = CsvDfaDialect {
+        delim0: ',', delim_len: 1u8, has_quote: true, quote: '"',
+        has_escape: true, escape: '\\', comment: '#', escape_anywhere: true,
+    }
+    let edfa = cache.get_or_build(esc_dial)
+    let esc_csv = "# comment line ignored\na,b\nhello\\,world,abcdefghijklmnop1234567890\n"
+    let eb: [u8] = esc_csv
+    let erows = dfa_scan_csv_slice(edfa, eb, 0, eb.len(), 0, 1, 0)
+    assert erows.len() == 2
+    assert csv_cell_bytes_to_str(erows[1].cells[0].bytes.view_of()) == "hello,world"
+    assert csv_cell_bytes_to_str(erows[1].cells[1].bytes.view_of()) == "abcdefghijklmnop1234567890"
+}
+
+test "w30d clevercsv multi-hypothesis sniffer dialect types temporal and headers" {
+    // 1. Semicolon-delimited file with European comma decimals (CleverCSV T-score disambiguates ';' over ',')
+    let euro = "id;price;active\n1;12,50;true\n2;99,95;false\n3;0,25;true\n"
+    let eb: [u8] = euro
+    let sn1 = sniff_csv_bytes(eb, CsvOptions { decimal_separator: ',' })
+    assert sn1.delimiter == ";"
+    assert sn1.has_header
+    assert sn1.column_names == ["id", "price", "active"]
+    assert sn1.column_sql_types == ["BIGINT", "DOUBLE", "BOOLEAN"]
+
+    // 2. Tab-delimited file with dirty preamble + TIME + TIMESTAMPTZ
+    let tab = "Report Title\nGenerated Today\nid\twhen_t\twhen_ts\n1\t12:34:56\t2025-05-06 10:20:30+00\n2\t08:00:00.5\t2025-06-07 11:22:33Z\n"
+    let tb: [u8] = tab
+    let sn2 = sniff_csv_bytes(tb, CsvOptions.default())
+    assert sn2.delimiter == "\t"
+    assert sn2.skip_rows == 2
+    assert sn2.has_header
+    assert sn2.column_sql_types == ["BIGINT", "TIME", "TIMESTAMPTZ"]
+
+    // 3. Date format disambiguation (%m/%d/%Y vs %d/%m/%Y) across full sample
+    let dmy = "d\n05/06/2019\n25/06/2019\n30/06/2019\n"
+    let db: [u8] = dmy
+    let sn3 = sniff_csv_bytes(db, CsvOptions.default())
+    assert sn3.column_sql_types == ["DATE"]
+    assert sn3.date_format == .Some("%d/%m/%Y")
+
+    // 4. auto_type_candidates (TINYINT, FLOAT, DECIMAL) + normalize_names + empty header completion
+    let typed = "First Name,,Score,Tiny\nAlice,x,12.345,7\nBob,y,98.765,-12\n"
+    let tyb: [u8] = typed
+    let sn4 = sniff_csv_bytes(tyb, CsvOptions {
+        normalize_names: true
+        auto_type_candidates: ["TINYINT", "DECIMAL", "VARCHAR"]
+    })
+    assert sn4.column_names == ["first_name", "column1", "score", "tiny"]
+    assert sn4.column_sql_types == ["VARCHAR", "VARCHAR", "DECIMAL(18,3)", "TINYINT"]
+}

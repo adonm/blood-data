@@ -196,6 +196,7 @@ pub struct ParquetWriteOptions {
     pub data_page_size_limit: u64 = 0
     pub write_page_index: bool = false
     pub write_timestamp_as_int96: bool = false
+    pub variant_columns: Vec<ParquetVariantColumnSpec> = []
 }
 
 priv struct PageLocInfo {
@@ -227,6 +228,137 @@ priv struct WrittenChunk {
     offset_index_offset: u64 = 0
     offset_index_length: u64 = 0
     write_ts_int96: bool = false
+    data_encoding: i32 = 0
+}
+
+priv fn v2_data_encoding(ty: columnar.LogicalType, write_ts_int96: bool) -> i32 {
+    match ty {
+        .Int64 | .Date => 5 // DELTA_BINARY_PACKED
+        .Timestamp => if write_ts_int96 { 0 } else { 5 }
+        .Varchar | .Blob => 6 // DELTA_LENGTH_BYTE_ARRAY
+        _ => 0 // PLAIN
+    }
+}
+
+priv fn u64_bit_width(v: u64) -> u8 {
+    let bw: u8 = 0u8
+    let x = v
+    while x > 0u64 {
+        bw += 1u8
+        x >>= 1
+    }
+    bw
+}
+
+priv fn encode_delta_binary_packed(vals: [i64], mut out: std.bytes.Bytes) {
+    let block_size: u64 = 128
+    let mbs: u64 = 4
+    let vals_per_mb: u64 = 32
+    t_write_varint(mut out, block_size)
+    t_write_varint(mut out, mbs)
+    t_write_varint(mut out, vals.len())
+    if vals.is_empty() {
+        t_write_i64(mut out, 0)
+        return
+    }
+    t_write_i64(mut out, vals[0])
+    if vals.len() <= 1 { return }
+    let idx: u64 = 1
+    let prev = vals[0]
+    while idx < vals.len() {
+        let count = std.num.min(block_size, vals.len() - idx)
+        let deltas: Vec<i64> = Vec.with_capacity(count)
+        let min_d = vals[idx].wrapping_sub(prev)
+        for k in 0..count {
+            let cur = vals[idx + k]
+            let d = cur.wrapping_sub(prev)
+            if d < min_d { min_d = d }
+            deltas.push(d)
+            prev = cur
+        }
+        t_write_i64(mut out, min_d)
+        let bws: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        for m in 0..mbs {
+            let ms = m * vals_per_mb
+            if ms >= count { break }
+            let me = std.num.min(ms + vals_per_mb, count)
+            let max_u: u64 = 0
+            for j in ms..me {
+                let u = deltas[j].wrapping_sub(min_d).to_u64()
+                if u > max_u { max_u = u }
+            }
+            bws[m] = u64_bit_width(max_u)
+        }
+        for m in 0..mbs { out.push_byte(bws[m]) }
+        for m in 0..mbs {
+            let ms = m * vals_per_mb
+            if ms >= count { break }
+            let bw = bws[m].to_u64()
+            if bw == 0 { continue }
+            let mb_bytes = (vals_per_mb * bw + 7) / 8
+            let packed: Vec<u8> = Vec.with_capacity(mb_bytes)
+            for _ in 0..mb_bytes { packed.push(0u8) }
+            let bit_pos: u64 = 0
+            for k in 0..vals_per_mb {
+                let u: u64 = if ms + k < count { deltas[ms + k].wrapping_sub(min_d).to_u64() } else { 0u64 }
+                for b in 0..bw {
+                    if ((u >> b) & 1u64) != 0u64 {
+                        let bp = bit_pos + b
+                        packed[bp / 8] |= 1u8 << (bp % 8).to_u8()
+                    }
+                }
+                bit_pos += bw
+            }
+            out.push_bytes(packed.view_of())
+        }
+        idx += count
+    }
+}
+
+priv fn encode_v2_column_values(col: columnar.ColumnVector, enc: i32, mut out: std.bytes.Bytes) {
+    let n = col.len
+    if enc == 5 {
+        let vals: Vec<i64> = []
+        for r in 0..n {
+            if col.validity.is_valid(r) {
+                vals.push(col.ints[r])
+            }
+        }
+        encode_delta_binary_packed(vals.view_of(), mut out)
+    } else if enc == 6 {
+        let lens: Vec<i64> = []
+        match col.ty {
+            .Varchar => {
+                for r in 0..n {
+                    if col.validity.is_valid(r) {
+                        let sb: [u8] = col.strs[r]
+                        lens.push(sb.len().to_i64())
+                    }
+                }
+                encode_delta_binary_packed(lens.view_of(), mut out)
+                for r in 0..n {
+                    if col.validity.is_valid(r) {
+                        let sb: [u8] = col.strs[r]
+                        out.push_bytes(sb)
+                    }
+                }
+            }
+            .Blob => {
+                for r in 0..n {
+                    if col.validity.is_valid(r) {
+                        lens.push(col.blobs[r].len().to_i64())
+                    }
+                }
+                encode_delta_binary_packed(lens.view_of(), mut out)
+                for r in 0..n {
+                    if col.validity.is_valid(r) {
+                        out.push_bytes(col.blobs[r].view_of())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 priv struct WrittenRowGroup {
@@ -931,10 +1063,18 @@ priv fn encode_column_page_and_stats(
     }
 
     if use_v2 {
+        let v2_enc = v2_data_encoding(col.ty, write_ts_int96)
+        let v2_vals: Vec<u8> = if v2_enc != 0 {
+            let db = std.bytes.Bytes.new()
+            encode_v2_column_values(col, v2_enc, mut db)
+            std.bytes.Bytes.into_vec(move db)
+        } else {
+            std.bytes.Bytes.into_vec(move val_buf)
+        }
         let def_raw = encode_rle_def_levels_raw(col.validity, n)
         let is_comp = !(codec is .Uncompressed)
-        let comp_vals = compress_page_bytes(codec, val_buf.view_of())?
-        let uncomp_total = def_raw.len() + val_buf.len()
+        let comp_vals = compress_page_bytes(codec, v2_vals.view_of())?
+        let uncomp_total = def_raw.len() + v2_vals.len()
         let comp_total = def_raw.len() + comp_vals.len()
         let hdr = encode_data_page_v2_header(
             uncomp_total,
@@ -942,7 +1082,7 @@ priv fn encode_column_page_and_stats(
             n,
             stats.null_count,
             n,
-            0, // PLAIN
+            v2_enc,
             def_raw.len(),
             is_comp,
         )
@@ -1585,7 +1725,7 @@ priv fn write_column_chunk_thrift(mut out: std.bytes.Bytes, ch: WrittenChunk) {
         t_write_i32(mut out, ch.dict_encoding) // PLAIN_DICTIONARY (2) in V1 or RLE_DICTIONARY (8) in V2
     } else {
         t_write_list_hdr(mut out, 5u8, 1)
-        t_write_i32(mut out, 0) // PLAIN
+        t_write_i32(mut out, ch.data_encoding)
     }
     t_write_field_hdr(mut out, mut mlf, 3i16, 9u8)
     t_write_list_hdr(mut out, 8u8, ch.path_in_schema.len())
@@ -1892,6 +2032,9 @@ pub fn write_parquet_bytes_with_options(
     options: ParquetWriteOptions,
 ) -> Vec<u8> fails { Error } {
     validate_compression_level(options.codec, options.compression_level)?
+    if !options.variant_columns.is_empty() {
+        return write_parquet_bytes_with_variants(schema, chunks, options)?
+    }
     let ver_up = pw_ascii_upper(options.parquet_version.trim())
     let use_v2 = if ver_up == "V2" || ver_up == "2" {
         true
@@ -2083,6 +2226,7 @@ pub fn write_parquet_bytes_with_options(
                     geo_stats
                     page_locs: move plocs
                     write_ts_int96: is_int96_col
+                    data_encoding: if use_v2 { v2_data_encoding(col.ty, is_int96_col) } else { 0 }
                 })
             } else {
                 let data_off = file.len()
@@ -2116,6 +2260,7 @@ pub fn write_parquet_bytes_with_options(
                     geo_stats
                     page_locs: move plocs
                     write_ts_int96: is_int96_col
+                    data_encoding: if use_v2 { v2_data_encoding(col.ty, is_int96_col) } else { 0 }
                 })
             }
         }
@@ -2277,6 +2422,874 @@ pub fn write_parquet_bytes_with_options(
         for kv in options.kv_metadata {
             write_key_value_thrift(mut footer, kv.0, kv.1)
         }
+    }
+    t_write_field_hdr(mut footer, mut lf, 6i16, 8u8)
+    t_write_str(mut footer, "duckblood 0.9.0")
+    footer.push_byte(0u8)
+
+    let footer_len = footer.len().to_u32()
+    file.push_bytes(footer.view_of())
+    file.push_u32_le(footer_len)
+    file.push_bytes(b"PAR1")
+    std.bytes.Bytes.into_vec(move file)
+}
+
+priv fn pv_split_top_level_commas(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            continue
+        }
+        if c == '\'' { in_sq = true }
+        else if c == '"' { in_dq = true }
+        else if c == '(' || c == '[' || c == '<' { depth += 1 }
+        else if (c == ')' || c == ']' || c == '>') && depth > 0 { depth -= 1 }
+        else if c == ',' && depth == 0 {
+            let part: view str = s[start..i]
+            out.push(part.to_owned().trim())
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let tail: view str = s[start..s.len()]
+        let tr = tail.to_owned().trim()
+        if !tr.is_empty() { out.push(move tr) }
+    }
+    out
+}
+
+priv fn pv_parse_shred_node(
+    raw: str,
+    mut nodes: Vec<VariantShredNode>,
+    depth: u32,
+) -> u64 fails { Error } {
+    if depth >= VARIANT_SHRED_MAX_DEPTH {
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        return idx
+    }
+    let tr = raw.trim()
+    let up = pw_ascii_upper(tr)
+    if tr.is_empty() || up == "NULL" || up == "SQLNULL" || up == "VARIANT" {
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        return idx
+    }
+    if up == "BIT" || up == "BIGNUM" || up == "JSON" || up == "INTERVAL" {
+        fail .Parquet { message: "Binder Error: VARIANT cannot be shredded on type $up in Parquet" }
+    }
+    if up == "MAP" || up.starts_with("MAP(") || up.starts_with("UNION(") {
+        fail .Parquet { message: "Binder Error: VARIANT can only be shredded on LIST/STRUCT/ANY/non-nested type" }
+    }
+    if up.ends_with("[]") {
+        let inner: view str = tr[0..(tr.len() - 2)]
+        let elem = pv_parse_shred_node(inner.to_owned(), mut nodes, depth + 1u32)?
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 2u8, sql_type: tr.clone(), elem_node: elem })
+        return idx
+    }
+    if up.starts_with("LIST(") && tr.ends_with(")") && tr.len() > 6 {
+        let inner: view str = tr[5..(tr.len() - 1)]
+        let elem = pv_parse_shred_node(inner.to_owned(), mut nodes, depth + 1u32)?
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 2u8, sql_type: tr.clone(), elem_node: elem })
+        return idx
+    }
+    if up.starts_with("STRUCT(") && tr.ends_with(")") && tr.len() > 8 {
+        let inner: view str = tr[7..(tr.len() - 1)]
+        let parts = pv_split_top_level_commas(inner.to_owned())
+        let fields: Vec<(str, u64)> = Vec.with_capacity(parts.len())
+        for p in parts {
+            let pb: [u8] = p
+            let name_end: u64 = 0
+            let fname = ""
+            if !pb.is_empty() && pb[0] == '"' {
+                let i: u64 = 1
+                while i < pb.len() && pb[i] != '"' { i += 1 }
+                let fn_v: view str = p[1..i]
+                fname = fn_v.to_owned()
+                name_end = if i + 1 <= pb.len() { i + 1 } else { pb.len() }
+            } else {
+                let i: u64 = 0
+                while i < pb.len() && pb[i] != ' ' && pb[i] != '\t' { i += 1 }
+                let fn_v: view str = p[0..i]
+                fname = fn_v.to_owned()
+                name_end = i
+            }
+            let fty_v: view str = p[name_end..p.len()]
+            let fnode = pv_parse_shred_node(fty_v.to_owned().trim(), mut nodes, depth + 1u32)?
+            fields.push((move fname, fnode))
+        }
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 3u8, sql_type: tr.clone(), fields: move fields })
+        return idx
+    }
+    let idx = nodes.len()
+    nodes.push(VariantShredNode { kind: 1u8, sql_type: move up })
+    idx
+}
+
+/// Parse an explicit SQL `SHREDDING` specification string (e.g. `INT`, `STRUCT(a INT, b VARCHAR)`, `INT[]`, `NULL`).
+pub fn parse_variant_shred_schema(sql_type: str) -> VariantShredSchema fails { Error } {
+    let nodes: Vec<VariantShredNode> = []
+    let root = pv_parse_shred_node(sql_type, mut nodes, 0u32)?
+    VariantShredSchema { nodes: move nodes, root }
+}
+
+priv fn pv_prim_type_label(v: VariantVal) -> Option<str> {
+    match v {
+        .Null => .None
+        .Bool(_) => .Some("BOOLEAN")
+        .Int8(_) => .Some("TINYINT")
+        .Int16(_) => .Some("SMALLINT")
+        .Int32(_) => .Some("INTEGER")
+        .Int64(_) => .Some("BIGINT")
+        .Float(_) => .Some("FLOAT")
+        .Double(_) => .Some("DOUBLE")
+        .Date(_) => .Some("DATE")
+        .TimeMicros(_) => .Some("TIME")
+        .TimestampMicrosNtz(_) => .Some("TIMESTAMP")
+        .TimestampMicrosTz(_) => .Some("TIMESTAMPTZ")
+        .TimestampNanosNtz(_) => .Some("TIMESTAMP_NS")
+        .TimestampNanosTz(_) => .Some("TIMESTAMPTZ_NS")
+        .Binary(_) => .Some("BLOB")
+        .String(_) => .Some("VARCHAR")
+        .Uuid(_) => .Some("UUID")
+        .Decimal4 { .. } | .Decimal8 { .. } | .Decimal16 { .. } => .None
+        .Array(_) | .Object(_) => .None
+    }
+}
+
+priv fn pv_infer_node(vals: [VariantVal], mut nodes: Vec<VariantShredNode>, depth: u32) -> u64 {
+    if depth >= VARIANT_SHRED_MAX_DEPTH || vals.is_empty() {
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        return idx
+    }
+    let non_null: u64 = 0
+    let all_obj = true
+    let all_arr = true
+    let prim_ty: Option<str> = .None
+    let prim_conflict = false
+    for v in vals {
+        if v is .Null { continue }
+        non_null += 1
+        match v {
+            .Object(_) => { all_arr = false; prim_conflict = true }
+            .Array(_) => { all_obj = false; prim_conflict = true }
+            other => {
+                all_obj = false
+                all_arr = false
+                match pv_prim_type_label(other) {
+                    .None => prim_conflict = true
+                    .Some(pt) => match prim_ty {
+                        .None => prim_ty = .Some(pt)
+                        .Some(cur) if cur == pt => {}
+                        .Some(cur) => {
+                            if (cur == "TINYINT" || cur == "SMALLINT" || cur == "INTEGER" || cur == "BIGINT")
+                                && (pt == "TINYINT" || pt == "SMALLINT" || pt == "INTEGER" || pt == "BIGINT")
+                            {
+                                prim_ty = .Some("BIGINT")
+                            } else {
+                                prim_conflict = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if non_null == 0 {
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        return idx
+    }
+    if all_obj {
+        let field_map: Map<str, Vec<VariantVal>> = Map.new()
+        let key_order: Vec<str> = []
+        for v in vals {
+            if v is .Object(fs) {
+                for f in fs {
+                    if f.0.is_empty() { continue }
+                    if field_map.get_view(f.0).is_none() {
+                        key_order.push(f.0.clone())
+                        field_map.insert(f.0.clone(), [f.1.clone()])
+                    } else {
+                        let cur_v = field_map.lookup(f.0) ?? []
+                        cur_v.push(f.1.clone())
+                        field_map.insert(f.0.clone(), move cur_v)
+                    }
+                }
+            }
+        }
+        if key_order.is_empty() || key_order.len() > 300 {
+            let idx = nodes.len()
+            nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+            return idx
+        }
+        key_order.sort_by { a, b => pv_cmp_utf8_unsigned(a, b) }
+        let sfields: Vec<(str, u64)> = Vec.with_capacity(key_order.len())
+        for k in key_order {
+            let fvals = field_map.lookup(k) ?? []
+            let fn_idx = pv_infer_node(fvals.view_of(), mut nodes, depth + 1u32)
+            sfields.push((k.clone(), fn_idx))
+        }
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 3u8, sql_type: "STRUCT", fields: move sfields })
+        return idx
+    }
+    if all_arr {
+        let elems: Vec<VariantVal> = []
+        for v in vals {
+            if v is .Array(es) {
+                for e in es { elems.push(e.clone()) }
+            }
+        }
+        let en = pv_infer_node(elems.view_of(), mut nodes, depth + 1u32)
+        let idx = nodes.len()
+        nodes.push(VariantShredNode { kind: 2u8, sql_type: "LIST", elem_node: en })
+        return idx
+    }
+    if !prim_conflict {
+        if prim_ty is .Some(pt) {
+            let idx = nodes.len()
+            nodes.push(VariantShredNode { kind: 1u8, sql_type: pt })
+            return idx
+        }
+    }
+    let idx = nodes.len()
+    nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+    idx
+}
+
+/// Infer an automatic Variant shredding schema from a sample of first-row-group `VariantVal`s
+/// (capped at depth 32, max 300 fields, never auto-shreds DECIMAL).
+pub fn infer_variant_shred_schema(vals: [VariantVal]) -> VariantShredSchema {
+    let nodes: Vec<VariantShredNode> = []
+    let root = pv_infer_node(vals, mut nodes, 0u32)
+    VariantShredSchema { nodes: move nodes, root }
+}
+
+// ============================================================================
+// Parquet Variant & Shredding Writer (Unshredded, Explicit SHREDDING, Auto)
+// ============================================================================
+
+priv fn encode_rle_u16_levels(levels: [u16], max_level: u16) -> Vec<u8> {
+    let bw = def_level_bit_width(max_level)
+    if bw == 0u32 || levels.is_empty() { return [] }
+    let byte_w: u64 = (bw.to_u64() + 7) / 8
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < levels.len() {
+        let v = levels[i]
+        let j = i + 1
+        while j < levels.len() && levels[j] == v && (j - i) < 16384 {
+            j += 1
+        }
+        let run = j - i
+        t_write_varint(mut out, run << 1)
+        for b in 0..byte_w {
+            out.push_byte(((v.to_u64() >> (b * 8)) & 0xFFu64).to_u8())
+        }
+        i = j
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_variant_group_schema_thrift(mut out: std.bytes.Bytes, name: str, num_children: i32, field_id: i32, repetition: i32) {
+    let lf: i16 = 0i16
+    t_write_field_hdr(mut out, mut lf, 3i16, 5u8)
+    t_write_i32(mut out, repetition)
+    t_write_field_hdr(mut out, mut lf, 4i16, 8u8)
+    t_write_str(mut out, name)
+    t_write_field_hdr(mut out, mut lf, 5i16, 5u8)
+    t_write_i32(mut out, num_children)
+    if field_id >= 0 {
+        t_write_field_hdr(mut out, mut lf, 9i16, 5u8)
+        t_write_i32(mut out, field_id)
+    }
+    // LogicalType.VARIANT (field 16) { 1: i8 specification_version = 1 }
+    t_write_field_hdr(mut out, mut lf, 10i16, 12u8)
+    let ulf: i16 = 0i16
+    t_write_field_hdr(mut out, mut ulf, 16i16, 12u8)
+    let vlf: i16 = 0i16
+    t_write_field_hdr(mut out, mut vlf, 1i16, 3u8) // BYTE (i8)
+    out.push_byte(1u8)
+    out.push_byte(0u8) // stop VariantType
+    out.push_byte(0u8) // stop LogicalType
+    out.push_byte(0u8) // stop SchemaElement
+}
+
+priv fn pv_sql_type_to_logical(sql_ty: str) -> columnar.LogicalType {
+    let u = pw_ascii_upper(sql_ty.trim())
+    if u == "BOOL" || u == "BOOLEAN" { return .Bool }
+    if u == "DATE" { return .Date }
+    if u.starts_with("TIMESTAMP") { return .Timestamp }
+    if u == "FLOAT" || u == "REAL" || u == "DOUBLE" || u.starts_with("DECIMAL") { return .Float64 }
+    if u == "TINYINT" || u == "SMALLINT" || u == "INT" || u == "INTEGER" || u == "BIGINT"
+        || u == "INT8" || u == "INT16" || u == "INT32" || u == "INT64"
+    {
+        return .Int64
+    }
+    if u == "BLOB" || u == "BINARY" || u == "BYTEA" { return .Blob }
+    .Varchar
+}
+
+priv fn pv_try_shred_prim(v: VariantVal, target_ty: columnar.LogicalType) -> Option<columnar.Value> {
+    match (v, target_ty) {
+        (.Bool(b), .Bool) => .Some(.Bool(b))
+        (.Int8(x), .Int64) => .Some(.Int64(x.to_i64()))
+        (.Int16(x), .Int64) => .Some(.Int64(x.to_i64()))
+        (.Int32(x), .Int64) => .Some(.Int64(x.to_i64()))
+        (.Int64(x), .Int64) => .Some(.Int64(x))
+        (.Float(bits), .Float64) => .Some(.Float64(std.f32.from_bits(bits).to_f64()))
+        (.Double(bits), .Float64) => .Some(.Float64(std.f64.from_bits(bits)))
+        (.Date(d), .Date) => .Some(.Date(d.to_i64()))
+        (.TimestampMicrosNtz(us), .Timestamp) => .Some(.Timestamp(us))
+        (.TimestampMicrosTz(us), .Timestamp) => .Some(.Timestamp(us))
+        (.String(s), .Varchar) => .Some(.Varchar(s.clone()))
+        (.Binary(bs), .Blob) => .Some(.Blob(bs.clone()))
+        _ => .None
+    }
+}
+
+priv fn encode_leaf_with_def_levels(
+    col: columnar.ColumnVector,
+    def_levels: [u16],
+    max_def: u16,
+    codec: ParquetCodec,
+    use_v2: bool,
+) -> (Vec<u8>, u64, ColumnStats) fails { Error } {
+    if max_def == 1u16 {
+        return encode_column_page_and_stats(col, codec, use_v2, false)?
+    }
+    // Encode PLAIN non-null values + custom multi-level RLE definition levels
+    let n = col.len
+    let stats = ColumnStats { has_null_count: true, null_count: 0 }
+    let val_buf = std.bytes.Bytes.new()
+    let bool_byte: u8 = 0u8
+    let bool_bits: u8 = 0u8
+    let have_mm = false
+    let min_i: i64 = 0
+    let max_i: i64 = 0
+    let min_f: f64 = 0.0
+    let max_f: f64 = 0.0
+    let min_b = false
+    let max_b = false
+    let min_s = ""
+    let max_s = ""
+    let min_blob: Vec<u8> = []
+    let max_blob: Vec<u8> = []
+    for r in 0..n {
+        if !col.validity.is_valid(r) {
+            stats.null_count += 1
+            continue
+        }
+        match col.ty {
+            .Bool => {
+                let bv = col.bools[r] != 0u8
+                if bv { bool_byte |= 1u8 << bool_bits }
+                bool_bits += 1u8
+                if bool_bits == 8u8 { val_buf.push_byte(bool_byte); bool_byte = 0u8; bool_bits = 0u8 }
+                if !have_mm { min_b = bv; max_b = bv; have_mm = true }
+                else { if !bv { min_b = false }; if bv { max_b = true } }
+            }
+            .Date => {
+                let iv = col.ints[r]
+                val_buf.push_u32_le(iv.to_i32().to_u32())
+                if !have_mm { min_i = iv; max_i = iv; have_mm = true }
+                else { if iv < min_i { min_i = iv }; if iv > max_i { max_i = iv } }
+            }
+            .Int64 | .Timestamp => {
+                let iv = col.ints[r]
+                val_buf.push_u64_le(iv.to_u64())
+                if !have_mm { min_i = iv; max_i = iv; have_mm = true }
+                else { if iv < min_i { min_i = iv }; if iv > max_i { max_i = iv } }
+            }
+            .Float64 => {
+                let fv = col.floats[r]
+                val_buf.push_u64_le(std.f64.to_bits(fv))
+                if !std.f64.is_nan(fv) {
+                    if !have_mm { min_f = fv; max_f = fv; have_mm = true }
+                    else { if fv < min_f { min_f = fv }; if fv > max_f { max_f = fv } }
+                }
+            }
+            .Varchar => {
+                let s = col.strs[r]
+                let sb: [u8] = s
+                val_buf.push_u32_le(sb.len().to_u32())
+                val_buf.push_bytes(sb)
+                if !have_mm { min_s = s.clone(); max_s = s.clone(); have_mm = true }
+                else { if s < min_s { min_s = s.clone() }; if s > max_s { max_s = s.clone() } }
+            }
+            .Blob => {
+                let bs = col.blobs[r].view_of()
+                val_buf.push_u32_le(bs.len().to_u32())
+                val_buf.push_bytes(bs)
+                if !have_mm { min_blob = col.blobs[r].clone(); max_blob = col.blobs[r].clone(); have_mm = true }
+                else {
+                    if cmp_bytes_unsigned_lex(bs, min_blob.view_of()) < 0 { min_blob = col.blobs[r].clone() }
+                    if cmp_bytes_unsigned_lex(bs, max_blob.view_of()) > 0 { max_blob = col.blobs[r].clone() }
+                }
+            }
+            .Null => { val_buf.push_u32_le(0u32) }
+        }
+    }
+    if col.ty is .Bool && bool_bits > 0u8 { val_buf.push_byte(bool_byte) }
+    if have_mm {
+        stats.has_min_max = true
+        stats.min_is_exact = true
+        stats.max_is_exact = true
+        stats.has_min_is_exact = true
+        stats.has_max_is_exact = true
+        match col.ty {
+            .Bool => { stats.min_bytes = [if min_b { 1u8 } else { 0u8 }]; stats.max_bytes = [if max_b { 1u8 } else { 0u8 }] }
+            .Date => {
+                let b1 = std.bytes.Bytes.with_capacity(4); b1.push_u32_le(min_i.to_i32().to_u32())
+                let b2 = std.bytes.Bytes.with_capacity(4); b2.push_u32_le(max_i.to_i32().to_u32())
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+            .Int64 | .Timestamp => {
+                let b1 = std.bytes.Bytes.with_capacity(8); b1.push_u64_le(min_i.to_u64())
+                let b2 = std.bytes.Bytes.with_capacity(8); b2.push_u64_le(max_i.to_u64())
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+            .Float64 => {
+                let b1 = std.bytes.Bytes.with_capacity(8); b1.push_u64_le(std.f64.to_bits(min_f))
+                let b2 = std.bytes.Bytes.with_capacity(8); b2.push_u64_le(std.f64.to_bits(max_f))
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+            .Varchar => { stats.min_bytes = std.bytes.of_str(min_s); stats.max_bytes = std.bytes.of_str(max_s) }
+            .Blob => { finalize_blob_stats_truncated(mut stats, min_blob.view_of(), max_blob.view_of()) }
+            _ => { stats.has_min_max = false }
+        }
+    }
+    let def_raw = encode_rle_u16_levels(def_levels, max_def)
+    if use_v2 {
+        let is_comp = !(codec is .Uncompressed)
+        let comp_vals = compress_page_bytes(codec, val_buf.view_of())?
+        let uncomp_total = def_raw.len() + val_buf.len()
+        let comp_total = def_raw.len() + comp_vals.len()
+        let hdr = encode_data_page_v2_header(uncomp_total, comp_total, n, stats.null_count, n, 0, def_raw.len(), is_comp)
+        let out = std.bytes.Bytes.with_capacity(hdr.len() + comp_total)
+        out.push_bytes(hdr.view_of())
+        out.push_bytes(def_raw.view_of())
+        out.push_bytes(comp_vals.view_of())
+        return (std.bytes.Bytes.into_vec(move out), uncomp_total, stats)
+    }
+    let page = std.bytes.Bytes.new()
+    if max_def > 0u16 {
+        page.push_u32_le(def_raw.len().to_u32())
+        page.push_bytes(def_raw.view_of())
+    }
+    page.push_bytes(val_buf.view_of())
+    let raw_page = std.bytes.Bytes.into_vec(move page)
+    let comp_page = compress_page_bytes(codec, raw_page.view_of())?
+    let hdr = encode_data_page_v1_header(raw_page.len(), comp_page.len(), n, 0)
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + comp_page.len())
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(comp_page.view_of())
+    (std.bytes.Bytes.into_vec(move out), raw_page.len(), stats)
+}
+
+priv struct VariantLeafPlan {
+    path: Vec<str>
+    ty: columnar.LogicalType
+    max_def: u16
+    col: columnar.ColumnVector
+    defs: Vec<u16>
+}
+
+priv fn write_parquet_bytes_with_variants(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    options: ParquetWriteOptions,
+) -> Vec<u8> fails { Error } {
+    let ver_up = pw_ascii_upper(options.parquet_version.trim())
+    let use_v2 = ver_up == "V2" || ver_up == "2"
+    let codec = options.codec
+    let rg_cap = std.num.max(options.row_group_rows, 1)
+
+    let combined = columnar.DataChunk.empty_for_schema(schema)
+    for i in 0..chunks.len() { combined.append(chunks[i]) }
+    let total_rows = combined.row_count
+
+    // Resolve shredding schema per Variant column (explicit or auto from first row group)
+    let vspec_by_col: Map<u64, ParquetVariantColumnSpec> = Map.new()
+    for vs in options.variant_columns { vspec_by_col.insert(vs.col_idx, vs.clone()) }
+
+    let shred_by_col: Map<u64, VariantShredSchema> = Map.new()
+    for vs in options.variant_columns {
+        let su = pw_ascii_upper(vs.shred_type.trim())
+        if vs.auto_shred || su == "AUTO" {
+            let sample_n = std.num.min(total_rows, rg_cap)
+            let sample_vals: Vec<VariantVal> = Vec.with_capacity(sample_n)
+            for r in 0..sample_n {
+                if combined.columns[vs.col_idx].validity.is_valid(r) {
+                    sample_vals.push(variant_val_from_columnar(combined.columns[vs.col_idx].get_value(r)))
+                }
+            }
+            shred_by_col.insert(vs.col_idx, infer_variant_shred_schema(sample_vals.view_of()))
+        } else {
+            shred_by_col.insert(vs.col_idx, parse_variant_shred_schema(vs.shred_type)?)
+        }
+    }
+
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"PAR1")
+
+    let written_rgs: Vec<WrittenRowGroup> = []
+    let off: u64 = 0
+    while off < total_rows {
+        let take = std.num.min(rg_cap, total_rows - off)
+        let rg_slice = combined.slice_rows(off, take)
+        let rg_chunks: Vec<WrittenChunk> = []
+        let rg_uncomp: u64 = 0
+
+        for ci in 0..schema.len() {
+            let cname = schema.columns[ci].name
+            let col = rg_slice.columns[ci]
+            if vspec_by_col.get_view(ci).is_none() {
+                let data_off = file.len()
+                let (page_bytes, uncomp, stats) = encode_column_page_and_stats(col, codec, use_v2, false)?
+                let comp_len = page_bytes.len()
+                file.push_bytes(page_bytes.view_of())
+                rg_uncomp += uncomp
+                rg_chunks.push(WrittenChunk {
+                    path_in_schema: [cname.clone()]
+                    ty: col.ty
+                    codec
+                    num_values: take
+                    uncompressed_size: uncomp
+                    compressed_size: comp_len
+                    data_page_offset: data_off
+                    stats
+                    data_encoding: if use_v2 { v2_data_encoding(col.ty, false) } else { 0 }
+                })
+                continue
+            }
+
+            // Build Variant leaves for this row group
+            let sh = shred_by_col.lookup(ci) ?? VariantShredSchema { nodes: [VariantShredNode { kind: 0u8 }], root: 0 }
+            let root_node = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { VariantShredNode { kind: 0u8 } }
+            let row_vals: Vec<Option<VariantVal>> = Vec.with_capacity(take)
+            let all_keys: Vec<str> = []
+            let seen_keys: Set<str> = Set.new()
+            for r in 0..take {
+                if !col.validity.is_valid(r) {
+                    row_vals.push(.None)
+                } else {
+                    let vv = variant_val_from_columnar(col.get_value(r))
+                    pv_collect_keys(vv, mut all_keys, mut seen_keys)
+                    row_vals.push(.Some(move vv))
+                }
+            }
+            if root_node.kind == 3u8 {
+                for f in root_node.fields {
+                    if seen_keys.insert(f.0.clone()) { all_keys.push(f.0.clone()) }
+                }
+            }
+            all_keys.sort_by { a, b => pv_cmp_utf8_unsigned(a, b) }
+            let key_ids: Map<str, u64> = Map.new()
+            for ki in 0..all_keys.len() { key_ids.insert(all_keys[ki].clone(), ki) }
+            let shared_meta = encode_variant_metadata(all_keys.view_of())
+
+            let leaf_plans: Vec<VariantLeafPlan> = []
+            // Leaf 0: `metadata` (REQUIRED under OPTIONAL parent => max_def = 1)
+            let meta_col = columnar.ColumnVector.with_capacity(.Blob, take)
+            let meta_defs: Vec<u16> = Vec.with_capacity(take)
+            for r in 0..take {
+                if row_vals[r].is_none() {
+                    meta_col.push_null()
+                    meta_defs.push(0u16)
+                } else {
+                    meta_col.push_value(.Blob(shared_meta.clone()))
+                    meta_defs.push(1u16)
+                }
+            }
+            leaf_plans.push(VariantLeafPlan { path: [cname.clone(), "metadata"], ty: .Blob, max_def: 1u16, col: move meta_col, defs: move meta_defs })
+
+            if root_node.kind == 0u8 {
+                // Unshredded: `value` REQUIRED under OPTIONAL parent => max_def = 1
+                let val_col = columnar.ColumnVector.with_capacity(.Blob, take)
+                let val_defs: Vec<u16> = Vec.with_capacity(take)
+                for r in 0..take {
+                    match row_vals[r] {
+                        .None => { val_col.push_null(); val_defs.push(0u16) }
+                        .Some(vv) => { val_col.push_value(.Blob(encode_variant_value(vv, key_ids))); val_defs.push(1u16) }
+                    }
+                }
+                leaf_plans.push(VariantLeafPlan { path: [cname.clone(), "value"], ty: .Blob, max_def: 1u16, col: move val_col, defs: move val_defs })
+            } else if root_node.kind == 1u8 {
+                // Primitive shredded: `value` OPTIONAL (max_def=2) + `typed_value` OPTIONAL (max_def=2)
+                let target_lt = pv_sql_type_to_logical(root_node.sql_type)
+                let val_col = columnar.ColumnVector.with_capacity(.Blob, take)
+                let val_defs: Vec<u16> = Vec.with_capacity(take)
+                let tv_col = columnar.ColumnVector.with_capacity(target_lt, take)
+                let tv_defs: Vec<u16> = Vec.with_capacity(take)
+                for r in 0..take {
+                    match row_vals[r] {
+                        .None => {
+                            val_col.push_null(); val_defs.push(0u16)
+                            tv_col.push_null(); tv_defs.push(0u16)
+                        }
+                        .Some(vv) => match pv_try_shred_prim(vv, target_lt) {
+                            .Some(cv) => {
+                                val_col.push_null(); val_defs.push(1u16)
+                                tv_col.push_value(cv); tv_defs.push(2u16)
+                            }
+                            .None => {
+                                val_col.push_value(.Blob(encode_variant_value(vv, key_ids))); val_defs.push(2u16)
+                                tv_col.push_null(); tv_defs.push(1u16)
+                            }
+                        }
+                    }
+                }
+                leaf_plans.push(VariantLeafPlan { path: [cname.clone(), "value"], ty: .Blob, max_def: 2u16, col: move val_col, defs: move val_defs })
+                leaf_plans.push(VariantLeafPlan { path: [cname.clone(), "typed_value"], ty: target_lt, max_def: 2u16, col: move tv_col, defs: move tv_defs })
+            } else if root_node.kind == 3u8 {
+                // Struct shredded: top `value` (max_def=2) + per-field `{value, typed_value}` (max_def=3)
+                let shred_field_names: Set<str> = Set.new()
+                for f in root_node.fields { let _ = shred_field_names.insert(f.0.clone()) }
+                let val_col = columnar.ColumnVector.with_capacity(.Blob, take)
+                let val_defs: Vec<u16> = Vec.with_capacity(take)
+                let f_val_cols: Vec<columnar.ColumnVector> = []
+                let f_val_defs: Vec<Vec<u16>> = []
+                let f_tv_cols: Vec<columnar.ColumnVector> = []
+                let f_tv_defs: Vec<Vec<u16>> = []
+                let f_lts: Vec<columnar.LogicalType> = []
+                for f in root_node.fields {
+                    let fnd = sh.nodes[f.1]
+                    let flt: columnar.LogicalType = if fnd.kind == 1u8 { pv_sql_type_to_logical(fnd.sql_type) } else { .Varchar }
+                    f_lts.push(flt)
+                    f_val_cols.push(columnar.ColumnVector.with_capacity(.Blob, take))
+                    f_val_defs.push(Vec.with_capacity(take))
+                    f_tv_cols.push(columnar.ColumnVector.with_capacity(flt, take))
+                    f_tv_defs.push(Vec.with_capacity(take))
+                }
+                for r in 0..take {
+                    match row_vals[r] {
+                        .None => {
+                            val_col.push_null(); val_defs.push(0u16)
+                            for fi in 0..root_node.fields.len() {
+                                f_val_cols[fi].push_null(); f_val_defs[fi].push(0u16)
+                                f_tv_cols[fi].push_null(); f_tv_defs[fi].push(0u16)
+                            }
+                        }
+                        .Some(.Object(obj_fields)) => {
+                            let residual: Vec<(str, VariantVal)> = []
+                            let obj_map: Map<str, VariantVal> = Map.new()
+                            for of in obj_fields {
+                                if shred_field_names.contains(of.0) {
+                                    obj_map.insert(of.0.clone(), of.1.clone())
+                                } else {
+                                    residual.push(of.clone())
+                                }
+                            }
+                            if residual.is_empty() {
+                                val_col.push_null(); val_defs.push(1u16)
+                            } else {
+                                val_col.push_value(.Blob(encode_variant_value(.Object(move residual), key_ids)))
+                                val_defs.push(2u16)
+                            }
+                            for fi in 0..root_node.fields.len() {
+                                let fname = root_node.fields[fi].0
+                                let fnd = sh.nodes[root_node.fields[fi].1]
+                                match obj_map.lookup(fname) {
+                                    .None => {
+                                        // Missing field: both null at def=2 (object present, field absent)
+                                        f_val_cols[fi].push_null(); f_val_defs[fi].push(2u16)
+                                        f_tv_cols[fi].push_null(); f_tv_defs[fi].push(2u16)
+                                    }
+                                    .Some(fv) => {
+                                        if fnd.kind == 1u8 {
+                                            match pv_try_shred_prim(fv, f_lts[fi]) {
+                                                .Some(cv) => {
+                                                    f_val_cols[fi].push_null(); f_val_defs[fi].push(2u16)
+                                                    f_tv_cols[fi].push_value(cv); f_tv_defs[fi].push(3u16)
+                                                }
+                                                .None => {
+                                                    f_val_cols[fi].push_value(.Blob(encode_variant_value(fv, key_ids))); f_val_defs[fi].push(3u16)
+                                                    f_tv_cols[fi].push_null(); f_tv_defs[fi].push(2u16)
+                                                }
+                                            }
+                                        } else {
+                                            f_val_cols[fi].push_value(.Blob(encode_variant_value(fv, key_ids))); f_val_defs[fi].push(3u16)
+                                            f_tv_cols[fi].push_null(); f_tv_defs[fi].push(2u16)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Some(non_obj) => {
+                            val_col.push_value(.Blob(encode_variant_value(non_obj, key_ids))); val_defs.push(2u16)
+                            for fi in 0..root_node.fields.len() {
+                                f_val_cols[fi].push_null(); f_val_defs[fi].push(1u16)
+                                f_tv_cols[fi].push_null(); f_tv_defs[fi].push(1u16)
+                            }
+                        }
+                    }
+                }
+                leaf_plans.push(VariantLeafPlan { path: [cname.clone(), "value"], ty: .Blob, max_def: 2u16, col: move val_col, defs: move val_defs })
+                for fi in 0..root_node.fields.len() {
+                    let fname = root_node.fields[fi].0
+                    let fnd = sh.nodes[root_node.fields[fi].1]
+                    leaf_plans.push(VariantLeafPlan {
+                        path: [cname.clone(), "typed_value", fname.clone(), "value"]
+                        ty: .Blob
+                        max_def: 3u16
+                        col: f_val_cols[fi].clone()
+                        defs: f_val_defs[fi].clone()
+                    })
+                    if fnd.kind == 1u8 {
+                        leaf_plans.push(VariantLeafPlan {
+                            path: [cname.clone(), "typed_value", fname.clone(), "typed_value"]
+                            ty: f_lts[fi]
+                            max_def: 3u16
+                            col: f_tv_cols[fi].clone()
+                            defs: f_tv_defs[fi].clone()
+                        })
+                    }
+                }
+            } else {
+                // Fallback for List shredding: emit unshredded `value`
+                let val_col = columnar.ColumnVector.with_capacity(.Blob, take)
+                let val_defs: Vec<u16> = Vec.with_capacity(take)
+                for r in 0..take {
+                    match row_vals[r] {
+                        .None => { val_col.push_null(); val_defs.push(0u16) }
+                        .Some(vv) => { val_col.push_value(.Blob(encode_variant_value(vv, key_ids))); val_defs.push(1u16) }
+                    }
+                }
+                leaf_plans.push(VariantLeafPlan { path: [cname.clone(), "value"], ty: .Blob, max_def: 1u16, col: move val_col, defs: move val_defs })
+            }
+
+            for lp in move leaf_plans {
+                let data_off = file.len()
+                let (page_bytes, uncomp, stats) = encode_leaf_with_def_levels(lp.col, lp.defs.view_of(), lp.max_def, codec, use_v2)?
+                let comp_len = page_bytes.len()
+                file.push_bytes(page_bytes.view_of())
+                rg_uncomp += uncomp
+                rg_chunks.push(WrittenChunk {
+                    path_in_schema: move lp.path
+                    ty: lp.ty
+                    codec
+                    num_values: take
+                    uncompressed_size: uncomp
+                    compressed_size: comp_len
+                    data_page_offset: data_off
+                    stats
+                    data_encoding: if use_v2 && lp.max_def == 1u16 { v2_data_encoding(lp.ty, false) } else { 0 }
+                })
+            }
+        }
+        written_rgs.push(WrittenRowGroup { num_rows: take, total_byte_size: rg_uncomp, chunks: move rg_chunks })
+        off += take
+    }
+
+    // Count total SchemaElements in footer
+    let schema_elem_count: u64 = 1
+    for ci in 0..schema.len() {
+        if vspec_by_col.get_view(ci).is_none() {
+            schema_elem_count += 1
+        } else {
+            let sh = shred_by_col.lookup(ci) ?? VariantShredSchema { nodes: [VariantShredNode { kind: 0u8 }], root: 0 }
+            let rn = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { VariantShredNode { kind: 0u8 } }
+            if rn.kind == 1u8 {
+                schema_elem_count += 4 // group + metadata + value + typed_value
+            } else if rn.kind == 3u8 {
+                schema_elem_count += 4 // group + metadata + value + typed_value group
+                for f in rn.fields {
+                    let fnd = sh.nodes[f.1]
+                    schema_elem_count += if fnd.kind == 1u8 { 3 } else { 2 } // field group + value (+ typed_value)
+                }
+            } else {
+                schema_elem_count += 3 // group + metadata + value
+            }
+        }
+    }
+
+    let footer = std.bytes.Bytes.new()
+    let lf: i16 = 0i16
+    t_write_field_hdr(mut footer, mut lf, 1i16, 5u8)
+    t_write_i32(mut footer, if use_v2 { 2 } else { 1 })
+    t_write_field_hdr(mut footer, mut lf, 2i16, 9u8)
+    t_write_list_hdr(mut footer, 12u8, schema_elem_count)
+    write_schema_element_thrift(mut footer, "duckblood_schema", true, schema.len().to_i32(), -1, 0, .Null, .None, .None, false)
+
+    let next_fid: i32 = 1
+    for ci in 0..schema.len() {
+        let cname = schema.columns[ci].name
+        if vspec_by_col.get_view(ci).is_none() {
+            let fid = next_fid; next_fid += 1
+            write_schema_element_thrift(mut footer, cname, false, 0, fid, 1, schema.columns[ci].ty, .None, options.timestamp_is_adjusted_to_utc, options.write_timestamp_as_int96)
+            continue
+        }
+        let sh = shred_by_col.lookup(ci) ?? VariantShredSchema { nodes: [VariantShredNode { kind: 0u8 }], root: 0 }
+        let rn = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { VariantShredNode { kind: 0u8 } }
+        let gfid = next_fid; next_fid += 1
+        if rn.kind == 1u8 {
+            write_variant_group_schema_thrift(mut footer, cname, 3, gfid, 1)
+            write_schema_element_thrift(mut footer, "metadata", false, 0, -1, 0, .Blob, .None, .None, false)
+            write_schema_element_thrift(mut footer, "value", false, 0, -1, 1, .Blob, .None, .None, false)
+            let tlt = pv_sql_type_to_logical(rn.sql_type)
+            write_schema_element_thrift(mut footer, "typed_value", false, 0, -1, 1, tlt, .None, options.timestamp_is_adjusted_to_utc, false)
+        } else if rn.kind == 3u8 {
+            write_variant_group_schema_thrift(mut footer, cname, 3, gfid, 1)
+            write_schema_element_thrift(mut footer, "metadata", false, 0, -1, 0, .Blob, .None, .None, false)
+            write_schema_element_thrift(mut footer, "value", false, 0, -1, 1, .Blob, .None, .None, false)
+            write_schema_element_thrift(mut footer, "typed_value", false, rn.fields.len().to_i32(), -1, 1, .Null, .None, .None, false)
+            for f in rn.fields {
+                let fnd = sh.nodes[f.1]
+                let nch: i32 = if fnd.kind == 1u8 { 2 } else { 1 }
+                write_schema_element_thrift(mut footer, f.0, false, nch, -1, 0, .Null, .None, .None, false)
+                write_schema_element_thrift(mut footer, "value", false, 0, -1, 1, .Blob, .None, .None, false)
+                if fnd.kind == 1u8 {
+                    let flt = pv_sql_type_to_logical(fnd.sql_type)
+                    write_schema_element_thrift(mut footer, "typed_value", false, 0, -1, 1, flt, .None, options.timestamp_is_adjusted_to_utc, false)
+                }
+            }
+        } else {
+            write_variant_group_schema_thrift(mut footer, cname, 2, gfid, 1)
+            write_schema_element_thrift(mut footer, "metadata", false, 0, -1, 0, .Blob, .None, .None, false)
+            write_schema_element_thrift(mut footer, "value", false, 0, -1, 0, .Blob, .None, .None, false)
+        }
+    }
+
+    t_write_field_hdr(mut footer, mut lf, 3i16, 6u8)
+    t_write_i64(mut footer, total_rows.to_i64())
+    t_write_field_hdr(mut footer, mut lf, 4i16, 9u8)
+    t_write_list_hdr(mut footer, 12u8, written_rgs.len())
+    for rgi in 0..written_rgs.len() {
+        let rg = written_rgs[rgi]
+        let rlf: i16 = 0i16
+        t_write_field_hdr(mut footer, mut rlf, 1i16, 9u8)
+        t_write_list_hdr(mut footer, 12u8, rg.chunks.len())
+        for ci in 0..rg.chunks.len() { write_column_chunk_thrift(mut footer, rg.chunks[ci]) }
+        t_write_field_hdr(mut footer, mut rlf, 2i16, 6u8)
+        t_write_i64(mut footer, rg.total_byte_size.to_i64())
+        t_write_field_hdr(mut footer, mut rlf, 3i16, 6u8)
+        t_write_i64(mut footer, rg.num_rows.to_i64())
+        footer.push_byte(0u8)
+    }
+    if !options.kv_metadata.is_empty() {
+        t_write_field_hdr(mut footer, mut lf, 5i16, 9u8)
+        t_write_list_hdr(mut footer, 12u8, options.kv_metadata.len())
+        for kv in options.kv_metadata { write_key_value_thrift(mut footer, kv.0, kv.1) }
     }
     t_write_field_hdr(mut footer, mut lf, 6i16, 8u8)
     t_write_str(mut footer, "duckblood 0.9.0")
