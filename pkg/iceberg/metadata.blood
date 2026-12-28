@@ -18,6 +18,7 @@ pub struct Snapshot {
     pub timestamp_ms: i64
     pub manifest_list: str
     pub operation: str
+    pub summary: Map<str, str> = Map.new()
 }
 
 /// Parsed Apache Iceberg v1/v2 table metadata (`vN.metadata.json`).
@@ -168,11 +169,13 @@ pub fn parse_table_metadata_json(bytes: [u8]) -> TableMetadata fails { Error } {
             let ts = (try el.i64_or("timestamp-ms", 0)).ok() ?? 0
             let mlist = (try el.str_or("manifest-list", "")).ok() ?? ""
             let op = "append"
+            let summary: Map<str, str> = Map.new()
             let sum_opt: Option<std.json.Cursor> = try { el.opt_field("summary")? } catch {
                 std.json.Bad { .. } => .None
             }
             if sum_opt is .Some(scur) {
                 op = (try scur.str_or("operation", "append")).ok() ?? "append"
+                summary = parse_snapshot_summary(scur)
             }
             snapshots.push(Snapshot {
                 snapshot_id: sid
@@ -181,6 +184,7 @@ pub fn parse_table_metadata_json(bytes: [u8]) -> TableMetadata fails { Error } {
                 timestamp_ms: ts
                 manifest_list: move mlist
                 operation: move op
+                summary: move summary
             })
         }
     }
@@ -193,6 +197,20 @@ pub fn parse_table_metadata_json(bytes: [u8]) -> TableMetadata fails { Error } {
         fields
         snapshots
     }
+}
+
+priv fn parse_snapshot_summary(cur: std.json.Cursor) -> Map<str, str> {
+    let summary: Map<str, str> = Map.new()
+    let fields = cur
+    loop {
+        let next = try { fields.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(field) = next else { break }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => continue }
+        if key == "operation" { continue }
+        let value = try { field.value.as_str()? } catch { std.json.Bad { .. } => continue }
+        summary.insert(move key, move value)
+    }
+    summary
 }
 
 priv fn trim_trailing_slash(s: str) -> str {
@@ -850,6 +868,12 @@ priv fn encode_table_metadata_json(meta: TableMetadata) -> Vec<u8> {
         std.json.push_str(mut out, s.manifest_list)
         out.push_str(",\"summary\":{\"operation\":")
         std.json.push_str(mut out, s.operation)
+        for key in s.summary.keys_view() {
+            out.push_byte(',')
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            std.json.push_str(mut out, s.summary.get_view(key) ?? "")
+        }
         out.push_str("},\"schema-id\":0}")
     }
     out.push_str("],\"snapshot-log\":[")
@@ -864,6 +888,57 @@ priv fn encode_table_metadata_json(meta: TableMetadata) -> Vec<u8> {
     }
     out.push_str("],\"metadata-log\":[]}")
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_snapshot_summary(
+    snapshots: [Snapshot],
+    parent_id: i64,
+    file_size: i64,
+    records: i64,
+    position_delete: bool,
+) -> Map<str, str> fails { Error } {
+    let parent = for s in snapshots {
+        if s.snapshot_id == parent_id { break s.summary.clone() }
+    } else { Map.new() }
+    let summary: Map<str, str> = Map.new()
+    summary.insert("added-files-size", "$file_size")
+    let data_files = if position_delete { 0i64 } else { 1i64 }
+    let delete_files = 1i64 - data_files
+    let data_records = if position_delete { 0i64 } else { records }
+    let position_deletes = if position_delete { records } else { 0i64 }
+    if position_delete {
+        summary.insert("added-delete-files", "1")
+        summary.insert("added-position-delete-files", "1")
+        if records > 0 { summary.insert("added-position-deletes", "$records") }
+    } else {
+        summary.insert("added-data-files", "1")
+        if records > 0 { summary.insert("added-records", "$records") }
+    }
+    let totals: Vec<(str, i64)> = [
+        ("total-files-size", file_size),
+        ("total-data-files", data_files),
+        ("total-records", data_records),
+        ("total-delete-files", delete_files),
+        ("total-position-deletes", position_deletes),
+        ("total-equality-deletes", 0i64),
+    ]
+    for metric in totals {
+        // Old snapshots may omit optional totals. A write cannot infer them from its own delta.
+        let previous = if parent_id < 0 {
+            0i64
+        } else {
+            let .Some(value) = parent.get_view(metric.0) else { continue }
+            let .Some(n) = (try std.num.parse_i64(value)).ok() else { continue }
+            if n < 0 { continue }
+            n
+        }
+        if previous > std.i64.MAX - metric.1 {
+            fail .Metadata { message: "Iceberg snapshot metric '${metric.0}' exceeds BIGINT" }
+        }
+        let total = previous + metric.1
+        summary.insert(metric.0.clone(), "$total")
+    }
+    summary
 }
 
 /// Write or append a new Iceberg v2 snapshot (ZSTD Parquet data file + Avro OCF manifest
@@ -909,10 +984,11 @@ pub fn append_iceberg_snapshot(
     } catch {
         e => fail .Format(e)
     }
-    let _ = try { cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
-
     let total_rows: i64 = 0
     for ch in chunks { total_rows += ch.row_count.to_i64() }
+    let file_size = pq_bytes.len().to_i64()
+    let summary = write_snapshot_summary(prev_snaps.view_of(), parent_snap, file_size, total_rows, false)?
+    let _ = try { cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
     let (lowers, uppers) = compute_chunk_bounds(schema, chunks)
 
     // 2. Write Avro OCF manifest file (with required Apache Iceberg v2 header metadata).
@@ -933,7 +1009,7 @@ pub fn append_iceberg_snapshot(
         0i32,
         data_uri,
         total_rows,
-        pq_bytes.len().to_i64(),
+        file_size,
         lowers.view_of(),
         uppers.view_of(),
         mut m_blk,
@@ -984,6 +1060,7 @@ pub fn append_iceberg_snapshot(
         timestamp_ms: ts_ms
         manifest_list: ml_uri
         operation: "append"
+        summary
     })
     let new_meta = TableMetadata {
         format_version: 2i32
@@ -1047,6 +1124,9 @@ pub fn write_iceberg_position_deletes(
     } catch {
         e => fail .Format(e)
     }
+    let file_size = del_pq.len().to_i64()
+    let num_deletes = deleted_positions.len().to_i64()
+    let summary = write_snapshot_summary(old_meta.snapshots.view_of(), parent_snap, file_size, num_deletes, true)?
     let del_uri = "$root/data/delete-$snap_id.parquet"
     let _ = try { cache.put(del_uri, del_pq.view_of())? } catch { e => fail .Vfs(e) }
 
@@ -1057,8 +1137,8 @@ pub fn write_iceberg_position_deletes(
         next_ver,
         1i32,
         del_uri,
-        deleted_positions.len().to_i64(),
-        del_pq.len().to_i64(),
+        num_deletes,
+        file_size,
         [],
         [],
         mut m_blk,
@@ -1096,7 +1176,7 @@ pub fn write_iceberg_position_deletes(
         1i32,
         next_ver,
         snap_id,
-        deleted_positions.len().to_i64(),
+        num_deletes,
         mut ml_blk,
     )
     ml_cnt += 1
@@ -1112,6 +1192,7 @@ pub fn write_iceberg_position_deletes(
         timestamp_ms: ts_ms
         manifest_list: ml_uri
         operation: "overwrite"
+        summary
     })
     let new_meta = TableMetadata {
         format_version: 2i32

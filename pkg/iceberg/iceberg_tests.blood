@@ -34,6 +34,31 @@ test "iceberg v2 avro ocf snapshots manifest bounds pruning time travel and posi
         )?
         assert s1 != s2 && s2 != s3
 
+        let (meta, _) = load_table_metadata(oc, "s3://lake/ice/orders")?
+        let part1 = oc.read_all("s3://lake/ice/orders/data/part-$s1.parquet")?
+        let part2 = oc.read_all("s3://lake/ice/orders/data/part-$s2.parquet")?
+        let deletes = oc.read_all("s3://lake/ice/orders/data/delete-$s3.parquet")?
+        let first = meta.snapshots[0].summary
+        let second = meta.snapshots[1].summary
+        let third = meta.snapshots[2].summary
+        assert first.lookup("added-files-size") == .Some("${part1.len()}")
+        assert first.lookup("total-files-size") == .Some("${part1.len()}")
+        assert first.lookup("total-data-files") == .Some("1")
+        assert first.lookup("total-records") == .Some("4")
+        assert first.lookup("total-delete-files") == .Some("0")
+        assert second.lookup("added-files-size") == .Some("${part2.len()}")
+        assert second.lookup("total-files-size") == .Some("${part1.len() + part2.len()}")
+        assert second.lookup("added-records") == .Some("3")
+        assert second.lookup("total-records") == .Some("7")
+        assert third.lookup("added-files-size") == .Some("${deletes.len()}")
+        assert third.lookup("total-files-size") == .Some("${part1.len() + part2.len() + deletes.len()}")
+        assert third.lookup("total-records") == .Some("7")
+        assert third.lookup("total-data-files") == .Some("2")
+        assert third.lookup("total-delete-files") == .Some("1")
+        assert third.lookup("total-position-deletes") == .Some("2")
+        assert third.lookup("total-equality-deletes") == .Some("0")
+        assert third.lookup("added-records").is_none()
+
         // 1. Current snapshot (s3): 4 + 3 - 2 deleted = 5 rows!
         let cur = scan_iceberg_table(oc, "s3://lake/ice/orders", .None, [], [])?
         let rows_cur: u64 = 0
