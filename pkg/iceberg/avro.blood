@@ -320,6 +320,12 @@ priv fn avro_read_val(
 
 /// Decode all records from a standard Apache Avro Object Container File (`Obj\x01`, null/deflate/snappy).
 pub fn read_avro_ocf(bytes: [u8]) -> Vec<AvroVal> fails { Error } {
+    let (_, records) = read_avro_ocf_with_schema(bytes)?
+    records
+}
+
+/// Decode the writer schema alongside the rows, including for files with no data blocks.
+pub fn read_avro_ocf_with_schema(bytes: [u8]) -> (AvroSchemaArena, Vec<AvroVal>) fails { Error } {
     if bytes.len() < 24 || !(bytes[0] == 'O' && bytes[1] == 'b' && bytes[2] == 'j' && bytes[3] == 1u8) {
         fail .Avro { message: "missing Avro OCF magic Obj\\x01" }
     }
@@ -407,7 +413,7 @@ pub fn read_avro_ocf(bytes: [u8]) -> Vec<AvroVal> fails { Error } {
             records.push(avro_read_val(arena, arena.root, dv, mut bc)?)
         }
     }
-    records
+    (move arena, move records)
 }
 
 // ============================================================================
