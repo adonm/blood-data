@@ -488,14 +488,14 @@ priv fn column_to_arrow_array(
             arrow.BooleanBuilder.finish(move b)
         }
         .Int64 => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) { b.append(col.ints[i]) } else { b.append_null() }
             }
-            arrow.Int64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Date => {
-            let b = arrow.Int32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i32>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) {
                     let days = col.ints[i]
@@ -507,17 +507,17 @@ priv fn column_to_arrow_array(
                     b.append_null()
                 }
             }
-            try { arrow.Int32Builder.finish_as(move b, arrow.DataType.Date32)? } catch {
+            try { arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Date32)? } catch {
                 e => fail .Arrow { message: std.text.show(e) }
             }
         }
         .Timestamp => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) { b.append(col.ints[i]) } else { b.append_null() }
             }
             try {
-                arrow.Int64Builder.finish_as(
+                arrow.PrimitiveBuilder.finish_as(
                     move b,
                     arrow.DataType.Timestamp { unit: arrow.TimeUnit.Microsecond, timezone: .None },
                 )?
@@ -526,11 +526,11 @@ priv fn column_to_arrow_array(
             }
         }
         .Float64 => {
-            let b = arrow.Float64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) { b.append(col.floats[i]) } else { b.append_null() }
             }
-            arrow.Float64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Varchar => {
             let b = arrow.StringBuilder.with_capacity(n, n * 8)
