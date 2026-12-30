@@ -1,5 +1,7 @@
 # blood-data
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-data.svg)](https://bloodpkg.org/pkg/adonm/blood-data/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) data & lakehouse monorepo — **zero `unsafe`, zero FFI**, capability-typed across all 8 workspace packages (targets Blood `v0.0.25`).
 
 ## Packages
