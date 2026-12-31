@@ -4,11 +4,11 @@
 Package {
     name: "ducklake"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Stdio, .Scheduler]
+    caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler]
     deps: [
         Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
         Dep { name: "columnar" }
         Dep { name: "formats", caps: [.Clock, .Scheduler] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
