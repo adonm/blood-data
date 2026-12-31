@@ -267,19 +267,6 @@ pub fn SplitBlockBloomFilter.might_contain_f64(bf: SplitBlockBloomFilter, v: f64
 // Thrift TCompactProtocol BloomFilterHeader + Bitset Codec
 // ============================================================================
 
-priv fn bf_write_varint(mut out: std.bytes.Bytes, val: u64) {
-    let v = val
-    loop {
-        let byte = (v & 0x7Fu64).to_u8()
-        v >>= 7
-        if v == 0 {
-            out.push_byte(byte)
-            break
-        }
-        out.push_byte(byte | 0x80u8)
-    }
-}
-
 @overflow(wrap)
 priv fn bf_i64_to_zigzag(n: i64) -> u64 {
     ((n << 1) ^ (n >> 63)).to_u64()
@@ -422,7 +409,7 @@ pub fn encode_parquet_bloom_payload(bf: SplitBlockBloomFilter) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(20 + num_bytes)
     // field 1: numBytes (I32, delta 1, wire type 5 -> 0x15)
     out.push_byte(0x15u8)
-    bf_write_varint(mut out, bf_i64_to_zigzag(num_bytes.to_i64()))
+    t_write_varint(mut out, bf_i64_to_zigzag(num_bytes.to_i64()))
     // field 2: algorithm = BloomFilterAlgorithm { 1: SplitBlockAlgorithm {} }
     out.push_byte(0x1Cu8)
     out.push_byte(0x1Cu8)

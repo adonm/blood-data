@@ -1,0 +1,950 @@
+namespace iceberg
+
+@derive(Copy)
+pub enum CommitResponseFailure {
+    NoFailure
+    Http500
+    Disconnect
+}
+
+/// Staged table record (`stage-create: true`) awaiting final `assert-create` commit.
+pub struct StagedTable {
+    pub ns_key: str
+    pub table_name: str
+    pub metadata: RJson
+}
+
+/// Published table entry in the mock catalog.
+pub struct MockTableEntry {
+    pub ns_key: str
+    pub table_name: str
+    pub metadata_location: str
+    pub metadata: RJson
+    pub etag: str
+    pub version_num: i64
+}
+
+/// Pure-Blood in-process mock Iceberg REST catalog matching DuckDB's `iceberg_mock` test extension.
+pub struct MockRestCatalog {
+    pub root: str
+    pub directory: str
+    pub warehouse: str
+    pub origins: Vec<str>
+    pub namespaces: Map<str, RJson> = Map.new()
+    pub tables: Map<str, MockTableEntry> = Map.new()
+    pub staged: Map<str, StagedTable> = Map.new()
+    pub scripted_responses: Map<str, RestResponse> = Map.new()
+    pub next_commit_failure: CommitResponseFailure = .NoFailure
+    pub uuid_seq: u64 = 1
+    pub etag_seq: u64 = 1
+    pub clock_ms: i64 = 1700000000000i64
+    pub request_journal: Vec<str> = []
+}
+
+priv fn ns_to_key(parts: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte(0x1fu8) }
+        out.push_str(parts[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn key_to_ns(key: str) -> Vec<str> {
+    if key.is_empty() { return [] }
+    key.split("\u{1f}")
+}
+
+priv fn table_map_key(ns_key: str, tbl: str) -> str {
+    "${ns_key}\u{1e}${tbl}"
+}
+
+@overflow(wrap)
+priv fn mock_next_uuid(mut cat: MockRestCatalog) -> str {
+    let n = cat.uuid_seq
+    cat.uuid_seq += 1
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    let h: u64 = n * 0x9e3779b97f4a7c15u64 ^ 0x517cc1b727220a95u64
+    let digits: Vec<u8> = Vec.with_capacity(32)
+    for i in 0u64..16 { digits.push(hex[((h >> ((15u64 - i) * 4u64)) & 0xfu64)]) }
+    for i in 0u64..16 { digits.push(hex[((n >> ((15u64 - i) * 4u64)) & 0xfu64)]) }
+    digits[12] = '4'
+    digits[16] = '8'
+    for i in 0u64..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push_byte('-') }
+        out.push_byte(digits[i])
+    }
+    out.to_str() ?? "00000000-0000-4000-8000-000000000001"
+}
+
+/// Initialize a new pure-Blood `MockRestCatalog` rooted at `root`.
+pub fn MockRestCatalog.init(root: str, extra_origins: [str], now_ms: i64) -> MockRestCatalog fails { Error } {
+    let clean_root = root.trim()
+    if clean_root.is_empty() || clean_root.starts_with("http://") || clean_root.starts_with("https://") || clean_root.starts_with("s3://") {
+        fail .Metadata { message: "Native catalog requires a nonempty local directory" }
+    }
+    let cat = MockRestCatalog {
+        root: clean_root.clone()
+        directory: ""
+        warehouse: ""
+        origins: ["http://iceberg-mock.invalid"]
+        clock_ms: if now_ms > 0 { now_ms } else { 1700000000000i64 }
+    }
+    let id = mock_next_uuid(mut cat)
+    let base = if clean_root.ends_with("/") {
+        let v: view str = clean_root[0..(clean_root.len() - 1)]
+        v.to_owned()
+    } else {
+        clean_root.clone()
+    }
+    cat.directory = "$base/$id"
+    cat.warehouse = "${cat.directory}/warehouse"
+    for o in extra_origins {
+        cat.add_origin(o)?
+    }
+    cat
+}
+
+pub fn MockRestCatalog.add_origin(mut cat: MockRestCatalog, origin: str) fails { Error } {
+    let o = origin.trim()
+    if o.is_empty() || o.contains("?") || o.contains("#") || !(o.starts_with("http://") || o.starts_with("https://")) {
+        fail .Metadata { message: "Native catalog origin must contain only scheme, host and optional port" }
+    }
+    let (parsed, base_p) = split_http_origin_and_base_path(o)
+    if parsed != o || !base_p.is_empty() {
+        fail .Metadata { message: "Native catalog origin must contain only scheme, host and optional port" }
+    }
+    for ex in cat.origins {
+        if ex == o { return }
+    }
+    cat.origins.push(o)
+}
+
+pub fn MockRestCatalog.accepts_origin(cat: MockRestCatalog, url: str) -> bool {
+    let (orig, _) = split_http_origin_and_base_path(url)
+    for ex in cat.origins {
+        if ex == orig { return true }
+    }
+    false
+}
+
+
+
+priv fn mock_config_endpoints_json() -> RJson {
+    .Arr([
+        .Str("GET /v1/{prefix}/namespaces"),
+        .Str("POST /v1/{prefix}/namespaces"),
+        .Str("GET /v1/{prefix}/namespaces/{namespace}"),
+        .Str("DELETE /v1/{prefix}/namespaces/{namespace}"),
+        .Str("POST /v1/{prefix}/namespaces/{namespace}/properties"),
+        .Str("POST /v1/{prefix}/tables/rename"),
+        .Str("POST /v1/{prefix}/transactions/commit"),
+        .Str("GET /v1/{prefix}/namespaces/{namespace}/tables"),
+        .Str("POST /v1/{prefix}/namespaces/{namespace}/tables"),
+        .Str("GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"),
+        .Str("POST /v1/{prefix}/namespaces/{namespace}/tables/{table}"),
+        .Str("DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"),
+    ])
+}
+
+priv fn mock_table_load_json(entry: MockTableEntry) -> RJson {
+    .Obj([
+        ("metadata-location", .Str(entry.metadata_location.clone())),
+        ("metadata", entry.metadata.clone()),
+        ("config", .Obj([])),
+    ])
+}
+
+priv fn mock_publish_candidates(
+    mut cat: MockRestCatalog,
+    candidates: Vec<(str, str, RJson)>,
+) -> Result<Map<str, MockTableEntry>, MockErr> {
+    for c in candidates {
+        if validate_metadata_obj(c.2) is .Some(e) { return .Err(e) }
+    }
+    cat.clock_ms += 1
+    let ts = cat.clock_ms
+    let out: Map<str, MockTableEntry> = Map.new()
+    for c in candidates {
+        let tkey = table_map_key(c.0, c.1)
+        let meta = c.2.clone()
+        meta.set("last-updated-ms", .Int(ts))
+        let ver_num: i64 = 1
+        if cat.tables.get_view(tkey) is .Some(prev) {
+            ver_num = prev.version_num + 1
+            let mlog = match meta.get("metadata-log") { .Some(.Arr(xs)) => xs, _ => [] }
+            let prev_ts = match prev.metadata.get("last-updated-ms") { .Some(.Int(v)) => v, _ => ts - 1 }
+            mlog.push(.Obj([
+                ("metadata-file", .Str(prev.metadata_location.clone())),
+                ("timestamp-ms", .Int(prev_ts)),
+            ]))
+            meta.set("metadata-log", .Arr(move mlog))
+        }
+        let loc = match meta.get("location") { .Some(.Str(s)) => s, _ => cat.warehouse.clone() }
+        let mfile = "$loc/metadata/v${ver_num}.metadata.json"
+        let etag_id = cat.etag_seq
+        cat.etag_seq += 1
+        let etag = "\"etag-$etag_id\""
+        let entry = MockTableEntry {
+            ns_key: c.0.clone()
+            table_name: c.1.clone()
+            metadata_location: mfile
+            metadata: move meta
+            etag
+            version_num: ver_num
+        }
+        if entry.metadata.get("table-uuid") is .Some(.Str(u)) {
+            let _ = cat.staged.remove(u)
+        }
+        cat.tables.insert(tkey.clone(), entry.clone())
+        out.insert(tkey, move entry)
+    }
+    .Ok(move out)
+}
+
+priv fn mock_prepare_commit(
+    cat: MockRestCatalog,
+    ns_key: str,
+    table_name: str,
+    body: RJson,
+) -> Result<RJson, MockErr> {
+    if !cat.namespaces.contains(ns_key) {
+        return .Err(MockErr { code: 404, kind: "NoSuchNamespaceException", message: "Namespace does not exist" })
+    }
+    let reqs = match body.get("requirements") {
+        .Some(.Arr(xs)) => xs
+        _ => return .Err(MockErr { code: 400, kind: "ValidationException", message: "Missing requirements array" })
+    }
+    let upds = match body.get("updates") {
+        .Some(.Arr(xs)) => xs
+        _ => return .Err(MockErr { code: 400, kind: "ValidationException", message: "Missing updates array" })
+    }
+    let tkey = table_map_key(ns_key, table_name)
+    let cand_opt: Option<RJson> = match cat.tables.get_view(tkey) {
+        .Some(ent) => .Some(ent.metadata.clone())
+        .None => .None
+    }
+    let assert_create = false
+    for r in reqs {
+        if check_commit_requirement(cand_opt, r) is .Some(e) { return .Err(e) }
+        if r.get("type") == .Some(.Str("assert-create")) { assert_create = true }
+    }
+    let candidate = match cand_opt {
+        .Some(c) => c
+        .None => {
+            if !assert_create {
+                return .Err(MockErr { code: 404, kind: "NoSuchTableException", message: "Create commit requires assert-create" })
+            }
+            let uuids: Vec<str> = []
+            for u in upds {
+                if u.get("action") == .Some(.Str("assign-uuid")) {
+                    if u.get("uuid") is .Some(.Str(uid)) { uuids.push(uid) }
+                }
+            }
+            if uuids.len() != 1 {
+                return .Err(MockErr { code: 400, kind: "ValidationException", message: "Create commit must identify a staged UUID" })
+            }
+            let .Some(stg) = cat.staged.get_cloned(uuids[0]) else {
+                return .Err(MockErr { code: 400, kind: "ValidationException", message: "Create commit must identify a staged UUID" })
+            }
+            if stg.ns_key != ns_key || stg.table_name != table_name {
+                return .Err(MockErr { code: 400, kind: "ValidationException", message: "Staged UUID belongs to another table" })
+            }
+            stg.metadata
+        }
+    }
+    let last_added: Map<str, i64> = Map.new()
+    let added_snaps: Vec<i64> = []
+    for u in upds {
+        if apply_commit_update(mut candidate, u, mut last_added, mut added_snaps, cat.clock_ms + 1) is .Some(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(move candidate)
+}
+
+priv fn mock_apply_commit_failure(mut cat: MockRestCatalog, success: RestResponse) -> RestResponse {
+    let mode = cat.next_commit_failure
+    cat.next_commit_failure = .NoFailure
+    match mode {
+        .NoFailure => success.clone()
+        .Http500 => mock_err_reply(500, "InternalServerError", "Injected server error after commit")
+        .Disconnect => RestResponse {
+            status: success.status
+            body: success.body.clone()
+            headers: success.headers.clone()
+            disconnect: true
+        }
+    }
+}
+
+/// Dispatch one REST request against `MockRestCatalog` (handles `ICEBERG_TEST_CATALOG_REQUEST`
+/// AND all live requests from `IcebergRestCatalog` when attached to mock origins!).
+pub fn MockRestCatalog.request(
+    mut cat: MockRestCatalog,
+    method_in: str,
+    path: str,
+    body_text: str,
+    req_headers: Map<str, str>,
+) -> RestResponse {
+    let method = rest_to_upper(method_in.trim())
+    cat.request_journal.push("$method $path")
+
+    // 16 MiB body cap matches upstream `catalog_router.cpp`
+    if body_text.len() > 16u64 * 1024u64 * 1024u64 {
+        let r = mock_err_reply(400, "ValidationException", "Request body exceeds 16 MiB")
+        return if method == "HEAD" { RestResponse { status: r.status, body: "" } } else { r }
+    }
+
+    let route_key = "$method $path"
+    // Check scripted response BEFORE JSON parsing (supports OAuth2 form bodies etc.)
+    if method != "POST" && method != "DELETE" || path != "/__test/response" {
+        if cat.scripted_responses.get_cloned(route_key) is .Some(scripted) {
+            if method == "HEAD" {
+                return RestResponse { status: scripted.status, body: "", headers: scripted.headers }
+            }
+            return scripted
+        }
+    }
+
+    let body_j = if body_text.trim().is_empty() {
+        RJson.Null
+    } else {
+        match (try RJson.parse(body_text)) {
+            .Ok(parsed) => {
+                if !parsed.is_object() {
+                    let r = mock_err_reply(400, "ValidationException", "Request body must be a JSON object")
+                    return if method == "HEAD" { RestResponse { status: r.status, body: "" } } else { r }
+                }
+                parsed
+            }
+            .Err(_) => {
+                let r = mock_err_reply(400, "ValidationException", "Invalid JSON request body")
+                return if method == "HEAD" { RestResponse { status: r.status, body: "" } } else { r }
+            }
+        }
+    }
+
+    let resp = mock_route(mut cat, method, path, body_j, req_headers)
+    if method == "HEAD" {
+        return RestResponse { status: resp.status, body: "", headers: resp.headers, disconnect: resp.disconnect }
+    }
+    resp
+}
+
+priv fn mock_route(
+    mut cat: MockRestCatalog,
+    method: str,
+    path: str,
+    body: RJson,
+    req_headers: Map<str, str>,
+) -> RestResponse {
+    // 1. Test control plane endpoints (`/__test/*`)
+    if path == "/__test/fail-commit-response" && method == "POST" {
+        let fmode = match body.get("failure") { .Some(.Str(s)) => s, _ => "" }
+        if fmode == "http_500" {
+            cat.next_commit_failure = .Http500
+            return RestResponse { status: 204, body: "" }
+        }
+        if fmode == "disconnect" {
+            cat.next_commit_failure = .Disconnect
+            return RestResponse { status: 204, body: "" }
+        }
+        return mock_err_reply(400, "ValidationException", "Expected http_500 or disconnect for commit response failure")
+    }
+    if path == "/__test/response" && method == "POST" {
+        let rm = rest_to_upper(match body.get("method") { .Some(.Str(s)) => s, _ => "" })
+        let rp = match body.get("path") { .Some(.Str(s)) => s, _ => "" }
+        let st = match body.get("status") { .Some(.Int(n)) => n.to_i32(), _ => -1i32 }
+        if rp.is_empty() || !rp.starts_with("/") || st < 200i32 || st > 599i32 {
+            return mock_err_reply(400, "ValidationException", "Scripted responses require an absolute path and an HTTP status from 200 to 599")
+        }
+        let resp_body = match body.get("body") {
+            .Some(.Str(s)) => s
+            .Some(.Null) | .None => ""
+            .Some(other) => other.encode()
+        }
+        let hdrs: Map<str, str> = Map.new()
+        if body.get("headers") is .Some(.Obj(hpairs)) {
+            for hp in hpairs {
+                if hp.1 is .Str(hv) { hdrs.insert(hp.0.clone(), hv.clone()) }
+            }
+        }
+        cat.scripted_responses.insert("$rm $rp", RestResponse { status: st, body: move resp_body, headers: move hdrs })
+        return RestResponse { status: 204, body: "" }
+    }
+    if path == "/__test/response" && method == "DELETE" {
+        cat.scripted_responses.clear()
+        return RestResponse { status: 204, body: "" }
+    }
+
+    // 2. Parse path segments and query string
+    let (raw_path, raw_query) = match (try path.find("?")).ok() {
+        .Some(qp) => {
+            let pv: view str = path[0..qp]
+            let qv: view str = path[(qp + 1)..path.len()]
+            (pv.to_owned(), qv.to_owned())
+        }
+        .None => (path.clone(), "")
+    }
+    let trimmed_p = if raw_path.starts_with("/") {
+        let v: view str = raw_path[1..raw_path.len()]
+        v.to_owned()
+    } else {
+        raw_path
+    }
+    let parts: Vec<str> = []
+    for seg in trimmed_p.split("/") {
+        parts.push(url_decode_component(seg, false))
+    }
+    let query: Map<str, str> = Map.new()
+    if !raw_query.is_empty() {
+        for kv in raw_query.split("&") {
+            if kv.is_empty() { continue }
+            match (try kv.find("=")).ok() {
+                .Some(ep) => {
+                    let k_v: view str = kv[0..ep]
+                    let v_v: view str = kv[(ep + 1)..kv.len()]
+                    query.insert(url_decode_component(k_v.to_owned(), true), url_decode_component(v_v.to_owned(), true))
+                }
+                .None => query.insert(url_decode_component(kv, true), "")
+            }
+        }
+    }
+
+    // 3. GET /v1/config
+    if parts.len() == 2 && parts[0] == "v1" && parts[1] == "config" && method == "GET" {
+        let cfg_j = RJson.Obj([
+            ("defaults", .Obj([])),
+            ("overrides", .Obj([])),
+            ("endpoints", mock_config_endpoints_json()),
+        ])
+        return RestResponse { status: 200, body: cfg_j.encode() }
+    }
+
+    // 4. POST /v1/tables/rename
+    if parts.len() == 3 && parts[0] == "v1" && parts[1] == "tables" && parts[2] == "rename" && method == "POST" {
+        let .Some(src_j) = body.get("source") else {
+            return mock_err_reply(400, "ValidationException", "Missing source identifier")
+        }
+        let .Some(dst_j) = body.get("destination") else {
+            return mock_err_reply(400, "ValidationException", "Missing destination identifier")
+        }
+        let (src_ns, src_tbl) = match parse_ident_obj(src_j) {
+            .Ok(v) => v
+            .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+        }
+        let (dst_ns, dst_tbl) = match parse_ident_obj(dst_j) {
+            .Ok(v) => v
+            .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+        }
+        let src_nsk = ns_to_key(src_ns.view_of())
+        let dst_nsk = ns_to_key(dst_ns.view_of())
+        if !cat.namespaces.contains(src_nsk) {
+            return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+        }
+        let src_tk = table_map_key(src_nsk, src_tbl)
+        let .Some(ent) = cat.tables.get_cloned(src_tk) else {
+            return mock_err_reply(404, "NoSuchTableException", "Table does not exist: $src_tbl")
+        }
+        if !cat.namespaces.contains(dst_nsk) {
+            return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+        }
+        let dst_tk = table_map_key(dst_nsk, dst_tbl)
+        if cat.tables.contains(dst_tk) {
+            return mock_err_reply(409, "AlreadyExistsException", "Table already exists: $dst_tbl")
+        }
+        let moved = ent
+        moved.ns_key = dst_nsk
+        moved.table_name = dst_tbl
+        let _ = cat.tables.remove(src_tk)
+        cat.tables.insert(dst_tk, move moved)
+        return RestResponse { status: 204, body: "" }
+    }
+
+    // 5. POST /v1/transactions/commit
+    if parts.len() == 3 && parts[0] == "v1" && parts[1] == "transactions" && parts[2] == "commit" && method == "POST" {
+        let .Some(.Arr(changes)) = body.get("table-changes") else {
+            return mock_err_reply(400, "ValidationException", "Missing table-changes array")
+        }
+        let candidates: Vec<(str, str, RJson)> = []
+        let seen_tkeys: Set<str> = Set.new()
+        for chg in changes {
+            let .Some(id_j) = chg.get("identifier") else {
+                return mock_err_reply(400, "ValidationException", "Missing identifier in table-changes")
+            }
+            let (ns, tname) = match parse_ident_obj(id_j) {
+                .Ok(v) => v
+                .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+            }
+            let nsk = ns_to_key(ns.view_of())
+            let tk = table_map_key(nsk, tname)
+            if !seen_tkeys.insert(tk) {
+                return mock_err_reply(400, "ValidationException", "Duplicate table identifier in transaction")
+            }
+            match mock_prepare_commit(cat, nsk, tname, chg) {
+                .Ok(cand) => candidates.push((nsk, tname, move cand))
+                .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+            }
+        }
+        match mock_publish_candidates(mut cat, candidates) {
+            .Ok(_) => return mock_apply_commit_failure(mut cat, RestResponse { status: 204, body: "" })
+            .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+        }
+    }
+
+    if parts.len() < 2 || parts[0] != "v1" || parts[1] != "namespaces" {
+        return mock_err_reply(501, "UnsupportedOperationException", "Unknown route: $method $path")
+    }
+
+    // 6. /v1/namespaces (GET list, POST create)
+    if parts.len() == 2 {
+        if method == "GET" {
+            let parent: Vec<str> = match query.lookup("parent") {
+                .Some(ps) => if ps.is_empty() { [] } else { ps.split("\u{1f}") }
+                .None => []
+            }
+            let out: Vec<RJson> = []
+            for nk in cat.namespaces.keys_view() {
+                let np = key_to_ns(nk)
+                if np.len() == parent.len() + 1 {
+                    let match_p = for i in 0..parent.len() {
+                        if np[i] != parent[i] { break false }
+                    } else { true }
+                    if match_p { out.push(ns_to_rjson(np.view_of())) }
+                }
+            }
+            return RestResponse { status: 200, body: RJson.Obj([("namespaces", .Arr(move out))]).encode() }
+        }
+        if method == "POST" {
+            let .Some(ns_j) = body.get("namespace") else {
+                return mock_err_reply(400, "ValidationException", "Missing namespace field")
+            }
+            let ns = match parse_ns_arr(ns_j) {
+                .Ok(v) => v
+                .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+            }
+            let nsk = ns_to_key(ns.view_of())
+            if cat.namespaces.contains(nsk) {
+                return mock_err_reply(409, "AlreadyExistsException", "Namespace already exists")
+            }
+            let props = match body.get("properties") {
+                .Some(pj) => match validate_string_props(pj) {
+                    .Ok(vp) => vp
+                    .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+                }
+                .None => RJson.Obj([])
+            }
+            if !props.has("location") { props.set("location", .Str(cat.warehouse.clone())) }
+            cat.namespaces.insert(nsk, props.clone())
+            let resp_j = RJson.Obj([("namespace", ns_to_rjson(ns.view_of())), ("properties", move props)])
+            return RestResponse { status: 200, body: resp_j.encode() }
+        }
+    }
+
+    // 7. /v1/namespaces/{namespace}...
+    if parts.len() >= 3 {
+        let ns_parts = parts[2].split("\u{1f}")
+        let nsk = ns_to_key(ns_parts.view_of())
+
+        if parts.len() == 3 {
+            if method == "GET" {
+                let .Some(props) = cat.namespaces.get_cloned(nsk) else {
+                    return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+                }
+                let resp_j = RJson.Obj([("namespace", ns_to_rjson(ns_parts.view_of())), ("properties", move props)])
+                return RestResponse { status: 200, body: resp_j.encode() }
+            }
+            if method == "DELETE" {
+                if !cat.namespaces.contains(nsk) {
+                    return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+                }
+                for tk in cat.tables.keys_view() {
+                    if cat.tables.get_view(tk) is .Some(t) && t.ns_key == nsk {
+                        return mock_err_reply(409, "NamespaceNotEmptyException", "Namespace is not empty")
+                    }
+                }
+                for other_nk in cat.namespaces.keys_view() {
+                    let op = key_to_ns(other_nk)
+                    if op.len() > ns_parts.len() {
+                        let is_child = for i in 0..ns_parts.len() {
+                            if op[i] != ns_parts[i] { break false }
+                        } else { true }
+                        if is_child {
+                            return mock_err_reply(409, "NamespaceNotEmptyException", "Namespace is not empty")
+                        }
+                    }
+                }
+                let _ = cat.namespaces.remove(nsk)
+                return RestResponse { status: 204, body: "" }
+            }
+        }
+
+        // POST /v1/namespaces/{ns}/properties
+        if parts.len() == 4 && parts[3] == "properties" && method == "POST" {
+            let .Some(props) = cat.namespaces.get_cloned(nsk) else {
+                return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+            }
+            let upds = match body.get("updates") {
+                .Some(uj) => match validate_string_props(uj) {
+                    .Ok(v) => v
+                    .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+                }
+                .None => RJson.Obj([])
+            }
+            let rems = match body.get("removals") {
+                .Some(.Arr(rs)) => rs
+                .None => []
+                _ => return mock_err_reply(400, "ValidationException", "Property removals must be an array")
+            }
+            let removed: Vec<RJson> = []
+            let missing: Vec<RJson> = []
+            let updated: Vec<RJson> = []
+            let seen_r: Set<str> = Set.new()
+            for r in rems {
+                let .Str(rk) = r else {
+                    return mock_err_reply(400, "ValidationException", "Property removal keys must be strings")
+                }
+                if !seen_r.insert(rk.clone()) {
+                    return mock_err_reply(400, "ValidationException", "Property removals must be unique")
+                }
+                if upds.has(rk) {
+                    return mock_err_reply(422, "UnprocessableEntityException", "A property cannot be updated and removed together")
+                }
+                if props.has(rk) {
+                    removed.push(.Str(rk.clone()))
+                    props.erase(rk)
+                } else {
+                    missing.push(.Str(rk.clone()))
+                }
+            }
+            if upds is .Obj(upairs) {
+                for up in upairs {
+                    props.set(up.0, up.1)
+                    updated.push(.Str(up.0.clone()))
+                }
+            }
+            cat.namespaces.insert(nsk, move props)
+            let resp_j = RJson.Obj([
+                ("updated", .Arr(move updated)),
+                ("removed", .Arr(move removed)),
+                ("missing", .Arr(move missing)),
+            ])
+            return RestResponse { status: 200, body: resp_j.encode() }
+        }
+
+        // /v1/namespaces/{ns}/tables
+        if parts.len() == 4 && parts[3] == "tables" {
+            if !cat.namespaces.contains(nsk) {
+                return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+            }
+            if method == "GET" {
+                let idents: Vec<RJson> = []
+                for tk in cat.tables.keys_view() {
+                    if cat.tables.get_view(tk) is .Some(t) && t.ns_key == nsk {
+                        idents.push(.Obj([
+                            ("namespace", ns_to_rjson(ns_parts.view_of())),
+                            ("name", .Str(t.table_name.clone())),
+                        ]))
+                    }
+                }
+                return RestResponse { status: 200, body: RJson.Obj([("identifiers", .Arr(move idents))]).encode() }
+            }
+            if method == "POST" {
+                let .Some(.Str(tname)) = body.get("name") else {
+                    return mock_err_reply(400, "ValidationException", "Table name must be a nonempty string")
+                }
+                if tname.is_empty() {
+                    return mock_err_reply(400, "ValidationException", "Table name must be a nonempty string")
+                }
+                let tkey = table_map_key(nsk, tname)
+                if cat.tables.contains(tkey) {
+                    return mock_err_reply(409, "AlreadyExistsException", "Table already exists")
+                }
+                let props = match body.get("properties") {
+                    .Some(pj) => match validate_string_props(pj) {
+                        .Ok(v) => v
+                        .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+                    }
+                    .None => RJson.Obj([])
+                }
+                let ver: i64 = 2
+                if props.get("format-version") is .Some(.Str(fv_s)) {
+                    if fv_s != "2" && fv_s != "3" {
+                        return mock_err_reply(501, "UnsupportedOperationException", "The mock implements format-version 2 and 3")
+                    }
+                    ver = if fv_s == "3" { 3 } else { 2 }
+                    props.erase("format-version")
+                }
+                if body.get("location") is .Some(.Str(expl_loc)) && !expl_loc.is_empty() {
+                    return mock_err_reply(501, "UnsupportedOperationException", "Explicit table locations are outside the mock's temporary warehouse contract")
+                }
+                let .Some(schema_j) = body.get("schema") else {
+                    return mock_err_reply(400, "ValidationException", "Missing schema in create table")
+                }
+                if !schema_j.has("schema-id") { schema_j.set("schema-id", .Int(0)) }
+                let spec_j = match body.get("partition-spec") {
+                    .Some(sp) => if sp.is_null() { RJson.Obj([("spec-id", .Int(0)), ("fields", .Arr([]))]) } else { sp }
+                    .None => RJson.Obj([("spec-id", .Int(0)), ("fields", .Arr([]))])
+                }
+                spec_j.erase("type")
+                if !spec_j.has("spec-id") { spec_j.set("spec-id", .Int(0)) }
+                let ord_j = match body.get("write-order") {
+                    .Some(wo) => if wo.is_null() { RJson.Obj([("order-id", .Int(0)), ("fields", .Arr([]))]) } else { wo }
+                    .None => RJson.Obj([("order-id", .Int(0)), ("fields", .Arr([]))])
+                }
+                if !ord_j.has("order-id") {
+                    let has_f = match ord_j.get("fields") { .Some(.Arr(xs)) => !xs.is_empty(), _ => false }
+                    ord_j.set("order-id", .Int(if has_f { 1 } else { 0 }))
+                }
+                let uuid = mock_next_uuid(mut cat)
+                let loc = "${cat.warehouse}/$uuid"
+                cat.clock_ms += 1
+                let meta = RJson.Obj([
+                    ("format-version", .Int(ver)),
+                    ("table-uuid", .Str(uuid.clone())),
+                    ("location", .Str(loc)),
+                    ("last-updated-ms", .Int(cat.clock_ms)),
+                    ("last-column-id", .Int(max_field_id(schema_j))),
+                    ("schemas", .Arr([schema_j.clone()])),
+                    ("current-schema-id", schema_j.get("schema-id") ?? .Int(0)),
+                    ("partition-specs", .Arr([spec_j.clone()])),
+                    ("default-spec-id", spec_j.get("spec-id") ?? .Int(0)),
+                    ("last-partition-id", .Int(max_partition_id(spec_j))),
+                    ("sort-orders", .Arr([ord_j.clone()])),
+                    ("default-sort-order-id", ord_j.get("order-id") ?? .Int(0)),
+                    ("properties", move props),
+                    ("snapshots", .Arr([])),
+                    ("refs", .Obj([])),
+                    ("last-sequence-number", .Int(0)),
+                    ("snapshot-log", .Arr([])),
+                    ("metadata-log", .Arr([])),
+                ])
+                if ver == 3 { meta.set("next-row-id", .Int(0)) }
+                if validate_metadata_obj(meta) is .Some(ve) {
+                    return mock_err_reply(ve.code, ve.kind, ve.message)
+                }
+                let is_staged = body.get("stage-create") == .Some(.Bool(true))
+                if is_staged {
+                    cat.staged.insert(uuid, StagedTable { ns_key: nsk, table_name: tname, metadata: meta.clone() })
+                    let resp_j = RJson.Obj([("metadata", move meta), ("config", .Obj([]))])
+                    return RestResponse { status: 200, body: resp_j.encode() }
+                }
+                match mock_publish_candidates(mut cat, [(nsk, tname, move meta)]) {
+                    .Ok(pub_map) => {
+                        let .Some(ent) = pub_map.get_cloned(tkey) else {
+                            return mock_err_reply(500, "InternalServerError", "Failed to publish table")
+                        }
+                        let hdrs: Map<str, str> = Map.new()
+                        hdrs.insert("ETag", ent.etag.clone())
+                        return RestResponse { status: 200, body: mock_table_load_json(ent).encode(), headers: move hdrs }
+                    }
+                    .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+                }
+            }
+        }
+
+        // /v1/namespaces/{ns}/tables/{table}
+        if parts.len() == 5 && parts[3] == "tables" {
+            let tname = parts[4].clone()
+            let tkey = table_map_key(nsk, tname)
+            if method == "GET" {
+                if !cat.namespaces.contains(nsk) {
+                    return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+                }
+                let .Some(ent) = cat.tables.get_cloned(tkey) else {
+                    return mock_err_reply(404, "NoSuchTableException", "Table does not exist: $tname")
+                }
+                // HTTP ETag / If-None-Match -> 304 Not Modified!
+                let inm = req_headers.lookup("If-None-Match") ?? (req_headers.lookup("if-none-match") ?? "")
+                let hdrs: Map<str, str> = Map.new()
+                hdrs.insert("ETag", ent.etag.clone())
+                if !inm.is_empty() && inm == ent.etag {
+                    return RestResponse { status: 304, body: "", headers: move hdrs }
+                }
+                return RestResponse { status: 200, body: mock_table_load_json(ent).encode(), headers: move hdrs }
+            }
+            if method == "POST" {
+                let cand = match mock_prepare_commit(cat, nsk, tname, body) {
+                    .Ok(c) => c
+                    .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+                }
+                match mock_publish_candidates(mut cat, [(nsk, tname, move cand)]) {
+                    .Ok(pub_map) => {
+                        let .Some(ent) = pub_map.get_cloned(tkey) else {
+                            return mock_err_reply(500, "InternalServerError", "Failed to publish commit")
+                        }
+                        let hdrs: Map<str, str> = Map.new()
+                        hdrs.insert("ETag", ent.etag.clone())
+                        let ok_r = RestResponse { status: 200, body: mock_table_load_json(ent).encode(), headers: move hdrs }
+                        return mock_apply_commit_failure(mut cat, ok_r)
+                    }
+                    .Err(e) => return mock_err_reply(e.code, e.kind, e.message)
+                }
+            }
+            if method == "DELETE" {
+                if query.lookup("purgeRequested") is .Some(pv) && rest_to_lower(pv) != "false" {
+                    return mock_err_reply(501, "UnsupportedOperationException", "Purge is not implemented; normal drop only unregisters")
+                }
+                if !cat.namespaces.contains(nsk) {
+                    return mock_err_reply(404, "NoSuchNamespaceException", "Namespace does not exist")
+                }
+                if !cat.tables.contains(tkey) {
+                    return mock_err_reply(404, "NoSuchTableException", "Table does not exist: $tname")
+                }
+                let _ = cat.tables.remove(tkey)
+                return RestResponse { status: 204, body: "" }
+            }
+        }
+    }
+
+    mock_err_reply(501, "UnsupportedOperationException", "Unknown route: $method $path")
+}
+
+/// Serialize the full in-process `MockRestCatalog` state to JSON (so an engine session can
+/// persist it cleanly across statements without modifying frozen engine structs).
+pub fn MockRestCatalog.encode_state_json(cat: MockRestCatalog) -> str {
+    let orig_arr: Vec<RJson> = []
+    for o in cat.origins { orig_arr.push(.Str(o.clone())) }
+    let ns_pairs: Vec<(str, RJson)> = []
+    for nk in cat.namespaces.keys_view() {
+        if cat.namespaces.get_cloned(nk) is .Some(v) { ns_pairs.push((nk.clone(), move v)) }
+    }
+    let tbl_arr: Vec<RJson> = []
+    for tk in cat.tables.keys_view() {
+        if cat.tables.get_cloned(tk) is .Some(t) {
+            tbl_arr.push(.Obj([
+                ("key", .Str(tk.clone())),
+                ("ns_key", .Str(t.ns_key)),
+                ("table_name", .Str(t.table_name)),
+                ("metadata_location", .Str(t.metadata_location)),
+                ("metadata", t.metadata),
+                ("etag", .Str(t.etag)),
+                ("version_num", .Int(t.version_num)),
+            ]))
+        }
+    }
+    let stg_arr: Vec<RJson> = []
+    for sk in cat.staged.keys_view() {
+        if cat.staged.get_cloned(sk) is .Some(s) {
+            stg_arr.push(.Obj([
+                ("uuid", .Str(sk.clone())),
+                ("ns_key", .Str(s.ns_key)),
+                ("table_name", .Str(s.table_name)),
+                ("metadata", s.metadata),
+            ]))
+        }
+    }
+    let scr_arr: Vec<RJson> = []
+    for rk in cat.scripted_responses.keys_view() {
+        if cat.scripted_responses.get_cloned(rk) is .Some(r) {
+            let hp: Vec<(str, RJson)> = []
+            for hk in r.headers.keys_view() {
+                if r.headers.lookup(hk) is .Some(hv) { hp.push((hk.clone(), .Str(hv))) }
+            }
+            scr_arr.push(.Obj([
+                ("route", .Str(rk.clone())),
+                ("status", .Int(r.status.to_i64())),
+                ("body", .Str(r.body)),
+                ("headers", .Obj(move hp)),
+                ("disconnect", .Bool(r.disconnect)),
+            ]))
+        }
+    }
+    let fail_s = match cat.next_commit_failure {
+        .NoFailure => "none"
+        .Http500 => "http_500"
+        .Disconnect => "disconnect"
+    }
+    RJson.Obj([
+        ("root", .Str(cat.root.clone())),
+        ("directory", .Str(cat.directory.clone())),
+        ("warehouse", .Str(cat.warehouse.clone())),
+        ("origins", .Arr(move orig_arr)),
+        ("namespaces", .Obj(move ns_pairs)),
+        ("tables", .Arr(move tbl_arr)),
+        ("staged", .Arr(move stg_arr)),
+        ("scripted", .Arr(move scr_arr)),
+        ("next_commit_failure", .Str(fail_s)),
+        ("uuid_seq", .Int(cat.uuid_seq.to_i64())),
+        ("etag_seq", .Int(cat.etag_seq.to_i64())),
+        ("clock_ms", .Int(cat.clock_ms)),
+    ]).encode()
+}
+
+/// Deserialize a `MockRestCatalog` previously serialized by `encode_state_json`.
+pub fn MockRestCatalog.decode_state_json(raw: str) -> MockRestCatalog fails { Error } {
+    let j = RJson.parse(raw)?
+    let origins: Vec<str> = []
+    if j.get("origins") is .Some(.Arr(oa)) {
+        for o in oa { if o is .Str(s) { origins.push(s.clone()) } }
+    }
+    let namespaces: Map<str, RJson> = Map.new()
+    if j.get("namespaces") is .Some(.Obj(np)) {
+        for p in np { namespaces.insert(p.0.clone(), p.1.clone()) }
+    }
+    let tables: Map<str, MockTableEntry> = Map.new()
+    if j.get("tables") is .Some(.Arr(ta)) {
+        for t in ta {
+            let key = match t.get("key") { .Some(.Str(s)) => s, _ => "" }
+            if key.is_empty() { continue }
+            tables.insert(key, MockTableEntry {
+                ns_key: match t.get("ns_key") { .Some(.Str(s)) => s, _ => "" }
+                table_name: match t.get("table_name") { .Some(.Str(s)) => s, _ => "" }
+                metadata_location: match t.get("metadata_location") { .Some(.Str(s)) => s, _ => "" }
+                metadata: t.get("metadata") ?? .Obj([])
+                etag: match t.get("etag") { .Some(.Str(s)) => s, _ => "" }
+                version_num: match t.get("version_num") { .Some(.Int(n)) => n, _ => 1 }
+            })
+        }
+    }
+    let staged: Map<str, StagedTable> = Map.new()
+    if j.get("staged") is .Some(.Arr(sa)) {
+        for s in sa {
+            let uuid = match s.get("uuid") { .Some(.Str(u)) => u, _ => "" }
+            if uuid.is_empty() { continue }
+            staged.insert(uuid, StagedTable {
+                ns_key: match s.get("ns_key") { .Some(.Str(x)) => x, _ => "" }
+                table_name: match s.get("table_name") { .Some(.Str(x)) => x, _ => "" }
+                metadata: s.get("metadata") ?? .Obj([])
+            })
+        }
+    }
+    let scripted: Map<str, RestResponse> = Map.new()
+    if j.get("scripted") is .Some(.Arr(sca)) {
+        for sc in sca {
+            let rk = match sc.get("route") { .Some(.Str(x)) => x, _ => "" }
+            if rk.is_empty() { continue }
+            let hdrs: Map<str, str> = Map.new()
+            if sc.get("headers") is .Some(.Obj(hp)) {
+                for p in hp { if p.1 is .Str(v) { hdrs.insert(p.0.clone(), v.clone()) } }
+            }
+            scripted.insert(rk, RestResponse {
+                status: match sc.get("status") { .Some(.Int(n)) => n.to_i32(), _ => 200i32 }
+                body: match sc.get("body") { .Some(.Str(s)) => s, _ => "" }
+                headers: move hdrs
+                disconnect: sc.get("disconnect") == .Some(.Bool(true))
+            })
+        }
+    }
+    let ncf = match j.get("next_commit_failure") {
+        .Some(.Str("http_500")) => CommitResponseFailure.Http500
+        .Some(.Str("disconnect")) => CommitResponseFailure.Disconnect
+        _ => CommitResponseFailure.NoFailure
+    }
+    MockRestCatalog {
+        root: match j.get("root") { .Some(.Str(s)) => s, _ => "" }
+        directory: match j.get("directory") { .Some(.Str(s)) => s, _ => "" }
+        warehouse: match j.get("warehouse") { .Some(.Str(s)) => s, _ => "" }
+        origins: move origins
+        namespaces: move namespaces
+        tables: move tables
+        staged: move staged
+        scripted_responses: move scripted
+        next_commit_failure: ncf
+        uuid_seq: match j.get("uuid_seq") { .Some(.Int(n)) => if n > 0 { n.to_u64() } else { 1u64 }, _ => 1u64 }
+        etag_seq: match j.get("etag_seq") { .Some(.Int(n)) => if n > 0 { n.to_u64() } else { 1u64 }, _ => 1u64 }
+        clock_ms: match j.get("clock_ms") { .Some(.Int(n)) => n, _ => 1700000000000i64 }
+    }
+}

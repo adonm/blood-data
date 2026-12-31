@@ -188,8 +188,9 @@ test "ducklake sqlite on-disk ACID WAL catalog persistence schema and time trave
         std.sys.Clock.Live,
         s3fifo.ObjectStore.Memory(move mem.inner.share()),
         std.tasks.PoolTasks,
+        std.sys.SystemEnv,
     } {
-        let tmp = std.r#test.TempDir.new_in("/tmp", "blood_ducklake_")?
+        let tmp = std.r#test.TempDir.with_prefix("blood_ducklake_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let db_path = std.path.join(tmp.path(), "catalog.ducklake")
 
@@ -210,19 +211,13 @@ test "ducklake sqlite on-disk ACID WAL catalog persistence schema and time trave
             let tbl_rs = check_db.query(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'ducklake_%' ORDER BY name",
             )?
-            assert tbl_rs.rows.len() == 8
-            let expected_tables: [str; 8] = [
-                "ducklake_column",
-                "ducklake_data_file",
-                "ducklake_delete_file",
-                "ducklake_file_column_statistics",
-                "ducklake_metadata",
-                "ducklake_schema",
-                "ducklake_snapshot",
-                "ducklake_table",
-            ]
-            for i in 0u64..8 {
-                assert lake_val_str(tbl_rs.rows[i].vals[0]) == expected_tables[i]
+            assert tbl_rs.rows.len() == 20
+            let found_names: Set<str> = Set.new()
+            for row in tbl_rs.rows {
+                let _ = found_names.insert(lake_val_str(row.vals[0]))
+            }
+            for expected in official_metadata_table_names() {
+                assert found_names.contains(expected)
             }
         }
 
@@ -265,5 +260,163 @@ test "ducklake sqlite on-disk ACID WAL catalog persistence schema and time trave
         let n_cdf: u64 = 0
         for ch in cdf_chunks { n_cdf += ch.row_count }
         assert n_cdf == 3
+    }
+}
+
+test "ducklake m1 authoritative sql catalog tx overlay single-snapshot commit rollback abort and retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_dl_m1_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "meta.db")
+
+        // 1. Open authoritative SQLite WAL catalog with full 20-table official schema
+        let (conn, rep) = CatalogConn.open_sqlite_file(db_path, "lake", "/tmp/data", "1.0", false, 1000)?
+        assert !rep.migrated
+        assert rep.detected_version == "1.0"
+        assert conn.head_snapshot() == 0
+
+        // 2. Multi-statement transaction commits atomically as ONE snapshot (snapshot 1)
+        let tx1 = DuckLakeTx.begin(conn, 0)
+        tx1.apply(.CreateSchema { schema_name: "analytics", path: "analytics/" }, 2000)?
+        tx1.apply(.CreateTable {
+            schema_name: "analytics"
+            table_name: "orders"
+            columns: [("id", "BIGINT", false), ("amount", "DOUBLE", true)]
+        }, 2000)?
+        tx1.apply(.SetCommitInfo {
+            author: .Some("alice")
+            commit_message: .Some("init orders")
+            extra_info: .None
+        }, 2000)?
+        // Isolated inside overlay: visible in tx1 overlay, NOT yet in committed conn!
+        assert tx1.overlay.find_table_at("analytics.orders", tx1.read_snapshot_id()).is_some()
+        assert conn.snapshot().find_table_at("analytics.orders", conn.head_snapshot()).is_none()
+
+        let c1 = tx1.commit(mut conn, 3, 2000)?
+        assert c1.did_write
+        assert c1.new_snapshot_id == 1
+        assert conn.head_snapshot() == 1
+        assert conn.snapshot().find_table_at("analytics.orders", 1).is_some()
+        assert conn.snapshot().snapshot_changes.len() == 2
+        assert conn.snapshot().snapshot_changes[1].commit_message == .Some("init orders")
+        assert conn.snapshot().schema_versions.len() == 2
+
+        // 3. Rollback discards uncommitted changes and returns staged orphan files
+        let orders_tbl = conn.snapshot().find_table_at("analytics.orders", 1) ?? TableRow {
+            table_id: 1, table_uuid: "", begin_snapshot: 1, schema_id: 1, table_name: "orders", path: "",
+        }
+        let tx_rb = DuckLakeTx.begin(conn, 0)
+        tx_rb.apply(.AddDataFile {
+            table_id: orders_tbl.table_id
+            path: "analytics/orders/staged_1.parquet"
+            path_is_relative: true
+            record_count: 10
+            file_size_bytes: 512
+            footer_size: 64
+            stats: []
+        }, 3000)?
+        let orphans = tx_rb.rollback()
+        assert orphans.len() == 1
+        assert orphans[0] == "analytics/orders/staged_1.parquet"
+        assert conn.head_snapshot() == 1
+        assert conn.snapshot().active_data_files_at(orders_tbl.table_id, 1).is_empty()
+
+        // 4. Statement error poisons transaction (aborted) so subsequent ops and COMMIT fail
+        let tx_err = DuckLakeTx.begin(conn, 0)
+        let dup_res = try tx_err.apply(.CreateTable {
+            schema_name: "analytics"
+            table_name: "orders"
+            columns: [("id", "BIGINT", false)]
+        }, 4000)
+        assert dup_res is .Err(_)
+        assert tx_err.aborted
+        let commit_aborted = try tx_err.commit(mut conn, 3, 4000)
+        assert commit_aborted is .Err(e) && e.message().contains("aborted")
+
+        // 5. Optimistic concurrency: conflict-safe concurrent appends retry cleanly onto new head!
+        let tx_a = DuckLakeTx.begin(conn, 0)
+        let tx_b = DuckLakeTx.begin(conn, 0)
+        tx_a.apply(.AddDataFile {
+            table_id: orders_tbl.table_id
+            path: "analytics/orders/f_a.parquet"
+            path_is_relative: true
+            record_count: 5
+            file_size_bytes: 200
+            footer_size: 32
+            stats: []
+        }, 5000)?
+        tx_b.apply(.AddDataFile {
+            table_id: orders_tbl.table_id
+            path: "analytics/orders/f_b.parquet"
+            path_is_relative: true
+            record_count: 7
+            file_size_bytes: 300
+            footer_size: 32
+            stats: []
+        }, 5000)?
+        let ca = tx_a.commit(mut conn, 3, 5000)?
+        assert ca.new_snapshot_id == 2
+        let cb = tx_b.commit(mut conn, 3, 5001)?
+        assert cb.new_snapshot_id == 3
+        assert cb.retries_used == 1
+        let stats_rows = conn.snapshot().table_stats
+        assert stats_rows.len() == 1 && stats_rows[0].record_count == 12
+
+        // 6. Conflicting concurrent DDL (same table creation) fails with Transaction conflict!
+        let tx_c1 = DuckLakeTx.begin(conn, 0)
+        let tx_c2 = DuckLakeTx.begin(conn, 0)
+        tx_c1.apply(.CreateTable { schema_name: "main", table_name: "race", columns: [("a", "BIGINT", true)] }, 6000)?
+        tx_c2.apply(.CreateTable { schema_name: "main", table_name: "race", columns: [("a", "BIGINT", true)] }, 6000)?
+        let _ = tx_c1.commit(mut conn, 3, 6000)?
+        let conf_res = try tx_c2.commit(mut conn, 3, 6001)
+        assert conf_res is .Err(ce) && ce.message().contains("Transaction conflict")
+    }
+}
+
+test "ducklake m1 real sqlite legacy version detection and automatic migration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_dl_mig_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let legacy_path = std.path.join(tmp.path(), "v02.db")
+
+        // Create a real legacy v0.2 SQLite catalog with minimal tables
+        {
+            let db = bsqlite.Database.open_rw(legacy_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE ducklake_metadata (key TEXT PRIMARY KEY, value TEXT)")?
+            let _ = db.exec("INSERT INTO ducklake_metadata VALUES ('version', '0.2')")?
+            let _ = db.exec("INSERT INTO ducklake_metadata VALUES ('data_path', '/tmp/legacy_data')")?
+            let _ = db.exec("CREATE TABLE ducklake_snapshot (snapshot_id INTEGER PRIMARY KEY, snapshot_time INTEGER, schema_version INTEGER, next_catalog_id INTEGER, next_file_id INTEGER)")?
+            let _ = db.exec("INSERT INTO ducklake_snapshot VALUES (0, 100, 0, 1, 1)")?
+            let _ = db.exec("INSERT INTO ducklake_snapshot VALUES (1, 200, 1, 3, 1)")?
+            let _ = db.exec("CREATE TABLE ducklake_schema (schema_id INTEGER PRIMARY KEY, schema_uuid TEXT, begin_snapshot INTEGER, end_snapshot INTEGER, schema_name TEXT, path TEXT, path_is_relative INTEGER)")?
+            let _ = db.exec("INSERT INTO ducklake_schema VALUES (0, 'u0', 0, NULL, 'main', 'main/', 1)")?
+            let _ = db.exec("CREATE TABLE ducklake_table (table_id INTEGER PRIMARY KEY, table_uuid TEXT, begin_snapshot INTEGER, end_snapshot INTEGER, schema_id INTEGER, table_name TEXT, path TEXT, path_is_relative INTEGER)")?
+            let _ = db.exec("INSERT INTO ducklake_table VALUES (1, 't1', 1, NULL, 0, 'test', 'main/test/', 1)")?
+            let _ = db.exec("CREATE TABLE ducklake_column (column_id INTEGER, begin_snapshot INTEGER, end_snapshot INTEGER, table_id INTEGER, column_order INTEGER, column_name TEXT, column_type TEXT, nulls_allowed INTEGER)")?
+            let _ = db.exec("INSERT INTO ducklake_column VALUES (2, 1, NULL, 1, 0, 'i', 'BIGINT', 1)")?
+        }
+
+        // 1. Opening without AUTOMATIC_MIGRATION fails with exact version mismatch error!
+        let err_r = try CatalogConn.open_sqlite_file(legacy_path, "dl", "/tmp/legacy_data", "1.0", false, 5000)
+        assert err_r is .Err(e) && e.message().contains("DuckLake catalog version mismatch")
+
+        // 2. Opening with AUTOMATIC_MIGRATION = true migrates cleanly to 1.0 and preserves `test` table!
+        let (conn, rep) = CatalogConn.open_sqlite_file(legacy_path, "dl", "/tmp/legacy_data", "1.0", true, 5000)?
+        assert rep.migrated
+        assert rep.detected_version == "0.2"
+        assert rep.target_version == "1.0"
+        assert !rep.steps_applied.is_empty()
+        assert conn.snapshot().find_table_at("main.test", 1).is_some()
+        assert !conn.snapshot().schema_versions.is_empty()
+
+        // 3. Reopening at 1.0 without AUTOMATIC_MIGRATION now succeeds without migrating!
+        let (_conn2, rep2) = CatalogConn.open_sqlite_file(legacy_path, "dl", "/tmp/legacy_data", "1.0", false, 6000)?
+        assert !rep2.migrated
+        assert rep2.detected_version == "1.0"
+
+        // 4. Attempting to open a 1.0 catalog with an older target version (0.4) fails cleanly!
+        let downgrade_r = try CatalogConn.open_sqlite_file(legacy_path, "dl", "/tmp/legacy_data", "0.4", true, 7000)
+        assert downgrade_r is .Err(de) && de.message().contains("newer than supported")
     }
 }

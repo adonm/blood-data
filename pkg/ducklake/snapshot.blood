@@ -1,0 +1,542 @@
+namespace ducklake
+
+/// Canonical DuckLake snapshot visibility predicate:
+/// `begin_snapshot <= target_snap && (end_snapshot is .None || target_snap < end_snap)`.
+pub fn is_active_at(begin_snapshot: i64, end_snapshot: Option<i64>, target_snap: i64) -> bool {
+    if begin_snapshot > target_snap { return false }
+    match end_snapshot {
+        .None => true
+        .Some(es) => target_snap < es
+    }
+}
+
+/// Latest snapshot id in `cat` (0 if empty).
+pub fn RelationalCatalog.head_snapshot(cat: RelationalCatalog) -> i64 {
+    let best: i64 = 0
+    for s in cat.snapshots {
+        if s.snapshot_id > best { best = s.snapshot_id }
+    }
+    best
+}
+
+/// Latest schema version in `cat` (0 if empty).
+pub fn RelationalCatalog.head_schema_version(cat: RelationalCatalog) -> i64 {
+    let best: i64 = 0
+    for s in cat.snapshots {
+        if s.schema_version > best { best = s.schema_version }
+    }
+    for sv in cat.schema_versions {
+        if sv.schema_version > best { best = sv.schema_version }
+    }
+    best
+}
+
+/// Next catalog ID counter in `cat`.
+pub fn RelationalCatalog.next_catalog_id(cat: RelationalCatalog) -> i64 {
+    let best: i64 = 1
+    for s in cat.snapshots {
+        if s.next_catalog_id > best { best = s.next_catalog_id }
+    }
+    for sch in cat.schemas {
+        if sch.schema_id >= best { best = sch.schema_id + 1 }
+    }
+    for tbl in cat.tables {
+        if tbl.table_id >= best { best = tbl.table_id + 1 }
+    }
+    for vw in cat.views {
+        if vw.view_id >= best { best = vw.view_id + 1 }
+    }
+    for col in cat.columns {
+        if col.column_id >= best { best = col.column_id + 1 }
+    }
+    best
+}
+
+/// Next file ID counter in `cat`.
+pub fn RelationalCatalog.next_file_id(cat: RelationalCatalog) -> i64 {
+    let best: i64 = 1
+    for s in cat.snapshots {
+        if s.next_file_id > best { best = s.next_file_id }
+    }
+    for df in cat.data_files {
+        if df.data_file_id >= best { best = df.data_file_id + 1 }
+    }
+    for dl in cat.delete_files {
+        if dl.delete_file_id >= best { best = dl.delete_file_id + 1 }
+    }
+    best
+}
+
+/// Resolve a snapshot by explicit version or timestamp_us (latest snapshot <= ts_us).
+pub fn RelationalCatalog.resolve_snapshot_by_time(cat: RelationalCatalog, ts_us: i64) -> Option<i64> {
+    let best: Option<i64> = .None
+    for s in cat.snapshots {
+        if s.snapshot_time_us <= ts_us {
+            match best {
+                .None => best = .Some(s.snapshot_id)
+                .Some(prev) => if s.snapshot_id > prev { best = .Some(s.snapshot_id) }
+            }
+        }
+    }
+    best
+}
+
+/// Return all active schemas at `snap_id`.
+pub fn RelationalCatalog.active_schemas_at(cat: RelationalCatalog, snap_id: i64) -> Vec<SchemaRow> {
+    let out: Vec<SchemaRow> = []
+    for s in cat.schemas {
+        if is_active_at(s.begin_snapshot, s.end_snapshot, snap_id) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Find active schema by case-insensitive name at `snap_id`.
+pub fn RelationalCatalog.find_schema_at(cat: RelationalCatalog, schema_name: str, snap_id: i64) -> Option<SchemaRow> {
+    let want = to_upper_ascii(schema_name.trim())
+    for s in cat.schemas {
+        if to_upper_ascii(s.schema_name) == want && is_active_at(s.begin_snapshot, s.end_snapshot, snap_id) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Find schema name by `schema_id` at `snap_id` (falling back to any row with that id or `"main"`).
+pub fn RelationalCatalog.schema_name_for_id(cat: RelationalCatalog, schema_id: i64, snap_id: i64) -> str {
+    for s in cat.schemas {
+        if s.schema_id == schema_id && is_active_at(s.begin_snapshot, s.end_snapshot, snap_id) {
+            return s.schema_name.clone()
+        }
+    }
+    for s in cat.schemas {
+        if s.schema_id == schema_id {
+            return s.schema_name.clone()
+        }
+    }
+    "main"
+}
+
+/// Return all active tables at `snap_id`.
+pub fn RelationalCatalog.active_tables_at(cat: RelationalCatalog, snap_id: i64) -> Vec<TableRow> {
+    let out: Vec<TableRow> = []
+    for t in cat.tables {
+        if is_active_at(t.begin_snapshot, t.end_snapshot, snap_id) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Find active table by `table_name` (or `schema.table`) at `snap_id`.
+pub fn RelationalCatalog.find_table_at(cat: RelationalCatalog, name: str, snap_id: i64) -> Option<TableRow> {
+    let (req_sc, req_tbl) = split_schema_table(name)
+    let want_sc = to_upper_ascii(req_sc)
+    let want_tbl = to_upper_ascii(req_tbl)
+    let has_dot = name.contains(".")
+    for t in cat.tables {
+        if !is_active_at(t.begin_snapshot, t.end_snapshot, snap_id) { continue }
+        if to_upper_ascii(t.table_name) != want_tbl { continue }
+        let sname = cat.schema_name_for_id(t.schema_id, snap_id)
+        if to_upper_ascii(sname) == want_sc {
+            return .Some(t.clone())
+        }
+    }
+    if !has_dot {
+        for t in cat.tables {
+            if is_active_at(t.begin_snapshot, t.end_snapshot, snap_id) && to_upper_ascii(t.table_name) == want_tbl {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Return ordered active columns of `table_id` at `snap_id`.
+pub fn RelationalCatalog.active_columns_at(cat: RelationalCatalog, table_id: i64, snap_id: i64) -> Vec<ColumnRow> {
+    let out: Vec<ColumnRow> = []
+    for c in cat.columns {
+        if c.table_id == table_id && is_active_at(c.begin_snapshot, c.end_snapshot, snap_id) {
+            out.push(c.clone())
+        }
+    }
+    out.sort_by { a, b => a.column_order.cmp(b.column_order) }
+    out
+}
+
+/// Return active views at `snap_id`.
+pub fn RelationalCatalog.active_views_at(cat: RelationalCatalog, snap_id: i64) -> Vec<ViewRow> {
+    let out: Vec<ViewRow> = []
+    for v in cat.views {
+        if is_active_at(v.begin_snapshot, v.end_snapshot, snap_id) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+/// Return active data files for `table_id` at `snap_id`.
+pub fn RelationalCatalog.active_data_files_at(cat: RelationalCatalog, table_id: i64, snap_id: i64) -> Vec<DataFileRow> {
+    let out: Vec<DataFileRow> = []
+    for df in cat.data_files {
+        if df.table_id == table_id && is_active_at(df.begin_snapshot, df.end_snapshot, snap_id) {
+            out.push(df.clone())
+        }
+    }
+    out
+}
+
+/// Return active delete files for `table_id` at `snap_id`.
+pub fn RelationalCatalog.active_delete_files_at(cat: RelationalCatalog, table_id: i64, snap_id: i64) -> Vec<DeleteFileRow> {
+    let out: Vec<DeleteFileRow> = []
+    for dl in cat.delete_files {
+        if dl.table_id == table_id && is_active_at(dl.begin_snapshot, dl.end_snapshot, snap_id) {
+            out.push(dl.clone())
+        }
+    }
+    out
+}
+
+/// Return active tags for `object_id` at `snap_id`.
+pub fn RelationalCatalog.active_tags_at(cat: RelationalCatalog, object_id: i64, snap_id: i64) -> Vec<TagRow> {
+    let out: Vec<TagRow> = []
+    for tg in cat.tags {
+        if tg.object_id == object_id && is_active_at(tg.begin_snapshot, tg.end_snapshot, snap_id) {
+            out.push(tg.clone())
+        }
+    }
+    out
+}
+
+/// Recompute `ducklake_table_stats` and `ducklake_table_column_stats` for `table_id` from active files at `snap_id`.
+pub fn RelationalCatalog.recompute_table_stats(mut cat: RelationalCatalog, table_id: i64, snap_id: i64) {
+    let active_dfs = cat.active_data_files_at(table_id, snap_id)
+    let active_dels = cat.active_delete_files_at(table_id, snap_id)
+    let total_rec: i64 = 0
+    let total_bytes: i64 = 0
+    let max_row_end: i64 = 0
+    let active_fid_set: Set<i64> = Set.new()
+    for df in active_dfs {
+        total_rec += df.record_count
+        total_bytes += df.file_size_bytes
+        let rend = df.row_id_start + df.record_count
+        if rend > max_row_end { max_row_end = rend }
+        let _ = active_fid_set.insert(df.data_file_id)
+    }
+    for dl in active_dels {
+        total_rec -= dl.delete_count
+    }
+    if total_rec < 0 { total_rec = 0 }
+
+    let kept_ts: Vec<TableStatsRow> = []
+    for ts in cat.table_stats {
+        if ts.table_id != table_id { kept_ts.push(ts) }
+    }
+    kept_ts.push(TableStatsRow {
+        table_id
+        record_count: total_rec
+        next_row_id: max_row_end
+        file_size_bytes: total_bytes
+    })
+    cat.table_stats = move kept_ts
+
+    // Aggregate per-column min/max/null/nan across active files
+    let cols = cat.active_columns_at(table_id, snap_id)
+    let kept_tcs: Vec<TableColumnStatsRow> = []
+    for tcs in cat.table_column_stats {
+        if tcs.table_id != table_id { kept_tcs.push(tcs.clone()) }
+    }
+    for col in cols {
+        let col_ty = columnar.LogicalType.parse(col.column_type) ?? .Varchar
+        let has_null = false
+        let has_nan = false
+        let min_v: columnar.Value = .Null
+        let max_v: columnar.Value = .Null
+        for fcs in cat.file_column_stats {
+            if fcs.table_id != table_id || fcs.column_id != col.column_id { continue }
+            if !active_fid_set.contains(fcs.data_file_id) { continue }
+            if fcs.null_count > 0 { has_null = true }
+            if fcs.contains_nan == .Some(true) { has_nan = true }
+            if fcs.min_value is .Some(ms) && !ms.is_empty() {
+                let cv = columnar.Value.Varchar(ms.clone()).cast_to(col_ty)
+                if !(cv is .Null) && (min_v is .Null || cv.cmp_sql(min_v) is .Less) {
+                    min_v = move cv
+                }
+            }
+            if fcs.max_value is .Some(xs) && !xs.is_empty() {
+                let cv = columnar.Value.Varchar(xs.clone()).cast_to(col_ty)
+                if !(cv is .Null) && (max_v is .Null || cv.cmp_sql(max_v) is .Greater) {
+                    max_v = move cv
+                }
+            }
+        }
+        kept_tcs.push(TableColumnStatsRow {
+            table_id
+            column_id: col.column_id
+            contains_null: has_null
+            has_contains_null: true
+            contains_nan: has_nan
+            has_contains_nan: true
+            min_value: if min_v is .Null { .None } else { .Some(min_v.to_display_str()) }
+            max_value: if max_v is .Null { .None } else { .Some(max_v.to_display_str()) }
+        })
+    }
+    cat.table_column_stats = move kept_tcs
+}
+
+/// Project a normalized `RelationalCatalog` into the backwards-compatible `CatalogState` view.
+pub fn RelationalCatalog.to_catalog_state(cat: RelationalCatalog) -> CatalogState {
+    let head = cat.head_snapshot()
+    let chg_by_snap: Map<i64, str> = Map.new()
+    for sc in cat.snapshot_changes {
+        chg_by_snap.insert(sc.snapshot_id, sc.changes_made.clone())
+    }
+    let snaps: Vec<Snapshot> = Vec.with_capacity(cat.snapshots.len())
+    for s in cat.snapshots {
+        let ts_ns = if s.snapshot_time_us > 0 { s.snapshot_time_us.to_u64() } else { 0u64 }
+        snaps.push(Snapshot {
+            snapshot_id: s.snapshot_id
+            timestamp_ns: ts_ns
+            schema_version: s.schema_version
+            changes: chg_by_snap.lookup(s.snapshot_id) ?? ""
+        })
+    }
+
+    let col_names_by_id: Map<i64, str> = Map.new()
+    for c in cat.columns {
+        col_names_by_id.insert(c.column_id, c.column_name.clone())
+    }
+
+    let tables_out: Vec<LakeTable> = Vec.with_capacity(cat.tables.len())
+    for t in cat.tables {
+        let sname = cat.schema_name_for_id(t.schema_id, t.begin_snapshot)
+        let ref_snap = match t.end_snapshot {
+            .Some(es) => if es > t.begin_snapshot { es - 1 } else { t.begin_snapshot }
+            .None => head
+        }
+        let col_rows = cat.active_columns_at(t.table_id, ref_snap)
+        let lcols: Vec<LakeColumn> = Vec.with_capacity(col_rows.len())
+        for cr in col_rows {
+            lcols.push(LakeColumn {
+                column_id: cr.column_id
+                name: cr.column_name.clone()
+                ty: columnar.LogicalType.parse(cr.column_type) ?? .Varchar
+                nullable: cr.nulls_allowed
+            })
+        }
+        tables_out.push(LakeTable {
+            table_id: t.table_id
+            schema_name: move sname
+            table_name: t.table_name.clone()
+            begin_snapshot: t.begin_snapshot
+            end_snapshot: t.end_snapshot ?? -1
+            rel_path: t.path.clone()
+            columns: move lcols
+        })
+    }
+
+    let stats_by_fid: Map<i64, Vec<FileColStat>> = Map.new()
+    for fcs in cat.file_column_stats {
+        let has_mm = fcs.min_value.is_some() || fcs.max_value.is_some()
+        let item = FileColStat {
+            column_id: fcs.column_id
+            col_name: col_names_by_id.lookup(fcs.column_id) ?? "col_${fcs.column_id}"
+            null_count: if fcs.null_count >= 0 { fcs.null_count.to_u64() } else { 0u64 }
+            min_val: match fcs.min_value { .Some(s) => s.clone(), .None => "" }
+            max_val: match fcs.max_value { .Some(s) => s.clone(), .None => "" }
+            has_min_max: has_mm
+        }
+        if stats_by_fid.contains(fcs.data_file_id) {
+            let v = stats_by_fid.remove(fcs.data_file_id) ?? []
+            v.push(move item)
+            stats_by_fid.insert(fcs.data_file_id, move v)
+        } else {
+            stats_by_fid.insert(fcs.data_file_id, [move item])
+        }
+    }
+
+    let dfs_out: Vec<DataFile> = Vec.with_capacity(cat.data_files.len())
+    for df in cat.data_files {
+        dfs_out.push(DataFile {
+            file_id: df.data_file_id
+            table_id: df.table_id
+            begin_snapshot: df.begin_snapshot
+            end_snapshot: df.end_snapshot ?? -1
+            path: df.path.clone()
+            path_is_relative: df.path_is_relative
+            record_count: if df.record_count >= 0 { df.record_count.to_u64() } else { 0u64 }
+            file_size_bytes: if df.file_size_bytes >= 0 { df.file_size_bytes.to_u64() } else { 0u64 }
+            footer_size: if df.footer_size >= 0 { df.footer_size.to_u64() } else { 0u64 }
+            stats: stats_by_fid.remove(df.data_file_id) ?? []
+        })
+    }
+
+    let dels_out: Vec<DeleteFile> = Vec.with_capacity(cat.delete_files.len())
+    for dl in cat.delete_files {
+        dels_out.push(DeleteFile {
+            delete_file_id: dl.delete_file_id
+            table_id: dl.table_id
+            data_file_id: dl.data_file_id
+            begin_snapshot: dl.begin_snapshot
+            end_snapshot: dl.end_snapshot ?? -1
+            path: dl.path.clone()
+            path_is_relative: dl.path_is_relative
+            delete_count: if dl.delete_count >= 0 { dl.delete_count.to_u64() } else { 0u64 }
+        })
+    }
+
+    CatalogState {
+        catalog_name: cat.catalog_name.clone()
+        catalog_uri: cat.catalog_uri.clone()
+        data_path: cat.data_path.clone()
+        current_snapshot: head
+        schema_version: cat.head_schema_version()
+        next_catalog_id: cat.next_catalog_id()
+        next_file_id: cat.next_file_id()
+        snapshots: move snaps
+        tables: move tables_out
+        data_files: move dfs_out
+        delete_files: move dels_out
+    }
+}
+
+/// Lift a legacy `CatalogState` into a normalized 18-table `RelationalCatalog`.
+pub fn CatalogState.to_relational_catalog(st: CatalogState) -> RelationalCatalog {
+    let cat = RelationalCatalog {
+        catalog_name: st.catalog_name.clone()
+        catalog_uri: st.catalog_uri.clone()
+        data_path: st.data_path.clone()
+        version: .V1_0
+        metadata: [
+            MetadataRow { key: "version", value: DEFAULT_TARGET_VERSION },
+            MetadataRow { key: "created_by", value: "DuckBlood" },
+            MetadataRow { key: "data_path", value: st.data_path.clone() },
+            MetadataRow { key: "catalog_name", value: st.catalog_name.clone() },
+            MetadataRow { key: "catalog_uri", value: st.catalog_uri.clone() },
+            MetadataRow { key: "encrypted", value: "false" },
+        ]
+        branches: [
+            BranchRow { branch_id: 0, branch_name: "main", parent_id: .None, parent_branch_snapshot: .None },
+        ]
+    }
+    let schema_ids: Map<str, i64> = Map.new()
+    schema_ids.insert("main", 0)
+    cat.schemas.push(SchemaRow {
+        schema_id: 0
+        schema_uuid: make_deterministic_uuid("schema", 0)
+        begin_snapshot: 0
+        end_snapshot: .None
+        schema_name: "main"
+        path: "main/"
+        path_is_relative: true
+    })
+    let next_sid: i64 = 1
+    for t in st.tables {
+        if !schema_ids.contains(t.schema_name) {
+            let sid = next_sid
+            next_sid += 1
+            schema_ids.insert(t.schema_name.clone(), sid)
+            cat.schemas.push(SchemaRow {
+                schema_id: sid
+                schema_uuid: make_deterministic_uuid("schema", sid)
+                begin_snapshot: 0
+                end_snapshot: .None
+                schema_name: t.schema_name.clone()
+                path: "${t.schema_name}/"
+                path_is_relative: true
+            })
+        }
+    }
+    let seen_sv: Set<i64> = Set.new()
+    for s in st.snapshots {
+        cat.snapshots.push(SnapshotRow {
+            snapshot_id: s.snapshot_id
+            snapshot_time_us: s.timestamp_ns.to_i64()
+            schema_version: s.schema_version
+            next_catalog_id: st.next_catalog_id
+            next_file_id: st.next_file_id
+        })
+        cat.snapshot_changes.push(SnapshotChangesRow {
+            snapshot_id: s.snapshot_id
+            changes_made: s.changes.clone()
+        })
+        if seen_sv.insert(s.schema_version) {
+            cat.schema_versions.push(SchemaVersionRow {
+                begin_snapshot: s.snapshot_id
+                schema_version: s.schema_version
+                table_id: .None
+            })
+        }
+    }
+    for t in st.tables {
+        let sid = schema_ids.lookup(t.schema_name) ?? 0
+        cat.tables.push(TableRow {
+            table_id: t.table_id
+            table_uuid: make_deterministic_uuid("table", t.table_id)
+            begin_snapshot: t.begin_snapshot
+            end_snapshot: if t.end_snapshot < 0 { .None } else { .Some(t.end_snapshot) }
+            schema_id: sid
+            table_name: t.table_name.clone()
+            path: t.rel_path.clone()
+            path_is_relative: true
+        })
+        for ci in 0..t.columns.len() {
+            let c = t.columns[ci]
+            cat.columns.push(ColumnRow {
+                column_id: c.column_id
+                begin_snapshot: t.begin_snapshot
+                end_snapshot: if t.end_snapshot < 0 { .None } else { .Some(t.end_snapshot) }
+                table_id: t.table_id
+                column_order: ci.to_i64()
+                column_name: c.name.clone()
+                column_type: c.ty.label()
+                nulls_allowed: c.nullable
+            })
+        }
+    }
+    for df in st.data_files {
+        cat.data_files.push(DataFileRow {
+            data_file_id: df.file_id
+            table_id: df.table_id
+            begin_snapshot: df.begin_snapshot
+            end_snapshot: if df.end_snapshot < 0 { .None } else { .Some(df.end_snapshot) }
+            path: df.path.clone()
+            path_is_relative: df.path_is_relative
+            record_count: df.record_count.to_i64()
+            file_size_bytes: df.file_size_bytes.to_i64()
+            footer_size: df.footer_size.to_i64()
+        })
+        for fcs in df.stats {
+            cat.file_column_stats.push(FileColumnStatsRow {
+                data_file_id: df.file_id
+                table_id: df.table_id
+                column_id: fcs.column_id
+                value_count: df.record_count.to_i64()
+                null_count: fcs.null_count.to_i64()
+                min_value: if fcs.has_min_max { .Some(fcs.min_val.clone()) } else { .None }
+                max_value: if fcs.has_min_max { .Some(fcs.max_val.clone()) } else { .None }
+            })
+        }
+    }
+    for dl in st.delete_files {
+        cat.delete_files.push(DeleteFileRow {
+            delete_file_id: dl.delete_file_id
+            table_id: dl.table_id
+            begin_snapshot: dl.begin_snapshot
+            end_snapshot: if dl.end_snapshot < 0 { .None } else { .Some(dl.end_snapshot) }
+            data_file_id: dl.data_file_id
+            path: dl.path.clone()
+            path_is_relative: dl.path_is_relative
+            delete_count: dl.delete_count.to_i64()
+        })
+    }
+    let head = cat.head_snapshot()
+    let seen_tids: Set<i64> = Set.new()
+    for t in st.tables {
+        if seen_tids.insert(t.table_id) {
+            cat.recompute_table_stats(t.table_id, head)
+        }
+    }
+    cat
+}

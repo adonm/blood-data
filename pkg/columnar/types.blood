@@ -227,13 +227,19 @@ pub fn hash_u64_mix(x: u64) -> u64 {
     z3 ^ (z3 >> 31)
 }
 
-@overflow(wrap)
 pub fn hash_bytes_fnv(b: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    for i in 0..b.len() {
-        h = (h ^ b[i].to_u64()) * 1099511628211
-    }
-    h
+    std.hash.fnv1a(b)
+}
+
+pub fn is_hex_digit_u8(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn hex_val_u8(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
 }
 
 pub fn Value.hash_u64(v: Value) -> u64 {

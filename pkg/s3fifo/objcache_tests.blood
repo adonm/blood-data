@@ -545,3 +545,35 @@ test "std.sync.SingleFlight coalesces concurrent HEAD and range fills with zero 
         run_singleflight_test(gated, mem, oc, small.view_of(), large.view_of())?
     }
 }
+
+test "sharded block cache slice reads copy only requested bytes" {
+    let cache = ShardedBlockCache.new(4 * 1024 * 1024, 4096)
+    let key = BlockKey { uri_hash: 7, etag_hash: 9, block_idx: 3 }
+    let data: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0u64..4096 { data.push(((i * 13 + 7) % 251).to_u8()) }
+    cache.put(key, data.clone())
+
+    let out = std.bytes.Bytes.with_capacity(17)
+    let copied = cache.read_slice_into(key, 100, 117, mut out) ?? 0u64
+    assert copied == 17
+    let slice = std.bytes.Bytes.into_vec(move out)
+    assert slice.len() == 17
+    for j in 0u64..17 {
+        assert slice[j] == data[100 + j]
+    }
+    assert cache.stats().hits == 1
+    assert cache.stats().hit_bytes == 17
+
+    let hit = cache.probe(key)
+    assert hit
+    let out2 = std.bytes.Bytes.with_capacity(5)
+    let copied2 = cache.peek_slice_into(key, 5, 10, mut out2) ?? 0u64
+    assert copied2 == 5
+    let slice2 = std.bytes.Bytes.into_vec(move out2)
+    for j in 0u64..5 {
+        assert slice2[j] == data[5 + j]
+    }
+    let miss = cache.probe(BlockKey { uri_hash: 8, etag_hash: 9, block_idx: 3 })
+    assert !miss
+    ShardedBlockCache.close(move cache)
+}

@@ -132,10 +132,6 @@ priv fn normalize_duckdb_json_for_cursor(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn is_hex_digit_u8(c: u8) -> bool {
-    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
 priv fn skip_json_string_iter(b: [u8], start: u64) -> Option<u64> {
     if start >= b.len() || b[start] != '"' { return .None }
     let i = start + 1
@@ -154,8 +150,8 @@ priv fn skip_json_string_iter(b: [u8], start: u64) -> Option<u64> {
             }
             if esc == 'u' {
                 if i + 5 >= b.len() { return .None }
-                if !is_hex_digit_u8(b[i + 2]) || !is_hex_digit_u8(b[i + 3])
-                    || !is_hex_digit_u8(b[i + 4]) || !is_hex_digit_u8(b[i + 5])
+                if !columnar.is_hex_digit_u8(b[i + 2]) || !columnar.is_hex_digit_u8(b[i + 3])
+                    || !columnar.is_hex_digit_u8(b[i + 4]) || !columnar.is_hex_digit_u8(b[i + 5])
                 {
                     return .None
                 }
@@ -3864,20 +3860,13 @@ priv fn json_parse_f64_ext(s: str) -> Option<f64> {
     .None
 }
 
-priv fn hex_val_u8(c: u8) -> Option<u8> {
-    if c >= '0' && c <= '9' { return .Some(c - '0') }
-    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
-    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
-    .None
-}
-
 priv fn decode_duckdb_blob_escapes(s: str) -> Vec<u8> {
     let b: [u8] = s
     let out: Vec<u8> = Vec.with_capacity(b.len())
     let i: u64 = 0
     while i < b.len() {
         if b[i] == '\\' && i + 3 < b.len() && (b[i + 1] == 'x' || b[i + 1] == 'X') {
-            if hex_val_u8(b[i + 2]) is .Some(hi) && hex_val_u8(b[i + 3]) is .Some(lo) {
+            if columnar.hex_val_u8(b[i + 2]) is .Some(hi) && columnar.hex_val_u8(b[i + 3]) is .Some(lo) {
                 out.push((hi << 4u8) | lo)
                 i += 4
                 continue

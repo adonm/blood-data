@@ -1,0 +1,539 @@
+namespace iceberg
+
+// ============================================================================
+// Pure-Blood Apache Iceberg REST Protocol Model, URL/Config Resolution,
+// ETag/304 Caching, Credential Vending, and Partition Transforms
+// (`ICEBERG_BUCKET` Murmur3 x86_32 & `ICEBERG_TRUNCATE`). Zero unsafe/FFI.
+// ============================================================================
+
+/// One HTTP request/response record emitted by `IcebergRestCatalog` (feeds `duckdb_logs_parsed('HTTP')`).
+pub struct RestHttpLogEntry {
+    pub method: str
+    pub url: str
+    pub request_headers: Map<str, str>
+    pub status: i32
+    pub response_headers: Map<str, str>
+}
+
+/// Raw REST request sent over mock or HTTP transport.
+pub struct RestRequest {
+    pub method: str
+    pub path: str
+    pub body: str = ""
+    pub headers: Map<str, str> = Map.new()
+}
+
+/// Raw REST response returned by mock or HTTP transport.
+pub struct RestResponse {
+    pub status: i32
+    pub body: str
+    pub headers: Map<str, str> = Map.new()
+    pub disconnect: bool = false
+}
+
+/// Vended storage credentials returned inside a `LoadTableResponse`.
+pub struct StorageCredential {
+    pub prefix: str
+    pub config: Map<str, str> = Map.new()
+}
+
+/// Parsed response from `GET /v1/{prefix}/namespaces/{ns}/tables/{table}`.
+pub struct LoadTableResponse {
+    pub metadata_location: str
+    pub metadata_json: str
+    pub config: Map<str, str> = Map.new()
+    pub storage_credentials: Vec<StorageCredential> = []
+    pub etag: Option<str> = .None
+    pub request_url: str = ""
+}
+
+/// Cached `LoadTableResponse` entry keyed by `(request_url, access_delegation)` for HTTP 304/ETag validation.
+pub struct EtagCacheEntry {
+    pub etag: str
+    pub response: LoadTableResponse
+}
+
+/// Configuration for an attached Iceberg REST catalog (`ATTACH ... (TYPE ICEBERG, ...)`).
+pub struct RestCatalogConfig {
+    pub catalog_name: str
+    pub uri: str
+    pub warehouse: str = ""
+    pub prefix: str = ""
+    pub default_schema: str = ""
+    pub namespace_separator: str = "%1F"
+    pub encode_entire_prefix: bool = false
+    pub authorization_type: str = "none"
+    pub access_delegation_mode: str = "vended_credentials"
+    pub stage_create_tables: bool = false
+    pub disable_multi_table_commit: bool = false
+    pub sigv4_region: str = ""
+    pub sigv4_service: str = "iceberg"
+    pub extra_http_headers: Map<str, str> = Map.new()
+    pub endpoints: Vec<str> = []
+    /// Tracks which options were explicitly supplied in `ATTACH (...)` so server `defaults`
+    /// never overwrite explicit client options while server `overrides` always win.
+    pub explicit_keys: Set<str> = Set.new()
+}
+
+pub fn rest_to_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn rest_to_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+/// Percent-encode a URI path component (preserving already-encoded `%XX` sequences when `preserve_pct` is true).
+pub fn url_encode_component(s: str, preserve_pct: bool) -> str {
+    let bs: [u8] = s
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 16)
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if preserve_pct && b == '%' && i + 2 < bs.len()
+            && columnar.hex_val_u8(bs[i + 1]).is_some() && columnar.hex_val_u8(bs[i + 2]).is_some()
+        {
+            out.push_byte('%')
+            out.push_byte(bs[i + 1])
+            out.push_byte(bs[i + 2])
+            i += 3
+            continue
+        }
+        if is_unreserved_uri_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0fu8).to_u64()])
+        }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Percent-decode a URI component (`plus_as_space` for query parameters).
+pub fn url_decode_component(s: str, plus_as_space: bool) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '%' && i + 2 < bs.len() {
+            if columnar.hex_val_u8(bs[i + 1]) is .Some(hi) && columnar.hex_val_u8(bs[i + 2]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3
+                continue
+            }
+        }
+        if plus_as_space && b == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Split a full HTTP(S) URL into `(origin, path_prefix)` stripping trailing slashes from both.
+pub fn split_http_origin_and_base_path(raw_uri: str) -> (str, str) {
+    let u = raw_uri.trim()
+    let scheme_end = match (try u.find("://")).ok() {
+        .Some(p) => p + 3
+        .None => return (u, "")
+    }
+    let after: view str = u[scheme_end..u.len()]
+    let slash_pos = (try after.find("/")).ok()
+    match slash_pos {
+        .None => (u, "")
+        .Some(sp) => {
+            let cut = scheme_end + sp
+            let orig_v: view str = u[0..cut]
+            let rest_v: view str = u[cut..u.len()]
+            let base = rest_v.to_owned()
+            while base.ends_with("/") {
+                let bv: view str = base[0..(base.len() - 1)]
+                base = bv.to_owned()
+            }
+            (orig_v.to_owned(), base)
+        }
+    }
+}
+
+/// Encode `prefix` according to `encode_entire_prefix` and Nessie `%7C` preservation rules.
+pub fn encode_rest_prefix(prefix: str, encode_entire_prefix: bool) -> str {
+    let p = prefix.trim()
+    while p.starts_with("/") {
+        let v: view str = p[1..p.len()]
+        p = v.to_owned()
+    }
+    while p.ends_with("/") {
+        let v: view str = p[0..(p.len() - 1)]
+        p = v.to_owned()
+    }
+    if p.is_empty() { return "" }
+    if encode_entire_prefix {
+        return url_encode_component(p, true)
+    }
+    let segs: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() { continue }
+        segs.push(url_encode_component(seg, true))
+    }
+    std.text.join(segs, "/")
+}
+
+/// Encode a multi-part Iceberg namespace using `namespace_separator` (default `%1F`).
+pub fn encode_rest_namespace(parts: [str], separator: str) -> str {
+    let eff_sep = if separator.trim().is_empty() { "%1F" } else { separator.trim() }
+    let encoded: Vec<str> = Vec.with_capacity(parts.len())
+    for p in parts {
+        encoded.push(url_encode_component(p, false))
+    }
+    std.text.join(encoded, eff_sep)
+}
+
+/// Build the relative REST API path (including any URI base path + `/v1` + optional encoded prefix).
+pub fn RestCatalogConfig.api_path(cfg: RestCatalogConfig, suffix: str) -> str {
+    let (_, base_path) = split_http_origin_and_base_path(cfg.uri)
+    let enc_pfx = encode_rest_prefix(cfg.prefix, cfg.encode_entire_prefix)
+    let clean_sfx = if suffix.starts_with("/") { suffix.clone() } else { "/$suffix" }
+    if enc_pfx.is_empty() {
+        "${base_path}/v1${clean_sfx}"
+    } else {
+        "${base_path}/v1/${enc_pfx}${clean_sfx}"
+    }
+}
+
+/// Build the full URL for a given absolute REST path.
+pub fn RestCatalogConfig.full_url(cfg: RestCatalogConfig, path: str) -> str {
+    let (origin, _) = split_http_origin_and_base_path(cfg.uri)
+    let clean_p = if path.starts_with("/") { path.clone() } else { "/$path" }
+    "${origin}${clean_p}"
+}
+
+/// Apply server `/v1/config` `defaults` and `overrides` into `cfg` with exact DuckDB precedence:
+/// `server defaults` < `ATTACH explicit options` < `server overrides`.
+pub fn apply_server_config_map(
+    mut cfg: RestCatalogConfig,
+    defaults: Map<str, str>,
+    overrides: Map<str, str>,
+    endpoints: Vec<str>,
+) {
+    if !endpoints.is_empty() {
+        cfg.endpoints = endpoints.clone()
+    }
+    // 1. Server defaults apply only when ATTACH omitted the option
+    for k in defaults.keys_view() {
+        let v = defaults.lookup(k) ?? ""
+        let kl = rest_to_lower(k.trim())
+        if kl == "prefix" && !cfg.explicit_keys.contains("PREFIX") {
+            cfg.prefix = v
+        } else if (kl == "uri" || kl == "endpoint") && !cfg.explicit_keys.contains("URI") && !cfg.explicit_keys.contains("ENDPOINT") {
+            cfg.uri = v
+        } else if (kl == "default_schema" || kl == "default-schema") && !cfg.explicit_keys.contains("DEFAULT_SCHEMA") {
+            cfg.default_schema = v
+        } else if (kl == "namespace-separator" || kl == "namespace_separator") && !cfg.explicit_keys.contains("NAMESPACE_SEPARATOR") {
+            cfg.namespace_separator = v
+        } else if (kl == "encode_entire_prefix" || kl == "encode-entire-prefix") && !cfg.explicit_keys.contains("ENCODE_ENTIRE_PREFIX") {
+            let vl = rest_to_lower(v.trim())
+            cfg.encode_entire_prefix = vl == "true" || vl == "1"
+        } else if kl == "warehouse" && !cfg.explicit_keys.contains("WAREHOUSE") {
+            cfg.warehouse = v
+        }
+    }
+    // 2. Server overrides always win over ATTACH options (ignoring unrecognized properties & local secret selectors)
+    for k in overrides.keys_view() {
+        let v = overrides.lookup(k) ?? ""
+        let kl = rest_to_lower(k.trim())
+        if kl == "prefix" {
+            cfg.prefix = v
+        } else if kl == "uri" {
+            cfg.uri = v
+        } else if kl == "default_schema" || kl == "default-schema" {
+            cfg.default_schema = v
+        } else if kl == "namespace-separator" || kl == "namespace_separator" {
+            cfg.namespace_separator = v
+        } else if kl == "encode_entire_prefix" || kl == "encode-entire-prefix" {
+            let vl = rest_to_lower(v.trim())
+            cfg.encode_entire_prefix = vl == "true" || vl == "1"
+        } else if kl == "warehouse" {
+            cfg.warehouse = v
+        }
+    }
+}
+
+/// Build outgoing request headers for a REST call (honoring `access_delegation_mode`,
+/// `extra_http_headers`, optional `If-None-Match` ETag, and SigV4 signing metadata).
+pub fn RestCatalogConfig.build_headers(
+    cfg: RestCatalogConfig,
+    is_table_endpoint: bool,
+    if_none_match: Option<str>,
+) -> Map<str, str> {
+    let hdrs: Map<str, str> = Map.new()
+    for k in cfg.extra_http_headers.keys_view() {
+        if cfg.extra_http_headers.lookup(k) is .Some(v) {
+            // Canonicalize `x-iceberg-access-delegation` header casing to match DuckDB tests
+            if rest_to_lower(k) == "x-iceberg-access-delegation" {
+                hdrs.insert("X-Iceberg-Access-Delegation", v)
+            } else {
+                hdrs.insert(k.clone(), v)
+            }
+        }
+    }
+    if is_table_endpoint {
+        let adm = rest_to_lower(cfg.access_delegation_mode.trim())
+        if adm == "vended_credentials" || adm == "vended-credentials" {
+            hdrs.insert("X-Iceberg-Access-Delegation", "vended-credentials")
+        }
+    }
+    if if_none_match is .Some(et) && !et.is_empty() {
+        hdrs.insert("If-None-Match", et.clone())
+    }
+    if rest_to_lower(cfg.authorization_type.trim()) == "sigv4" {
+        let signed: Vec<str> = ["host", "x-amz-date"]
+        for hk in hdrs.keys_view() {
+            let hl = rest_to_lower(hk)
+            if hl != "authorization" && hl != "host" && hl != "x-amz-date" {
+                signed.push(hl)
+            }
+        }
+        signed.sort()
+        let signed_str = std.text.join(signed, ";")
+        let reg = if cfg.sigv4_region.is_empty() { "us-east-1" } else { cfg.sigv4_region.clone() }
+        let svc = if cfg.sigv4_service.is_empty() { "iceberg" } else { cfg.sigv4_service.clone() }
+        hdrs.insert(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=test/$reg/$svc/aws4_request, SignedHeaders=$signed_str, Signature=0000000000000000",
+        )
+    }
+    hdrs
+}
+
+// ============================================================================
+// Apache Iceberg Partition Transforms: `ICEBERG_BUCKET` & `ICEBERG_TRUNCATE`
+// Spec: https://iceberg.apache.org/spec/#appendix-b-32-bit-hash-requirements
+//       https://iceberg.apache.org/spec/#truncate-transform-details
+// ============================================================================
+
+@overflow(wrap)
+priv fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32u32 - r))
+}
+
+@overflow(wrap)
+priv fn murmur3_mix_k1(k: u32) -> u32 {
+    let k1 = k * 0xcc9e2d51u32
+    let k2 = rotl32(k1, 15u32)
+    k2 * 0x1b873593u32
+}
+
+@overflow(wrap)
+priv fn murmur3_mix_h1(h: u32, k1: u32) -> u32 {
+    let h1 = h ^ k1
+    let h2 = rotl32(h1, 13u32)
+    h2 * 5u32 + 0xe6546b64u32
+}
+
+@overflow(wrap)
+priv fn murmur3_fmix32(h_in: u32) -> u32 {
+    let h = h_in ^ (h_in >> 16u32)
+    h = h * 0x85ebca6bu32
+    h = h ^ (h >> 13u32)
+    h = h * 0xc2b2ae35u32
+    h ^ (h >> 16u32)
+}
+
+/// Exact MurmurHash3 x86_32 (seed = 0) per Apache Iceberg Appendix B.
+pub fn murmur3_x86_32(data: [u8], seed: u32) -> i32 {
+    let len = data.len()
+    let nblocks = len / 4u64
+    let h1: u32 = seed
+    for i in 0u64..nblocks {
+        let base = i * 4u64
+        let k1: u32 = data[base].to_u32()
+            | (data[base + 1].to_u32() << 8u32)
+            | (data[base + 2].to_u32() << 16u32)
+            | (data[base + 3].to_u32() << 24u32)
+        h1 = murmur3_mix_h1(h1, murmur3_mix_k1(k1))
+    }
+    let tail = nblocks * 4u64
+    let rem = len - tail
+    let kt: u32 = 0u32
+    if rem >= 3u64 { kt = kt ^ (data[tail + 2].to_u32() << 16u32) }
+    if rem >= 2u64 { kt = kt ^ (data[tail + 1].to_u32() << 8u32) }
+    if rem >= 1u64 {
+        kt = kt ^ data[tail].to_u32()
+        h1 = h1 ^ murmur3_mix_k1(kt)
+    }
+    h1 = h1 ^ len.to_u32()
+    let final_u = murmur3_fmix32(h1)
+    final_u.to_i32()
+}
+
+priv fn bucket_from_hash(num_buckets: i32, h: i32) -> i32 fails { Error } {
+    if num_buckets <= 0i32 {
+        fail .Metadata { message: "iceberg_bucket: num_buckets must be a positive integer, got $num_buckets" }
+    }
+    let masked = (h.to_u32() & 0x7fffffffu32).to_i32()
+    masked % num_buckets
+}
+
+/// Iceberg `bucket[N]` for `INT`, `LONG`, `DATE` (days), `TIME` (microseconds), `TIMESTAMP`/`TIMESTAMPTZ` (microseconds).
+pub fn iceberg_bucket_i64(num_buckets: i32, val: i64) -> i32 fails { Error } {
+    let u = val.to_u64()
+    let buf: [u8; 8] = [
+        (u & 0xffu64).to_u8(),
+        ((u >> 8u64) & 0xffu64).to_u8(),
+        ((u >> 16u64) & 0xffu64).to_u8(),
+        ((u >> 24u64) & 0xffu64).to_u8(),
+        ((u >> 32u64) & 0xffu64).to_u8(),
+        ((u >> 40u64) & 0xffu64).to_u8(),
+        ((u >> 48u64) & 0xffu64).to_u8(),
+        ((u >> 56u64) & 0xffu64).to_u8(),
+    ]
+    bucket_from_hash(num_buckets, murmur3_x86_32(buf, 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `BINARY` / `FIXED(L)`.
+pub fn iceberg_bucket_bytes(num_buckets: i32, data: [u8]) -> i32 fails { Error } {
+    bucket_from_hash(num_buckets, murmur3_x86_32(data, 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `STRING` (UTF-8 bytes).
+pub fn iceberg_bucket_str(num_buckets: i32, s: str) -> i32 fails { Error } {
+    let bs: [u8] = s
+    bucket_from_hash(num_buckets, murmur3_x86_32(bs, 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `UUID` (16 big-endian bytes decoded from standard hex UUID string).
+pub fn iceberg_bucket_uuid(num_buckets: i32, uuid_str: str) -> i32 fails { Error } {
+    let clean = uuid_str.trim().replace("-", "")
+    let bs: [u8] = clean
+    if bs.len() != 32u64 {
+        fail .Metadata { message: "iceberg_bucket: invalid UUID string '$uuid_str'" }
+    }
+    let raw: Vec<u8> = Vec.with_capacity(16)
+    for i in 0u64..16 {
+        let .Some(hi) = columnar.hex_val_u8(bs[i * 2]) else {
+            fail .Metadata { message: "iceberg_bucket: invalid hex in UUID '$uuid_str'" }
+        }
+        let .Some(lo) = columnar.hex_val_u8(bs[i * 2 + 1]) else {
+            fail .Metadata { message: "iceberg_bucket: invalid hex in UUID '$uuid_str'" }
+        }
+        raw.push((hi << 4u8) | lo)
+    }
+    bucket_from_hash(num_buckets, murmur3_x86_32(raw.view_of(), 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `DECIMAL` unscaled signed 64-bit integer (minimal two's-complement big-endian bytes).
+pub fn iceberg_bucket_decimal_i64(num_buckets: i32, unscaled: i64) -> i32 fails { Error } {
+    let u = unscaled.to_u64()
+    let all: [u8; 8] = [
+        ((u >> 56u64) & 0xffu64).to_u8(),
+        ((u >> 48u64) & 0xffu64).to_u8(),
+        ((u >> 40u64) & 0xffu64).to_u8(),
+        ((u >> 32u64) & 0xffu64).to_u8(),
+        ((u >> 24u64) & 0xffu64).to_u8(),
+        ((u >> 16u64) & 0xffu64).to_u8(),
+        ((u >> 8u64) & 0xffu64).to_u8(),
+        (u & 0xffu64).to_u8(),
+    ]
+    let start: u64 = 0
+    while start < 7u64 {
+        let cur = all[start]
+        let next = all[start + 1]
+        if (cur == 0x00u8 && (next & 0x80u8) == 0u8) || (cur == 0xffu8 && (next & 0x80u8) != 0u8) {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let trimmed: Vec<u8> = Vec.with_capacity(8u64 - start)
+    for i in start..8u64 { trimmed.push(all[i]) }
+    bucket_from_hash(num_buckets, murmur3_x86_32(trimmed.view_of(), 0u32))?
+}
+
+@overflow(wrap)
+priv fn sub_wrap_i64(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn sub_wrap_i32(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+/// Iceberg `truncate[W]` for `INTEGER` (floor toward -inf, wrapping at INT32_MIN per Iceberg spec).
+pub fn iceberg_truncate_i32(width: i32, val: i32) -> i32 fails { Error } {
+    if width <= 0i32 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let w64 = width.to_i64()
+    let v64 = val.to_i64()
+    let rem = ((v64 % w64) + w64) % w64
+    sub_wrap_i32(val, rem.to_i32())
+}
+
+/// Iceberg `truncate[W]` for `BIGINT` (floor toward -inf, wrapping at INT64_MIN per Iceberg spec).
+pub fn iceberg_truncate_i64(width: i64, val: i64) -> i64 fails { Error } {
+    if width <= 0i64 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let rem = val % width
+    let adj = if rem < 0i64 { rem + width } else { rem }
+    sub_wrap_i64(val, adj)
+}
+
+/// Iceberg `truncate[L]` for `VARCHAR` (first `L` Unicode scalar values / code points).
+pub fn iceberg_truncate_str(width: i64, s: str) -> str fails { Error } {
+    if width <= 0i64 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let bs: [u8] = s
+    let count: i64 = 0
+    let byte_idx: u64 = 0
+    while byte_idx < bs.len() && count < width {
+        let b = bs[byte_idx]
+        let step: u64 = if (b & 0x80u8) == 0u8 { 1 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3 }
+            else { 4 }
+        if byte_idx + step > bs.len() { break }
+        byte_idx += step
+        count += 1
+    }
+    let v: view str = s[0..byte_idx]
+    v.to_owned()
+}
+
+/// Iceberg `truncate[L]` for `BLOB` / `BINARY` (first `L` bytes).
+pub fn iceberg_truncate_bytes(width: i64, data: [u8]) -> Vec<u8> fails { Error } {
+    if width <= 0i64 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let lim = std.num.min(width.to_u64(), data.len())
+    let out: Vec<u8> = Vec.with_capacity(lim)
+    for i in 0u64..lim { out.push(data[i]) }
+    out
+}

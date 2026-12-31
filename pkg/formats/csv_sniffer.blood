@@ -1,0 +1,1004 @@
+namespace formats
+
+// ============================================================================
+// CleverCSV Multi-Hypothesis CSV Dialect, Type, Temporal & Header Sniffer
+// Implements van den Burg et al. (2019) Q(x, theta) = P(x, theta) * T(x, theta)
+// combined with DuckDB's 5-phase sniffer (dialect -> type lattice -> header ->
+// temporal format disambiguation -> stratified refinement) over cached 256x19 DFAs.
+// ============================================================================
+
+/// Complete sniffed CSV dialect, column schema, temporal formats, and DuckDB `sniff_csv` metadata.
+@derive(Eq, Show)
+pub struct CsvSniffResult {
+    pub delimiter: str
+    pub quote: str
+    pub escape: str
+    pub comment: str
+    pub new_line: str
+    pub skip_rows: u64
+    pub has_header: bool
+    pub num_columns: u64
+    pub column_names: Vec<str>
+    pub column_sql_types: Vec<str>
+    pub date_format: Option<str>
+    pub timestamp_format: Option<str>
+    pub pattern_score: f64
+    pub type_score: f64
+    pub combined_score: f64
+    pub uniform_cols: bool = false
+}
+
+// ============================================================================
+// Stratified Sample Extraction (Head + Middle + Tail Chunks for Large Files)
+// ============================================================================
+
+priv fn sniff_extract_sample_slices(data: [u8], max_sample_bytes: u64) -> Vec<(u64, u64)> {
+    let n = data.len()
+    if n == 0 { return [] }
+    if n <= max_sample_bytes {
+        return [(0, n)]
+    }
+    // 3 stratified windows: head (50%), middle (25%), tail (25%), aligned to line starts!
+    let head_len = max_sample_bytes / 2
+    let mid_len = max_sample_bytes / 4
+    let tail_len = max_sample_bytes / 4
+    let slices: Vec<(u64, u64)> = [(0, head_len)]
+    let mid_raw = n / 2
+    let mid_start = mid_raw
+    while mid_start < n && data[mid_start] != '\n' && data[mid_start] != '\r' { mid_start += 1 }
+    if mid_start < n {
+        if data[mid_start] == '\r' && mid_start + 1 < n && data[mid_start + 1] == '\n' { mid_start += 2 }
+        else { mid_start += 1 }
+    }
+    if mid_start + 16 < n {
+        slices.push((mid_start, std.num.min(mid_start + mid_len, n)))
+    }
+    let tail_raw = if n > tail_len { n - tail_len } else { 0 }
+    let tail_start = tail_raw
+    while tail_start < n && data[tail_start] != '\n' && data[tail_start] != '\r' { tail_start += 1 }
+    if tail_start < n {
+        if data[tail_start] == '\r' && tail_start + 1 < n && data[tail_start + 1] == '\n' { tail_start += 2 }
+        else { tail_start += 1 }
+    }
+    if tail_start + 16 < n {
+        slices.push((tail_start, n))
+    }
+    slices
+}
+
+/// Detect dominant newline sequence (`\r\n`, `\n`, `\r`) outside quoted strings.
+pub fn sniff_detect_newline(data: [u8]) -> (str, u8) {
+    let lim = std.num.min(data.len(), 65536)
+    let crlf: u64 = 0
+    let lf: u64 = 0
+    let cr: u64 = 0
+    let i: u64 = 0
+    while i < lim {
+        if data[i] == '\r' {
+            if i + 1 < lim && data[i + 1] == '\n' {
+                crlf += 1
+                i += 2
+            } else {
+                cr += 1
+                i += 1
+            }
+        } else if data[i] == '\n' {
+            lf += 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if crlf > 0 && lf == 0 && cr == 0 { return ("\\r\\n", CSV_NL_CRLF) }
+    if cr > 0 && lf == 0 && crlf == 0 { return ("\\r", CSV_NL_CR) }
+    if lf > 0 && cr == 0 && crlf == 0 { return ("\\n", CSV_NL_LF) }
+    if crlf >= lf && crlf >= cr && crlf > 0 { return ("\\r\\n", CSV_NL_ANY) }
+    if cr > lf && cr > crlf { return ("\\r", CSV_NL_ANY) }
+    ("\\n", CSV_NL_ANY)
+}
+
+// ============================================================================
+// Cell Type Classifiers (CleverCSV T-score + DuckDB Per-Column Type Lattice)
+// ============================================================================
+
+priv fn sn_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sn_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sn_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn sn_is_bool(s: str) -> bool {
+    let lo = sn_ascii_lower(s)
+    lo == "true" || lo == "false"
+}
+
+priv fn sn_is_int_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    let i: u64 = if b[0] == '+' || b[0] == '-' { 1 } else { 0 }
+    if i >= b.len() { return false }
+    // Leading zero like `007` is VARCHAR in DuckDB sniffer (except single `0` or `-0`)
+    if b.len() - i > 1 && b[i] == '0' { return false }
+    for k in i..b.len() {
+        if !sn_is_digit(b[k]) { return false }
+    }
+    true
+}
+
+/// Parse integer range classification: returns `(is_int, fits_i8, fits_i16, fits_i32, fits_i64, fits_i128)`.
+priv fn sn_classify_int(s: str) -> (bool, bool, bool, bool, bool, bool) {
+    if !sn_is_int_digits(s) { return (false, false, false, false, false, false) }
+    let b: [u8] = s
+    let neg = b[0] == '-'
+    let start: u64 = if b[0] == '+' || b[0] == '-' { 1 } else { 0 }
+    let digits = b.len() - start
+    if digits > 39 { return (false, false, false, false, false, false) }
+    if (try std.num.parse_i64(s)).ok() is .Some(v) {
+        let f8 = v >= -128i64 && v <= 127i64
+        let f16 = v >= -32768i64 && v <= 32767i64
+        let f32 = v >= -2147483648i64 && v <= 2147483647i64
+        return (true, f8, f16, f32, true, true)
+    }
+    // Check 128-bit range (`<= 170141183460469231731687303715884105727`, 39 digits)
+    if digits < 39 { return (true, false, false, false, false, true) }
+    let lim = if neg { "170141183460469231731687303715884105728" } else { "170141183460469231731687303715884105727" }
+    let mag: view str = s[start..s.len()]
+    let fits128 = mag <= lim
+    (fits128, false, false, false, false, fits128)
+}
+
+/// Classify decimal/float syntax respecting `dec_sep` (`.` or `,`) and optional `thousands`.
+/// Returns `(is_float, is_decimal, int_digits, frac_digits)`.
+priv fn sn_classify_number(s: str, dec_sep: u8, thousands: u8) -> (bool, bool, u64, u64) {
+    let b: [u8] = s
+    if b.is_empty() { return (false, false, 0, 0) }
+    let lo = sn_ascii_lower(s)
+    if lo == "nan" || lo == "inf" || lo == "-inf" || lo == "+inf" || lo == "infinity" || lo == "-infinity" {
+        return (true, false, 0, 0)
+    }
+    let i: u64 = if b[0] == '+' || b[0] == '-' { 1 } else { 0 }
+    if i >= b.len() { return (false, false, 0, 0) }
+    let int_d: u64 = 0
+    let frac_d: u64 = 0
+    let saw_dec = false
+    let saw_exp = false
+    let k = i
+    while k < b.len() {
+        let c = b[k]
+        if sn_is_digit(c) {
+            if saw_dec { frac_d += 1 } else { int_d += 1 }
+            k += 1
+        } else if c == dec_sep && !saw_dec {
+            saw_dec = true
+            k += 1
+        } else if thousands != 0u8 && c == thousands && !saw_dec && int_d > 0 {
+            k += 1
+        } else if (c == 'e' || c == 'E') && (int_d > 0 || frac_d > 0) {
+            saw_exp = true
+            k += 1
+            if k < b.len() && (b[k] == '+' || b[k] == '-') { k += 1 }
+            let exp_d: u64 = 0
+            while k < b.len() && sn_is_digit(b[k]) { exp_d += 1; k += 1 }
+            if exp_d == 0 || k != b.len() { return (false, false, 0, 0) }
+            break
+        } else {
+            return (false, false, 0, 0)
+        }
+    }
+    if int_d == 0 && frac_d == 0 { return (false, false, 0, 0) }
+    // Leading-zero integer like `0123` without decimal point -> not a number in DuckDB sniffer
+    if !saw_dec && !saw_exp && int_d > 1 && b[i] == '0' {
+        return (false, false, 0, 0)
+    }
+    let is_dec = !saw_exp && (int_d + frac_d) <= 38
+    (true, is_dec, int_d, frac_d)
+}
+
+priv fn sn_parse_u64_digits(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if lo >= hi || hi > b.len() { return .None }
+    let v: u64 = 0
+    for i in lo..hi {
+        if !sn_is_digit(b[i]) { return .None }
+        v = v * 10 + (b[i] - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn sn_valid_ymd(y: u64, m: u64, d: u64) -> bool {
+    if m < 1 || m > 12 || d < 1 || d > 31 { return false }
+    let max_d: u64 = match m {
+        2 => {
+            let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+            if leap { 29 } else { 28 }
+        }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+    d <= max_d
+}
+
+/// Check if `s` is a valid `TIME` string (`HH:MM:SS[.ffffff]`).
+pub fn sn_is_time_str(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 7 || b.len() > 20 { return false }
+    let c1: u64 = 0
+    while c1 < b.len() && b[c1] != ':' { c1 += 1 }
+    if c1 == 0 || c1 > 2 || c1 + 4 >= b.len() { return false }
+    let c2 = c1 + 1
+    while c2 < b.len() && b[c2] != ':' { c2 += 1 }
+    if c2 - (c1 + 1) != 2 || c2 + 2 >= b.len() { return false }
+    let .Some(hh) = sn_parse_u64_digits(b, 0, c1) else { return false }
+    let .Some(mm) = sn_parse_u64_digits(b, c1 + 1, c2) else { return false }
+    let s_end = c2 + 3
+    if s_end > b.len() { return false }
+    let .Some(ss) = sn_parse_u64_digits(b, c2 + 1, s_end) else { return false }
+    if hh > 23 || mm > 59 || ss > 59 { return false }
+    if s_end == b.len() { return true }
+    if b[s_end] != '.' || s_end + 1 >= b.len() { return false }
+    for k in (s_end + 1)..b.len() {
+        if !sn_is_digit(b[k]) { return false }
+    }
+    true
+}
+
+/// Match a date string against candidate format ID:
+/// 0=`%Y-%m-%d`, 1=`%m/%d/%Y`, 2=`%d/%m/%Y`, 3=`%Y/%m/%d`, 4=`%m-%d-%Y`, 5=`%d-%m-%Y`, 6=`%d.%m.%Y`.
+priv fn sn_matches_date_fmt(s: str, fmt_id: u8) -> bool {
+    let b: [u8] = s
+    if b.len() < 8 || b.len() > 10 { return false }
+    let sep: u8 = if fmt_id == 0u8 || fmt_id == 4u8 || fmt_id == 5u8 { '-' }
+        else if fmt_id == 6u8 { '.' }
+        else { '/' }
+    let p1: u64 = 0
+    while p1 < b.len() && b[p1] != sep { p1 += 1 }
+    if p1 == 0 || p1 + 2 >= b.len() { return false }
+    let p2 = p1 + 1
+    while p2 < b.len() && b[p2] != sep { p2 += 1 }
+    if p2 <= p1 + 1 || p2 + 1 >= b.len() { return false }
+    let .Some(a) = sn_parse_u64_digits(b, 0, p1) else { return false }
+    let .Some(m) = sn_parse_u64_digits(b, p1 + 1, p2) else { return false }
+    let .Some(c) = sn_parse_u64_digits(b, p2 + 1, b.len()) else { return false }
+    match fmt_id {
+        0u8 | 3u8 => p1 == 4 && sn_valid_ymd(a, m, c)
+        1u8 | 4u8 => (b.len() - p2 - 1) == 4 && sn_valid_ymd(c, a, m)
+        2u8 | 5u8 | 6u8 => (b.len() - p2 - 1) == 4 && sn_valid_ymd(c, m, a)
+        _ => false
+    }
+}
+
+priv fn sn_date_fmt_str(fmt_id: u8) -> str {
+    match fmt_id {
+        0u8 => "%Y-%m-%d"
+        1u8 => "%m/%d/%Y"
+        2u8 => "%d/%m/%Y"
+        3u8 => "%Y/%m/%d"
+        4u8 => "%m-%d-%Y"
+        5u8 => "%d-%m-%Y"
+        6u8 => "%d.%m.%Y"
+        _ => "%Y-%m-%d"
+    }
+}
+
+/// Check if `s` matches timestamp with optional timezone suffix. Returns `(is_ts, has_tz, date_fmt_id)`.
+priv fn sn_classify_timestamp(s: str) -> (bool, bool, u8) {
+    let b: [u8] = s
+    if b.len() < 16 || b.len() > 40 { return (false, false, 0u8) }
+    let sp: u64 = 0
+    while sp < b.len() && b[sp] != ' ' && b[sp] != 'T' && b[sp] != 't' { sp += 1 }
+    if sp < 8 || sp + 7 >= b.len() { return (false, false, 0u8) }
+    let d_part: view str = s[0..sp]
+    let d_str = d_part.to_owned()
+    let df_opt: Option<u8> = for fid in 0..7 {
+        if sn_matches_date_fmt(d_str, fid.to_u8()) { break .Some(fid.to_u8()) }
+    } else {
+        .None
+    }
+    let .Some(dfid) = df_opt else { return (false, false, 0u8) }
+
+    // Split optional TZ suffix (`Z`, `+HH`, `+HH:MM`, `-HH`, `-HH:MM`, `+HHMM`)
+    let t_start = sp + 1
+    let t_end = b.len()
+    let has_tz = false
+    if b[t_end - 1] == 'Z' || b[t_end - 1] == 'z' {
+        has_tz = true
+        t_end -= 1
+    } else {
+        let tz_i = t_start + 5
+        while tz_i < b.len() {
+            if b[tz_i] == '+' || b[tz_i] == '-' {
+                let rem = b.len() - tz_i - 1
+                if rem == 2 || rem == 4 || rem == 5 {
+                    has_tz = true
+                    t_end = tz_i
+                    break
+                }
+            }
+            tz_i += 1
+        }
+    }
+    if t_end <= t_start { return (false, false, 0u8) }
+    let t_part: view str = s[t_start..t_end]
+    if sn_is_time_str(t_part.to_owned()) {
+        return (true, has_tz, dfid)
+    }
+    (false, false, 0u8)
+}
+
+/// CleverCSV cell type plausibility test `mu(cell) in T` (used for dialect T-score).
+priv fn sn_cell_has_known_type(raw: str, dec_sep: u8) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return true }
+    if sn_is_bool(t) { return true }
+    let (is_i, _, _, _, _, _) = sn_classify_int(t)
+    if is_i { return true }
+    let (is_f, _, _, _) = sn_classify_number(t, dec_sep, 0u8)
+    if is_f { return true }
+    if sn_is_time_str(t) { return true }
+    let (is_ts, _, _) = sn_classify_timestamp(t)
+    if is_ts { return true }
+    for fid in 0..7 {
+        if sn_matches_date_fmt(t, fid.to_u8()) { return true }
+    }
+    // Check clean alphanumeric / identifier / email / URL (no stray control chars or broken quotes)
+    let b: [u8] = t
+    let ok = for i in 0..b.len() {
+        let c = b[i]
+        if c < 0x20u8 && c != '\t' { break false }
+    } else {
+        true
+    }
+    if !ok { return false }
+    // Alphanumeric + common punctuation without embedded delimiter artifacts
+    for i in 0..b.len() {
+        let c = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+// ============================================================================
+// CleverCSV Pattern x Type Consistency Scoring Q(x, theta) = P(x, theta) * T(x, theta)
+// ============================================================================
+
+@derive(Copy)
+priv struct DialectScore {
+    dialect: CsvDfaDialect
+    skip_rows: u64
+    num_cols: u64
+    pattern_score: f64
+    type_score: f64
+    combined: f64
+    error_count: u64
+    uniform_cols: bool = false
+}
+
+priv fn score_dialect_hypothesis(
+    mut cache: CsvDfaCache,
+    data: [u8],
+    dialect: CsvDfaDialect,
+    dec_sep: u8,
+    allow_preamble_skip: bool,
+    base_skip: u64,
+) -> DialectScore {
+    let dfa = cache.get_or_build(dialect)
+    let sample_end = std.num.min(data.len(), 65536)
+    let rows = dfa_scan_csv_slice(dfa, data, 0, sample_end, base_skip, 1, 200)
+    if rows.is_empty() {
+        return DialectScore {
+            dialect, skip_rows: base_skip, num_cols: 0,
+            pattern_score: 0.0, type_score: 0.0, combined: 0.0, error_count: 0,
+        }
+    }
+
+    // Find best skip_rows (0..min(10, rows.len()-1)) when preamble skipping is allowed
+    let best_skip: u64 = 0
+    let max_try_skip: u64 = if allow_preamble_skip && rows.len() > 2 {
+        std.num.min(10, rows.len() - 1)
+    } else {
+        0
+    }
+    let best_p: f64 = -1.0
+    let best_cols: u64 = 1
+    let best_errs: u64 = 0
+    let best_uniform = false
+
+    for sk in 0..=max_try_skip {
+        if sk > 0 {
+            let prev_r = rows[sk - 1]
+            let prev_empty = prev_r.cells.len() == 1 && prev_r.cells[0].bytes.is_empty() && !prev_r.cells[0].quoted
+            if !prev_empty && prev_r.cells.len() > 1 {
+                break
+            }
+        }
+        let pat_counts: Map<u64, u64> = Map.new()
+        let errs: u64 = 0
+        let total_r: u64 = 0
+        let mode_cols: u64 = 0
+        let mode_freq: u64 = 0
+        for ri in sk..rows.len() {
+            let r = rows[ri]
+            if r.cells.len() == 1 && r.cells[0].bytes.is_empty() && !r.cells[0].quoted {
+                continue
+            }
+            total_r += 1
+            if r.had_error { errs += 1 }
+            let nc = r.cells.len()
+            let prev = pat_counts.lookup(nc) ?? 0
+            let nv = prev + 1
+            pat_counts.insert(nc, nv)
+            if nv > mode_freq || (nv == mode_freq && nc > mode_cols) {
+                mode_freq = nv
+                mode_cols = nc
+            }
+        }
+        if total_r == 0 { continue }
+        // CleverCSV pattern score: P = (1/K) * sum_k (N_k / total_r) * max(alpha, (L_k - 1) / L_k)
+        // where L_k = 2 * nc - 1 (cells + delimiters); single-column files get alpha = 0.001
+        let k_distinct = pat_counts.len().to_f64()
+        let p_sum: f64 = 0.0
+        let pkeys = pat_counts.keys_view()
+        for pi in 0..pkeys.len() {
+            let nc = pkeys[pi]
+            let cnt = (pat_counts.lookup(nc) ?? 0).to_f64()
+            let lk = (if nc == 0 { 1 } else { 2 * nc - 1 }).to_f64()
+            let ratio = (lk - 1.0) / lk
+            let term = if ratio < 0.001 { 0.001 } else { ratio }
+            p_sum += (cnt / total_r.to_f64()) * term
+        }
+        let p_score = p_sum / k_distinct
+        // Penalize quote/syntax errors sharply so valid escape/quote wins cleanly
+        let err_pen = 1.0 / (1.0 + (errs.to_f64()) * 4.0)
+        // Slight penalty for skipping rows unnecessarily so skip=0 wins on ties
+        let skip_pen = 1.0 - (sk.to_f64()) * 0.005
+        let eff_p = p_score * err_pen * skip_pen
+        if eff_p > best_p {
+            best_p = eff_p
+            best_skip = sk
+            best_cols = mode_cols
+            best_errs = errs
+            best_uniform = pat_counts.len() == 1 && errs == 0
+        }
+    }
+
+    if best_p <= 0.0 {
+        return DialectScore {
+            dialect, skip_rows: base_skip, num_cols: 1,
+            pattern_score: 0.0, type_score: 0.0, combined: 0.0, error_count: best_errs,
+        }
+    }
+
+    // CleverCSV Type score T = (1/M) * sum_{cells} 1[mu(cell) in T], floored at 1e-10
+    let total_cells: u64 = 0
+    let typed_cells: u64 = 0
+    let strong_typed: u64 = 0
+    for ri in best_skip..rows.len() {
+        let r = rows[ri]
+        if r.cells.len() == 1 && r.cells[0].bytes.is_empty() && !r.cells[0].quoted { continue }
+        for c in r.cells {
+            total_cells += 1
+            let s = csv_cell_bytes_to_str(c.bytes.view_of())
+            if sn_cell_has_known_type(s, dec_sep) {
+                typed_cells += 1
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    let (is_i, _, _, _, _, _) = sn_classify_int(tr)
+                    let (is_f, _, _, _) = sn_classify_number(tr, dec_sep, 0u8)
+                    if is_i || is_f || sn_is_bool(tr) || sn_is_time_str(tr) {
+                        strong_typed += 1
+                    }
+                }
+            }
+        }
+    }
+    let raw_t = if total_cells == 0 {
+        1.0e-10
+    } else {
+        (typed_cells.to_f64() + 0.15 * strong_typed.to_f64()) / total_cells.to_f64()
+    }
+    let t_score = if raw_t < 1.0e-10 { 1.0e-10 } else { raw_t }
+    DialectScore {
+        dialect
+        skip_rows: base_skip + best_skip
+        num_cols: best_cols
+        pattern_score: best_p
+        type_score: t_score
+        combined: best_p * t_score
+        error_count: best_errs
+        uniform_cols: best_uniform
+    }
+}
+
+// ============================================================================
+// Header Normalization & Column Name Completion (DuckDB Parity)
+// ============================================================================
+
+/// Normalize a CSV column name per DuckDB `normalize_names=true`:
+/// lowercase ASCII, replace non-alphanumeric runs with `_`, trim trailing `_`, prefix `_` if leading digit.
+pub fn csv_sniff_normalize_name(raw: str) -> str {
+    let b: [u8] = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2)
+    let prev_us = false
+    for i in 0..b.len() {
+        let c = b[i]
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if out.is_empty() && lc >= '0' && lc <= '9' {
+                out.push_byte('_')
+            }
+            out.push_byte(lc)
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    // Trim trailing underscore unless the whole string is "_"
+    let sb: [u8] = s
+    let end = sb.len()
+    while end > 1 && sb[end - 1] == '_' { end -= 1 }
+    if end == 0 { return "_" }
+    let fin = std.bytes.Bytes.with_capacity(end)
+    fin.push_bytes(sb[0..end])
+    fin.to_str() ?? "_"
+}
+
+/// Generate DuckDB default column name (`column0`, `column1`, ... or zero-padded `column00`, `column01` when ncols >= 10).
+pub fn default_csv_col_name(idx: u64, total_cols: u64) -> str {
+    if total_cols >= 100 {
+        if idx < 10 { return "column00$idx" }
+        if idx < 100 { return "column0$idx" }
+        return "column$idx"
+    }
+    if total_cols >= 10 && idx < 10 {
+        return "column0$idx"
+    }
+    "column$idx"
+}
+
+/// Complete empty header names and deduplicate collisions (`a`, `a_1`, `a_2`) per DuckDB rules.
+pub fn finalize_csv_header_names(raw_names: [str], normalize: bool) -> Vec<str> {
+    let n = raw_names.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    let seen: Set<str> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let base_raw = raw_names[i].trim()
+        let base = if base_raw.is_empty() {
+            default_csv_col_name(i, n)
+        } else if normalize {
+            csv_sniff_normalize_name(base_raw)
+        } else {
+            raw_names[i].clone()
+        }
+        let lo = sn_ascii_lower(base)
+        if !seen.contains(lo) {
+            let _ = seen.insert(lo.clone())
+            counts.insert(lo, 1)
+            out.push(move base)
+        } else {
+            let cnt = counts.lookup(lo) ?? 1
+            let cand = "${base}_$cnt"
+            counts.insert(lo.clone(), cnt + 1)
+            let clo = sn_ascii_lower(cand)
+            while seen.contains(clo) {
+                cand = "${cand}_1"
+                clo = sn_ascii_lower(cand)
+            }
+            let _ = seen.insert(clo)
+            out.push(move cand)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Per-Column Candidate Type Lattice & Temporal Disambiguation
+// ============================================================================
+
+priv struct ColTypeState {
+    candidates: Vec<str>
+    all_null: bool = true
+    date_mask: u8 = 0x7Fu8 // bits 0..6 for the 7 date formats
+    ts_date_mask: u8 = 0x7Fu8
+    saw_tz: bool = false
+    max_int_digits: u64 = 0
+    max_frac_digits: u64 = 0
+    decimal_ok: bool = true
+}
+
+priv fn sn_default_candidates(user_cands: [str]) -> Vec<str> {
+    if !user_cands.is_empty() {
+        let out: Vec<str> = Vec.with_capacity(user_cands.len() + 1)
+        let has_vc = false
+        for c in user_cands {
+            let u = sn_ascii_upper(c.trim())
+            if u == "VARCHAR" { has_vc = true }
+            out.push(move u)
+        }
+        if !has_vc { out.push("VARCHAR") }
+        return out
+    }
+    ["SQLNULL", "BOOLEAN", "BIGINT", "DOUBLE", "TIME", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR"]
+}
+
+priv fn sn_cell_is_null(raw: str, quoted: bool, opts: CsvOptions) -> bool {
+    if quoted && !opts.allow_quoted_nulls { return false }
+    if opts.nullstr_specified {
+        for ns in opts.nullstr {
+            if raw == ns { return true }
+        }
+        return false
+    }
+    raw.is_empty()
+}
+
+priv fn sn_update_col_state(mut st: ColTypeState, raw: str, quoted: bool, opts: CsvOptions) {
+    if sn_cell_is_null(raw, quoted, opts) { return }
+    st.all_null = false
+    let t = raw.trim()
+    let (is_int, f8, f16, f32, f64, f128) = sn_classify_int(t)
+    let (is_num, is_dec, int_d, frac_d) = sn_classify_number(t, opts.decimal_separator, opts.thousands)
+    let is_bool = sn_is_bool(t)
+    let is_time = sn_is_time_str(t)
+    let (is_ts, has_tz, ts_dfid) = sn_classify_timestamp(t)
+
+    if is_dec {
+        if int_d > st.max_int_digits { st.max_int_digits = int_d }
+        if frac_d > st.max_frac_digits { st.max_frac_digits = frac_d }
+    } else {
+        st.decimal_ok = false
+    }
+
+    // Intersect valid date format bitmask
+    let dmask: u8 = 0u8
+    for fid in 0..7 {
+        if sn_matches_date_fmt(t, fid.to_u8()) { dmask |= 1u8 << fid.to_u8() }
+    }
+    st.date_mask &= dmask
+    if is_ts {
+        st.ts_date_mask &= 1u8 << ts_dfid
+        if has_tz { st.saw_tz = true }
+    } else {
+        st.ts_date_mask = 0u8
+    }
+
+    let kept: Vec<str> = Vec.with_capacity(st.candidates.len())
+    for c in st.candidates {
+        let keep = match c {
+            "SQLNULL" => false
+            "BOOLEAN" | "BOOL" => is_bool
+            "TINYINT" | "INT1" => is_int && f8
+            "SMALLINT" | "INT2" => is_int && f16
+            "INTEGER" | "INT" | "INT4" => is_int && f32
+            "BIGINT" | "INT8" => is_int && f64
+            "HUGEINT" | "INT128" => is_int && f128
+            "FLOAT" | "FLOAT4" | "REAL" => is_num
+            "DOUBLE" | "FLOAT8" => is_num
+            "TIME" => is_time
+            "DATE" => st.date_mask != 0u8
+            "TIMESTAMP" => is_ts && !st.saw_tz
+            "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => is_ts
+            "VARCHAR" => true
+            other => {
+                if other.starts_with("DECIMAL") || other.starts_with("NUMERIC") {
+                    st.decimal_ok && (st.max_int_digits + st.max_frac_digits) <= 38
+                } else {
+                    true
+                }
+            }
+        }
+        if keep { kept.push(c.clone()) }
+    }
+    if kept.is_empty() { kept.push("VARCHAR") }
+    st.candidates = move kept
+}
+
+priv fn sn_pick_col_sql_type(st: ColTypeState) -> str {
+    if st.all_null {
+        for c in st.candidates {
+            if c == "SQLNULL" { return "VARCHAR" }
+        }
+        return if !st.candidates.is_empty() { st.candidates[0].clone() } else { "VARCHAR" }
+    }
+    for c in st.candidates {
+        if c == "SQLNULL" { continue }
+        if c == "DECIMAL" || c == "NUMERIC" {
+            let p = std.num.max(st.max_int_digits + st.max_frac_digits, 1)
+            let eff_p: u64 = if p <= 18 { 18 } else { 38 }
+            return "DECIMAL($eff_p,${st.max_frac_digits})"
+        }
+        return c.clone()
+    }
+    "VARCHAR"
+}
+
+priv fn sn_first_date_fmt(mask: u8) -> Option<str> {
+    for fid in 0..7 {
+        if (mask & (1u8 << fid.to_u8())) != 0u8 {
+            return .Some(sn_date_fmt_str(fid.to_u8()))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Public Multi-Hypothesis Sniffer Entry Point
+// ============================================================================
+
+/// Run the full 5-phase CleverCSV + DuckDB multi-hypothesis CSV sniffer on raw (decompressed) bytes.
+pub fn sniff_csv_bytes(data: [u8], options: CsvOptions) -> CsvSniffResult {
+    let mut_cache = CsvDfaCache.new()
+    let (nl_str, nl_mask) = if !options.new_line.is_empty() {
+        let m = if options.new_line == "\\r\\n" || options.new_line == "\r\n" { CSV_NL_CRLF }
+            else if options.new_line == "\\r" || options.new_line == "\r" { CSV_NL_CR }
+            else { CSV_NL_LF }
+        (options.new_line.clone(), m)
+    } else {
+        sniff_detect_newline(data)
+    }
+
+    // 1. Enumerate candidate dialect hypotheses
+    let cand_delims: Vec<u8> = if options.delim_specified {
+        [options.delimiter]
+    } else {
+        [',', '|', ';', '\t']
+    }
+    let cand_quotes: Vec<(bool, u8)> = if options.quote_specified {
+        [(options.has_quote, options.quote)]
+    } else {
+        [(true, '"'), (true, '\''), (false, 0u8)]
+    }
+    let cand_comments: Vec<u8> = if options.comment_specified {
+        [options.comment]
+    } else {
+        let has_hash = !data.is_empty() && data[0] == '#'
+        if has_hash { [0u8, '#'] } else { [0u8] }
+    }
+
+    let allow_preamble = options.auto_detect && options.skip == 0 && options.columns.is_empty() && !options.null_padding
+    let best = DialectScore {
+        dialect: CsvDfaDialect { delim0: options.delimiter, nl_mask }
+        skip_rows: options.skip
+        num_cols: 1
+        pattern_score: -1.0
+        type_score: 0.0
+        combined: -1.0
+        error_count: 999999
+    }
+
+    for del in cand_delims {
+        for qpair in cand_quotes {
+            let (hq, qch) = qpair
+            let cand_escapes: Vec<(bool, u8)> = if options.escape_specified {
+                [(options.has_escape, options.escape)]
+            } else if hq {
+                [(true, qch), (true, '\\')]
+            } else {
+                [(false, 0u8)]
+            }
+            for epair in cand_escapes {
+                let (he, ech) = epair
+                for cch in cand_comments {
+                    let dial = CsvDfaDialect {
+                        delim0: del
+                        delim_len: 1u8
+                        has_quote: hq
+                        quote: qch
+                        has_escape: he
+                        escape: ech
+                        comment: cch
+                        nl_mask
+                        strict_mode: options.strict_mode
+                        escape_anywhere: options.escape_mode == "anywhere"
+                    }
+                    let sc = score_dialect_hypothesis(mut mut_cache, data, dial, options.decimal_separator, allow_preamble, options.skip)
+                    let better = sc.combined > best.combined
+                        || (sc.combined == best.combined && sc.num_cols > best.num_cols)
+                    if better {
+                        best = sc
+                    }
+                }
+            }
+        }
+    }
+
+    // Handle multi-byte explicit delimiter
+    let winning_dialect = best.dialect
+    let delim_out: str = if !options.delim_str.is_empty() {
+        let db: [u8] = options.delim_str
+        winning_dialect.delim_len = std.num.min(db.len(), 4).to_u8()
+        if db.len() >= 1 { winning_dialect.delim0 = db[0] }
+        if db.len() >= 2 { winning_dialect.delim1 = db[1] }
+        if db.len() >= 3 { winning_dialect.delim2 = db[2] }
+        if db.len() >= 4 { winning_dialect.delim3 = db[3] }
+        options.delim_str.clone()
+    } else {
+        let b = std.bytes.Bytes.with_capacity(1)
+        b.push_byte(winning_dialect.delim0)
+        b.to_str() ?? ","
+    }
+
+    // 2. Stratified sample scan with winning cached DFA
+    let dfa = mut_cache.get_or_build(winning_dialect)
+    let sample_limit: u64 = if options.sample_size > 0 { options.sample_size.to_u64() } else { 20480 }
+    let slices = sniff_extract_sample_slices(data, 512 * 1024)
+    let sample_rows: Vec<CsvDfaRow> = []
+    for si in 0..slices.len() {
+        let (s0, s1) = slices[si]
+        let sk = if si == 0 { best.skip_rows } else { 0 }
+        let rem = if sample_limit > sample_rows.len() { sample_limit - sample_rows.len() } else { 0 }
+        if rem == 0 { break }
+        let part = dfa_scan_csv_slice(dfa, data, s0, s1, sk, 1, rem)
+        for r in move part {
+            if r.cells.len() == 1 && r.cells[0].bytes.is_empty() && !r.cells[0].quoted { continue }
+            sample_rows.push(move r)
+        }
+    }
+
+    let ncols: u64 = if !sample_rows.is_empty() {
+        sample_rows[0].cells.len()
+    } else {
+        std.num.max(best.num_cols, 1)
+    }
+
+    // 3. Type detection on rows 1..N (data rows) to test header hypothesis
+    let base_cands = sn_default_candidates(options.auto_type_candidates.view_of())
+    let data_states: Vec<ColTypeState> = Vec.with_capacity(ncols)
+    for _ in 0..ncols {
+        data_states.push(ColTypeState { candidates: base_cands.clone() })
+    }
+    let data_start_row: u64 = if sample_rows.len() > 1 { 1 } else { 0 }
+    for ri in data_start_row..sample_rows.len() {
+        let r = sample_rows[ri]
+        let lim = std.num.min(ncols, r.cells.len())
+        for ci in 0..lim {
+            let s = csv_cell_bytes_to_str(r.cells[ci].bytes.view_of())
+            let st = data_states[ci].clone()
+            sn_update_col_state(mut st, s, r.cells[ci].quoted, options)
+            data_states[ci] = move st
+        }
+    }
+
+    // 4. Header detection: does row 0 look like a header?
+    let detected_header = if options.header_specified {
+        options.has_header
+    } else if sample_rows.is_empty() {
+        false
+    } else if sample_rows.len() == 1 {
+        // Single-row file: header only if every cell is non-numeric/non-temporal string
+        let r0 = sample_rows[0]
+        let all_str = true
+        for ci in 0..std.num.min(ncols, r0.cells.len()) {
+            let s = csv_cell_bytes_to_str(r0.cells[ci].bytes.view_of()).trim()
+            if s.is_empty() { all_str = false; break }
+            let (is_i, _, _, _, _, _) = sn_classify_int(s)
+            let (is_n, _, _, _) = sn_classify_number(s, options.decimal_separator, options.thousands)
+            let (is_ts, _, _) = sn_classify_timestamp(s)
+            if is_i || is_n || sn_is_bool(s) || sn_is_time_str(s) || is_ts { all_str = false; break }
+            for fid in 0..7 { if sn_matches_date_fmt(s, fid.to_u8()) { all_str = false; break } }
+        }
+        all_str
+    } else {
+        // Multi-row file: test whether row 0 casts to inferred data types.
+        // If row 0 is all plain non-typed strings and >=1 data column is typed (int/double/bool/date/time/ts), it's a header!
+        let r0 = sample_rows[0]
+        let r0_all_plain_str = true
+        let any_typed_data_col = false
+        for ci in 0..std.num.min(ncols, r0.cells.len()) {
+            let s = csv_cell_bytes_to_str(r0.cells[ci].bytes.view_of()).trim()
+            let (is_i, _, _, _, _, _) = sn_classify_int(s)
+            let (is_n, _, _, _) = sn_classify_number(s, options.decimal_separator, options.thousands)
+            let (is_ts, _, _) = sn_classify_timestamp(s)
+            let is_d = for fid in 0..7 { if sn_matches_date_fmt(s, fid.to_u8()) { break true } } else { false }
+            if is_i || is_n || sn_is_bool(s) || sn_is_time_str(s) || is_ts || is_d {
+                r0_all_plain_str = false
+            }
+            let dty = sn_pick_col_sql_type(data_states[ci])
+            if dty != "VARCHAR" && !data_states[ci].all_null {
+                any_typed_data_col = true
+            }
+        }
+        if r0_all_plain_str && any_typed_data_col {
+            true
+        } else if r0_all_plain_str {
+            // All-VARCHAR table: header if row 0 has unique non-empty names
+            let u: Set<str> = Set.new()
+            for ci in 0..std.num.min(ncols, r0.cells.len()) {
+                let s = csv_cell_bytes_to_str(r0.cells[ci].bytes.view_of()).trim()
+                if s.is_empty() || !u.insert(sn_ascii_lower(s)) { break false }
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    // If no header, include row 0 in type refinement!
+    if !detected_header && !sample_rows.is_empty() && data_start_row == 1 {
+        let r0 = sample_rows[0]
+        let lim = std.num.min(ncols, r0.cells.len())
+        for ci in 0..lim {
+            let s = csv_cell_bytes_to_str(r0.cells[ci].bytes.view_of())
+            let st = data_states[ci].clone()
+            sn_update_col_state(mut st, s, r0.cells[ci].quoted, options)
+            data_states[ci] = move st
+        }
+    }
+
+    // 5. Finalize column names, SQL types, and temporal format strings
+    let raw_names: Vec<str> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        if detected_header && !sample_rows.is_empty() && ci < sample_rows[0].cells.len() {
+            raw_names.push(csv_cell_bytes_to_str(sample_rows[0].cells[ci].bytes.view_of()))
+        } else {
+            raw_names.push("")
+        }
+    }
+    let col_names = finalize_csv_header_names(raw_names.view_of(), options.normalize_names)
+    let col_types: Vec<str> = Vec.with_capacity(ncols)
+    let det_df: Option<str> = .None
+    let det_tf: Option<str> = .None
+    for ci in 0..ncols {
+        let ty_s = if options.all_varchar { "VARCHAR" } else { sn_pick_col_sql_type(data_states[ci]) }
+        if ty_s == "DATE" && det_df.is_none() {
+            det_df = sn_first_date_fmt(data_states[ci].date_mask)
+        }
+        if (ty_s == "TIMESTAMP" || ty_s == "TIMESTAMPTZ") && det_tf.is_none() {
+            if sn_first_date_fmt(data_states[ci].ts_date_mask) is .Some(df) {
+                det_tf = .Some("$df %H:%M:%S")
+            }
+        }
+        col_types.push(move ty_s)
+    }
+
+    let q_str: str = if winning_dialect.has_quote {
+        let qb = std.bytes.Bytes.with_capacity(1); qb.push_byte(winning_dialect.quote); qb.to_str() ?? ""
+    } else { "" }
+    let e_str: str = if winning_dialect.has_escape {
+        let eb = std.bytes.Bytes.with_capacity(1); eb.push_byte(winning_dialect.escape); eb.to_str() ?? ""
+    } else { "" }
+    let c_str: str = if winning_dialect.comment != 0u8 {
+        let cb = std.bytes.Bytes.with_capacity(1); cb.push_byte(winning_dialect.comment); cb.to_str() ?? ""
+    } else { "" }
+
+    CsvSniffResult {
+        delimiter: move delim_out
+        quote: move q_str
+        escape: move e_str
+        comment: move c_str
+        new_line: move nl_str
+        skip_rows: best.skip_rows
+        has_header: detected_header
+        num_columns: ncols
+        column_names: move col_names
+        column_sql_types: move col_types
+        date_format: move det_df
+        timestamp_format: move det_tf
+        pattern_score: best.pattern_score
+        type_score: best.type_score
+        combined_score: best.combined
+        uniform_cols: best.uniform_cols
+    }
+}

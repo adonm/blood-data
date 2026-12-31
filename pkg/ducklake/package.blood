@@ -5,6 +5,7 @@ Package {
     name: "ducklake"
     version: "0.1.0"
     caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio, .Scheduler]
     deps: [
         Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
         Dep { name: "columnar" }

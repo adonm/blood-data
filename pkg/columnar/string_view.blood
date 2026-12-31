@@ -1,0 +1,842 @@
+namespace columnar
+
+/// Maximum byte length stored completely inline inside a 16-byte German `StringView`.
+pub const STRING_VIEW_INLINE_MAX: u32 = 12u32
+
+/// Default slab size for `StringArena` out-of-line string payloads (256 KiB, L2-friendly).
+pub const STRING_ARENA_SLAB_BYTES: u64 = 262_144u64
+
+/// 16-byte German-style string header (Umbra / DuckDB / Velox / Arrow `StringView`):
+/// - `len <= 12`: bytes 0..4 in `prefix`, bytes 4..8 in `buf_idx`, bytes 8..12 in `off` (zero pointer deref).
+/// - `len > 12`: bytes 0..4 in `prefix` (fast prefix reject), payload at `arena.pages[buf_idx][off..off + len]`.
+@derive(Copy, Eq, Show)
+pub struct StringView {
+    pub len: u32
+    pub prefix: u32
+    pub buf_idx: u32
+    pub off: u32
+}
+
+/// Pack up to 4 bytes starting at `pos` into a little-endian `u32` (zero-padded).
+@inline(always)
+@overflow(wrap)
+pub fn sv_pack4(b: [u8], pos: u64) -> u32 {
+    let n = b.len()
+    let b0: u32 = if pos < n { b[pos].to_u32() } else { 0u32 }
+    let b1: u32 = if pos + 1u64 < n { b[pos + 1u64].to_u32() } else { 0u32 }
+    let b2: u32 = if pos + 2u64 < n { b[pos + 2u64].to_u32() } else { 0u32 }
+    let b3: u32 = if pos + 3u64 < n { b[pos + 3u64].to_u32() } else { 0u32 }
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Pack up to 4 bytes in big-endian order so `u32` `<`/`>` directly gives lexicographical order!
+@inline(always)
+pub fn sv_pack4_be(b: [u8], pos: u64) -> u32 {
+    let n = b.len()
+    let b0: u32 = if pos < n { b[pos].to_u32() } else { 0u32 }
+    let b1: u32 = if pos + 1u64 < n { b[pos + 1u64].to_u32() } else { 0u32 }
+    let b2: u32 = if pos + 2u64 < n { b[pos + 2u64].to_u32() } else { 0u32 }
+    let b3: u32 = if pos + 3u64 < n { b[pos + 3u64].to_u32() } else { 0u32 }
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Swap byte order of a little-endian packed 4-byte prefix to big-endian for unsigned comparison.
+@inline(always)
+pub fn sv_le_to_be32(x: u32) -> u32 {
+    ((x & 0x000000FFu32) << 24u32)
+        | ((x & 0x0000FF00u32) << 8u32)
+        | ((x & 0x00FF0000u32) >> 8u32)
+        | ((x & 0xFF000000u32) >> 24u32)
+}
+
+pub fn StringView.empty() -> StringView {
+    StringView { len: 0u32, prefix: 0u32, buf_idx: 0u32, off: 0u32 }
+}
+
+@inline(always)
+pub fn StringView.is_inline(v: StringView) -> bool {
+    v.len <= STRING_VIEW_INLINE_MAX
+}
+
+@inline(always)
+pub fn StringView.is_empty(v: StringView) -> bool {
+    v.len == 0u32
+}
+
+@inline(always)
+pub fn StringView.byte_len(v: StringView) -> u64 {
+    v.len.to_u64()
+}
+
+/// Read byte `i` (`0 <= i < 12`) from an inline `StringView`.
+@inline(always)
+pub fn StringView.inline_byte_at(v: StringView, i: u64) -> u8 {
+    let w = if i < 4u64 { v.prefix } else if i < 8u64 { v.buf_idx } else { v.off }
+    ((w >> ((i & 3u64) * 8u64).to_u32()) & 0xFFu32).to_u8()
+}
+
+/// Fast 4-byte prefix check without touching out-of-line arena buffers.
+@inline(always)
+pub fn StringView.prefix_eq(v: StringView, packed_le: u32, plen: u32) -> bool {
+    if v.len < plen { return false }
+    if plen == 0u32 { return true }
+    if plen >= 4u32 {
+        v.prefix == packed_le
+    } else {
+        let mask = (1u32 << (plen * 8u32)) - 1u32
+        (v.prefix & mask) == (packed_le & mask)
+    }
+}
+
+/// Build an inline `StringView` directly from `b` (`b.len() <= 12`).
+@inline(always)
+pub fn StringView.from_inline_bytes(b: [u8]) -> StringView {
+    StringView {
+        len: b.len().to_u32()
+        prefix: sv_pack4(b, 0u64)
+        buf_idx: sv_pack4(b, 4u64)
+        off: sv_pack4(b, 8u64)
+    }
+}
+
+/// Chunked slab arena storing out-of-line payloads for `StringView` (`len > 12`).
+/// Each slab is a contiguous `Vec<u8>`, amortizing heap allocations to O(1) per chunk.
+@derive(Eq, Show)
+pub struct StringArena {
+    pub pages: Vec<Vec<u8>> = []
+    pub total_bytes: u64 = 0u64
+}
+
+pub fn StringArena.new() -> StringArena {
+    StringArena { pages: [], total_bytes: 0u64 }
+}
+
+pub fn StringArena.with_capacity(cap: u64) -> StringArena {
+    if cap == 0u64 { return StringArena.new() }
+    let pages: Vec<Vec<u8>> = [Vec.with_capacity(cap)]
+    StringArena { pages: move pages, total_bytes: 0u64 }
+}
+
+pub fn StringArena.clear(mut a: StringArena) {
+    a.pages.clear()
+    a.total_bytes = 0u64
+}
+
+/// Reserve a mutable slice of `n` bytes inside `a` and return `(buf_idx, off)`.
+priv fn StringArena.alloc_slab_range(mut a: StringArena, n: u64) -> (u32, u32) {
+    let need_new = if a.pages.is_empty() {
+        true
+    } else {
+        let last_len = a.pages[a.pages.len() - 1u64].len()
+        last_len + n > STRING_ARENA_SLAB_BYTES && last_len > 0u64
+    }
+    if need_new {
+        let cap = std.num.max(STRING_ARENA_SLAB_BYTES, n)
+        a.pages.push(Vec.with_capacity(cap))
+    }
+    let pg = a.pages.len() - 1u64
+    let off = a.pages[pg].len()
+    a.total_bytes += n
+    (pg.to_u32(), off.to_u32())
+}
+
+/// Append raw UTF-8 bytes into `a`; strings `<= 12` bytes stay 100% inline (zero arena traffic).
+pub fn StringArena.push_bytes(mut a: StringArena, b: [u8]) -> StringView {
+    let n = b.len()
+    let p = sv_pack4(b, 0u64)
+    if n <= 12u64 {
+        return StringView {
+            len: n.to_u32()
+            prefix: p
+            buf_idx: sv_pack4(b, 4u64)
+            off: sv_pack4(b, 8u64)
+        }
+    }
+    let (pg, off) = a.alloc_slab_range(n)
+    let pg_idx = pg.to_u64()
+    a.pages[pg_idx].reserve(n)
+    for i in 0..n {
+        a.pages[pg_idx].push(b[i])
+    }
+    StringView { len: n.to_u32(), prefix: p, buf_idx: pg, off }
+}
+
+/// Append a Blood `str` into `a`, returning its 16-byte `StringView`.
+@inline(always)
+pub fn StringArena.push(mut a: StringArena, s: str) -> StringView {
+    let b: [u8] = s
+    a.push_bytes(b)
+}
+
+/// Read byte `i` of `v` (handles both inline and out-of-line views).
+@inline(always)
+pub fn StringArena.byte_at(a: StringArena, v: StringView, i: u64) -> u8 {
+    if v.is_inline() {
+        return v.inline_byte_at(i)
+    }
+    a.pages[v.buf_idx.to_u64()][v.off.to_u64() + i]
+}
+
+/// Borrow an out-of-line view's payload directly as a zero-copy `[u8]` slice.
+/// Callers must check `!v.is_inline()` first.
+@inline(always)
+pub fn StringArena.out_of_line_bytes(a: view StringArena, v: StringView) -> [u8] from { a } {
+    let page = a.pages[v.buf_idx.to_u64()].view_of()
+    let s = v.off.to_u64()
+    page[s..(s + v.len.to_u64())]
+}
+
+/// Materialize a `StringView` as an owned Blood `str` (use at display/protocol boundaries).
+pub fn StringArena.to_str(a: StringArena, v: StringView) -> str {
+    let n = v.len.to_u64()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if v.is_inline() {
+        for i in 0..n { out.push_byte(v.inline_byte_at(i)) }
+    } else {
+        let page = a.pages[v.buf_idx.to_u64()].view_of()
+        let start = v.off.to_u64()
+        out.push_bytes(page[start..(start + n)])
+    }
+    out.to_str() ?? ""
+}
+
+/// Fast German-string equality against a byte slice with pre-packed 4-byte LE prefix.
+@inline(always)
+pub fn StringArena.eq_bytes(a: StringArena, v: StringView, rhs: [u8], rhs_prefix: u32) -> bool {
+    let n = rhs.len()
+    if v.len.to_u64() != n || v.prefix != rhs_prefix { return false }
+    if n <= 4u64 { return true }
+    if v.is_inline() {
+        return v.buf_idx == sv_pack4(rhs, 4u64) && v.off == sv_pack4(rhs, 8u64)
+    }
+    let page = a.pages[v.buf_idx.to_u64()].view_of()
+    let start = v.off.to_u64()
+    for i in 4..n {
+        if page[start + i] != rhs[i] { return false }
+    }
+    true
+}
+
+/// Fast German-string equality between two `StringView`s (possibly from different arenas).
+@inline(always)
+pub fn StringArena.eq_views(a: StringArena, va: StringView, b: StringArena, vb: StringView) -> bool {
+    if va.len != vb.len || va.prefix != vb.prefix { return false }
+    let n = va.len.to_u64()
+    if n <= 4u64 { return true }
+    if va.is_inline() {
+        return va.buf_idx == vb.buf_idx && va.off == vb.off
+    }
+    let pa = a.pages[va.buf_idx.to_u64()].view_of()
+    let pb = b.pages[vb.buf_idx.to_u64()].view_of()
+    let sa = va.off.to_u64()
+    let sb = vb.off.to_u64()
+    for i in 4..n {
+        if pa[sa + i] != pb[sb + i] { return false }
+    }
+    true
+}
+
+/// Fast German-string lexicographical comparison against a byte slice with pre-packed 4-byte LE prefix.
+pub fn StringArena.cmp_bytes(a: StringArena, v: StringView, rhs: [u8], rhs_prefix: u32) -> Ordering {
+    let va_be = sv_le_to_be32(v.prefix)
+    let rb_be = sv_le_to_be32(rhs_prefix)
+    let ln = v.len.to_u64()
+    let rn = rhs.len()
+    let min_n = std.num.min(ln, rn)
+    if min_n >= 4u64 && va_be != rb_be {
+        return if va_be < rb_be { .Less } else { .Greater }
+    }
+    if v.is_inline() {
+        for i in 0..min_n {
+            let ca = v.inline_byte_at(i)
+            let cb = rhs[i]
+            if ca != cb { return if ca < cb { .Less } else { .Greater } }
+        }
+    } else {
+        let page = a.pages[v.buf_idx.to_u64()].view_of()
+        let start = v.off.to_u64()
+        let begin: u64 = if min_n >= 4u64 { 4u64 } else { 0u64 }
+        for i in begin..min_n {
+            let ca = page[start + i]
+            let cb = rhs[i]
+            if ca != cb { return if ca < cb { .Less } else { .Greater } }
+        }
+    }
+    ln.cmp(rn)
+}
+
+/// Fast German-string lexicographical comparison between two `StringView`s.
+pub fn StringArena.cmp_views(a: StringArena, va: StringView, b: StringArena, vb: StringView) -> Ordering {
+    let ln = va.len.to_u64()
+    let rn = vb.len.to_u64()
+    let min_n = std.num.min(ln, rn)
+    if min_n >= 4u64 && va.prefix != vb.prefix {
+        let la = sv_le_to_be32(va.prefix)
+        let rb = sv_le_to_be32(vb.prefix)
+        return if la < rb { .Less } else { .Greater }
+    }
+    if va.is_inline() && vb.is_inline() {
+        let begin: u64 = if min_n >= 4u64 { 4u64 } else { 0u64 }
+        for i in begin..min_n {
+            let ca = va.inline_byte_at(i)
+            let cb = vb.inline_byte_at(i)
+            if ca != cb { return if ca < cb { .Less } else { .Greater } }
+        }
+        return ln.cmp(rn)
+    }
+    let begin: u64 = if min_n >= 4u64 { 4u64 } else { 0u64 }
+    for i in begin..min_n {
+        let ca = a.byte_at(va, i)
+        let cb = b.byte_at(vb, i)
+        if ca != cb { return if ca < cb { .Less } else { .Greater } }
+    }
+    ln.cmp(rn)
+}
+
+/// Prefix-rejecting `starts_with` directly over a `StringView`.
+@inline(always)
+pub fn StringArena.starts_with(a: StringArena, v: StringView, pat: [u8], pat_prefix: u32) -> bool {
+    let pn = pat.len()
+    if !v.prefix_eq(pat_prefix, pn.to_u32()) { return false }
+    if pn <= 4u64 { return true }
+    if v.is_inline() {
+        for i in 4..pn {
+            if v.inline_byte_at(i) != pat[i] { return false }
+        }
+        return true
+    }
+    let page = a.pages[v.buf_idx.to_u64()].view_of()
+    let start = v.off.to_u64()
+    for i in 4..pn {
+        if page[start + i] != pat[i] { return false }
+    }
+    true
+}
+
+/// Suffix check directly over a `StringView` with zero heap allocation.
+@inline(always)
+pub fn StringArena.ends_with(a: StringArena, v: StringView, pat: [u8]) -> bool {
+    let pn = pat.len()
+    let vn = v.len.to_u64()
+    if vn < pn { return false }
+    if pn == 0u64 { return true }
+    let base = vn - pn
+    if v.is_inline() {
+        for i in 0..pn {
+            if v.inline_byte_at(base + i) != pat[i] { return false }
+        }
+        return true
+    }
+    let page = a.pages[v.buf_idx.to_u64()].view_of()
+    let start = v.off.to_u64() + base
+    for i in 0..pn {
+        if page[start + i] != pat[i] { return false }
+    }
+    true
+}
+
+/// Substring search directly over a `StringView` with zero heap allocation.
+pub fn StringArena.contains(a: StringArena, v: StringView, pat: [u8]) -> bool {
+    let pn = pat.len()
+    let vn = v.len.to_u64()
+    if pn == 0u64 { return true }
+    if vn < pn { return false }
+    let first = pat[0]
+    let last_pos = vn - pn
+    if v.is_inline() {
+        for i in 0..=last_pos {
+            if v.inline_byte_at(i) == first {
+                let ok = for j in 1..pn {
+                    if v.inline_byte_at(i + j) != pat[j] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok { return true }
+            }
+        }
+        return false
+    }
+    let page = a.pages[v.buf_idx.to_u64()].view_of()
+    let start = v.off.to_u64()
+    for i in 0..=last_pos {
+        if page[start + i] == first {
+            let ok = for j in 1..pn {
+                if page[start + i + j] != pat[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+/// Fast FNV-1a 64-bit hash of a `StringView` matching `hash_bytes_fnv`.
+@overflow(wrap)
+pub fn StringArena.hash_view(a: StringArena, v: StringView) -> u64 {
+    let n = v.len.to_u64()
+    if !v.is_inline() {
+        let page = a.pages[v.buf_idx.to_u64()].view_of()
+        let start = v.off.to_u64()
+        return hash_bytes_fnv(page[start..(start + n)])
+    }
+    let h: u64 = 14695981039346656037u64
+    for i in 0..n {
+        h = (h ^ v.inline_byte_at(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Count UTF-8 characters of a `StringView` with an ASCII fast path (zero allocation).
+@inline(always)
+pub fn StringArena.utf8_char_len(a: StringArena, v: StringView) -> i64 {
+    let n = v.len.to_u64()
+    if n == 0u64 { return 0i64 }
+    if v.is_inline() {
+        // Quick ASCII check across all 3 inline words: if no high bit set, char_len == byte_len!
+        if ((v.prefix | v.buf_idx | v.off) & 0x80808080u32) == 0u32 {
+            return n.to_i64()
+        }
+        let cnt: i64 = 0i64
+        for i in 0..n {
+            if (v.inline_byte_at(i) & 0xC0u8) != 0x80u8 { cnt += 1i64 }
+        }
+        return cnt
+    }
+    let page = a.pages[v.buf_idx.to_u64()].view_of()
+    let start = v.off.to_u64()
+    let end = start + n
+    let any_non_ascii = for i in start..end {
+        if page[i] >= 128u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_non_ascii { return n.to_i64() }
+    let cnt: i64 = 0i64
+    for i in start..end {
+        if (page[i] & 0xC0u8) != 0x80u8 { cnt += 1i64 }
+    }
+    cnt
+}
+
+@inline(always)
+priv fn sv_ascii_case_word(w: u32, to_upper: bool) -> u32 {
+    let b0 = (w & 0xFFu32).to_u8()
+    let b1 = ((w >> 8u32) & 0xFFu32).to_u8()
+    let b2 = ((w >> 16u32) & 0xFFu32).to_u8()
+    let b3 = ((w >> 24u32) & 0xFFu32).to_u8()
+    let c0 = if to_upper { if b0 >= 'a' && b0 <= 'z' { b0 - 32u8 } else { b0 } } else { if b0 >= 'A' && b0 <= 'Z' { b0 + 32u8 } else { b0 } }
+    let c1 = if to_upper { if b1 >= 'a' && b1 <= 'z' { b1 - 32u8 } else { b1 } } else { if b1 >= 'A' && b1 <= 'Z' { b1 + 32u8 } else { b1 } }
+    let c2 = if to_upper { if b2 >= 'a' && b2 <= 'z' { b2 - 32u8 } else { b2 } } else { if b2 >= 'A' && b2 <= 'Z' { b2 + 32u8 } else { b2 } }
+    let c3 = if to_upper { if b3 >= 'a' && b3 <= 'z' { b3 - 32u8 } else { b3 } } else { if b3 >= 'A' && b3 <= 'Z' { b3 + 32u8 } else { b3 } }
+    c0.to_u32() | (c1.to_u32() << 8u32) | (c2.to_u32() << 16u32) | (c3.to_u32() << 24u32)
+}
+
+/// Convert a single `StringView` to ASCII lower/upper directly into `dst_arena`.
+/// Returns `.None` if any non-ASCII byte (`>= 128`) is encountered so callers can run full Unicode mapping.
+pub fn StringArena.push_ascii_case(
+    mut dst_arena: StringArena,
+    src_arena: StringArena,
+    v: StringView,
+    to_upper: bool,
+) -> Option<StringView> {
+    if v.is_inline() {
+        if ((v.prefix | v.buf_idx | v.off) & 0x80808080u32) != 0u32 {
+            return .None
+        }
+        return .Some(StringView {
+            len: v.len
+            prefix: sv_ascii_case_word(v.prefix, to_upper)
+            buf_idx: sv_ascii_case_word(v.buf_idx, to_upper)
+            off: sv_ascii_case_word(v.off, to_upper)
+        })
+    }
+    let n = v.len.to_u64()
+    let src_page = src_arena.pages[v.buf_idx.to_u64()].view_of()
+    let start = v.off.to_u64()
+    for i in 0..n {
+        if src_page[start + i] >= 128u8 { return .None }
+    }
+    let (pg, off) = dst_arena.alloc_slab_range(n)
+    let pg_idx = pg.to_u64()
+    dst_arena.pages[pg_idx].reserve(n)
+    if to_upper {
+        for i in 0..n {
+            let c = src_page[start + i]
+            dst_arena.pages[pg_idx].push(if c >= 'a' && c <= 'z' { c - 32u8 } else { c })
+        }
+    } else {
+        for i in 0..n {
+            let c = src_page[start + i]
+            dst_arena.pages[pg_idx].push(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+        }
+    }
+    let written = dst_arena.pages[pg_idx].view_of()[off.to_u64()..(off.to_u64() + 4u64)]
+    .Some(StringView { len: v.len, prefix: sv_pack4(written, 0u64), buf_idx: pg, off })
+}
+
+/// Vectorized German-string column (`16 B/row` views + slab `StringArena` + `ValidityBitmap`).
+@derive(Eq, Show)
+pub struct StringViewCol {
+    pub views: Vec<StringView> = []
+    pub arena: StringArena = StringArena.new()
+    pub validity: ValidityBitmap = ValidityBitmap.all_valid_mask()
+}
+
+pub fn StringViewCol.new() -> StringViewCol {
+    StringViewCol {}
+}
+
+pub fn StringViewCol.with_capacity(cap: u64) -> StringViewCol {
+    StringViewCol {
+        views: Vec.with_capacity(cap)
+        arena: StringArena.new()
+        validity: ValidityBitmap.all_valid_mask()
+    }
+}
+
+@inline(always)
+pub fn StringViewCol.len(col: StringViewCol) -> u64 {
+    col.views.len()
+}
+
+@inline(always)
+pub fn StringViewCol.is_empty(col: StringViewCol) -> bool {
+    col.views.is_empty()
+}
+
+pub fn StringViewCol.push_str(mut col: StringViewCol, s: str) {
+    let v = col.arena.push(s)
+    col.views.push(v)
+    if !col.validity.all_valid {
+        let n = col.views.len()
+        col.validity.ensure_allocated(n)
+        col.validity.set_valid(n - 1u64)
+    }
+}
+
+pub fn StringViewCol.push_bytes(mut col: StringViewCol, b: [u8]) {
+    let v = col.arena.push_bytes(b)
+    col.views.push(v)
+    if !col.validity.all_valid {
+        let n = col.views.len()
+        col.validity.ensure_allocated(n)
+        col.validity.set_valid(n - 1u64)
+    }
+}
+
+pub fn StringViewCol.push_null(mut col: StringViewCol) {
+    let row = col.views.len()
+    col.views.push(StringView.empty())
+    col.validity.set_invalid(row, row + 1u64)
+}
+
+/// Convert a flat `Vec<str>` slice + `ValidityMask` into a `StringViewCol` in one pass.
+/// Inline strings (`<= 12B`) perform zero arena allocations; longer strings share 256 KiB slabs.
+pub fn StringViewCol.from_strs(ss: [str], validity: ValidityMask) -> StringViewCol {
+    let n = ss.len()
+    let views: Vec<StringView> = Vec.filled(n, StringView.empty())
+    let dst = views.slice_mut(0u64, n)
+    let arena = StringArena.new()
+    if validity.all_valid {
+        for i in 0..n {
+            dst[i] = arena.push(ss[i])
+        }
+        return StringViewCol { views: move views, arena: move arena, validity: ValidityBitmap.all_valid_mask() }
+    }
+    for i in 0..n {
+        if validity.is_valid(i) {
+            dst[i] = arena.push(ss[i])
+        }
+    }
+    StringViewCol {
+        views: move views
+        arena: move arena
+        validity: ValidityBitmap.from_validity_mask(validity)
+    }
+}
+
+/// Materialize all rows of `col` into owned `Vec<str>` (for output/compatibility boundaries).
+pub fn StringViewCol.to_strs(col: StringViewCol) -> Vec<str> {
+    let n = col.views.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    let vs = col.views.view_of()
+    if col.validity.all_valid {
+        for i in 0..n {
+            out.push(col.arena.to_str(vs[i]))
+        }
+        return out
+    }
+    for i in 0..n {
+        if col.validity.is_valid(i) {
+            out.push(col.arena.to_str(vs[i]))
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+/// Materialize row `row` as a Blood `str`.
+pub fn StringViewCol.get_str(col: StringViewCol, row: u64) -> str {
+    if row >= col.views.len() || !col.validity.is_valid(row) { return "" }
+    col.arena.to_str(col.views[row])
+}
+
+/// Filter/compact by selection vector: copies ONLY 16-byte `StringView` headers (zero per-row string allocs).
+pub fn StringViewCol.take_sel(col: StringViewCol, sel: [u32]) -> StringViewCol {
+    let n = sel.len()
+    let views: Vec<StringView> = Vec.filled(n, StringView.empty())
+    let dst = views.slice_mut(0u64, n)
+    let src = col.views.view_of()
+    let need_arena = false
+    for i in 0..n {
+        let v = src[sel[i].to_u64()]
+        dst[i] = v
+        if !v.is_inline() { need_arena = true }
+    }
+    let arena = if need_arena { col.arena.clone() } else { StringArena.new() }
+    StringViewCol {
+        views: move views
+        arena: move arena
+        validity: col.validity.take_sel(sel)
+    }
+}
+
+/// Slice rows `[start, start + count)` copying ONLY 16-byte headers.
+pub fn StringViewCol.slice_rows(col: StringViewCol, start: u64, count: u64) -> StringViewCol {
+    let total = col.views.len()
+    let end = std.num.min(start + count, total)
+    let actual = if end > start { end - start } else { 0u64 }
+    let views: Vec<StringView> = Vec.filled(actual, StringView.empty())
+    let dst = views.slice_mut(0u64, actual)
+    let src = col.views.view_of()
+    let need_arena = false
+    for i in 0..actual {
+        let v = src[start + i]
+        dst[i] = v
+        if !v.is_inline() { need_arena = true }
+    }
+    let arena = if need_arena { col.arena.clone() } else { StringArena.new() }
+    StringViewCol {
+        views: move views
+        arena: move arena
+        validity: col.validity.slice_rows(start, actual)
+    }
+}
+
+/// Prefix-rejecting `col == needle` returning a 64-bit word bitmask (NULL rows cleared).
+@overflow(wrap)
+pub fn StringViewCol.eq_const_mask(col: StringViewCol, needle: str) -> Vec<u64> {
+    let n = col.views.len()
+    let nw = bitmap_word_count(n)
+    let bits: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = bits.slice_mut(0u64, nw)
+    let vs = col.views.view_of()
+    let nb: [u8] = needle
+    let np = sv_pack4(nb, 0u64)
+    if col.validity.all_valid {
+        for r in 0..n {
+            if col.arena.eq_bytes(vs[r], nb, np) {
+                let w = r >> 6u64
+                dst[w] = dst[w] | (1u64 << (r & 63u64))
+            }
+        }
+        return bits
+    }
+    for r in 0..n {
+        if col.validity.is_valid(r) && col.arena.eq_bytes(vs[r], nb, np) {
+            let w = r >> 6u64
+            dst[w] = dst[w] | (1u64 << (r & 63u64))
+        }
+    }
+    bits
+}
+
+/// Prefix-rejecting `starts_with(col, prefix)` returning a 64-bit word bitmask (NULL rows cleared).
+@overflow(wrap)
+pub fn StringViewCol.starts_with_mask(col: StringViewCol, prefix: str) -> Vec<u64> {
+    let n = col.views.len()
+    let nw = bitmap_word_count(n)
+    let bits: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = bits.slice_mut(0u64, nw)
+    let vs = col.views.view_of()
+    let pb: [u8] = prefix
+    let pp = sv_pack4(pb, 0u64)
+    if col.validity.all_valid {
+        for r in 0..n {
+            if col.arena.starts_with(vs[r], pb, pp) {
+                let w = r >> 6u64
+                dst[w] = dst[w] | (1u64 << (r & 63u64))
+            }
+        }
+        return bits
+    }
+    for r in 0..n {
+        if col.validity.is_valid(r) && col.arena.starts_with(vs[r], pb, pp) {
+            let w = r >> 6u64
+            dst[w] = dst[w] | (1u64 << (r & 63u64))
+        }
+    }
+    bits
+}
+
+/// Zero-alloc `ends_with(col, suffix)` returning a 64-bit word bitmask (NULL rows cleared).
+@overflow(wrap)
+pub fn StringViewCol.ends_with_mask(col: StringViewCol, suffix: str) -> Vec<u64> {
+    let n = col.views.len()
+    let nw = bitmap_word_count(n)
+    let bits: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = bits.slice_mut(0u64, nw)
+    let vs = col.views.view_of()
+    let sb: [u8] = suffix
+    if col.validity.all_valid {
+        for r in 0..n {
+            if col.arena.ends_with(vs[r], sb) {
+                let w = r >> 6u64
+                dst[w] = dst[w] | (1u64 << (r & 63u64))
+            }
+        }
+        return bits
+    }
+    for r in 0..n {
+        if col.validity.is_valid(r) && col.arena.ends_with(vs[r], sb) {
+            let w = r >> 6u64
+            dst[w] = dst[w] | (1u64 << (r & 63u64))
+        }
+    }
+    bits
+}
+
+/// Zero-alloc `contains(col, sub)` returning a 64-bit word bitmask (NULL rows cleared).
+@overflow(wrap)
+pub fn StringViewCol.contains_mask(col: StringViewCol, sub: str) -> Vec<u64> {
+    let n = col.views.len()
+    let nw = bitmap_word_count(n)
+    let bits: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = bits.slice_mut(0u64, nw)
+    let vs = col.views.view_of()
+    let sb: [u8] = sub
+    if col.validity.all_valid {
+        for r in 0..n {
+            if col.arena.contains(vs[r], sb) {
+                let w = r >> 6u64
+                dst[w] = dst[w] | (1u64 << (r & 63u64))
+            }
+        }
+        return bits
+    }
+    for r in 0..n {
+        if col.validity.is_valid(r) && col.arena.contains(vs[r], sb) {
+            let w = r >> 6u64
+            dst[w] = dst[w] | (1u64 << (r & 63u64))
+        }
+    }
+    bits
+}
+
+/// Prefix-accelerated `col <op> needle` returning a 64-bit word bitmask (NULL rows cleared).
+@overflow(wrap)
+pub fn StringViewCol.cmp_const_mask(col: StringViewCol, needle: str, op: CmpOp) -> Vec<u64> {
+    if op is .Eq { return col.eq_const_mask(needle) }
+    let n = col.views.len()
+    let nw = bitmap_word_count(n)
+    let bits: Vec<u64> = Vec.filled(nw, 0u64)
+    let dst = bits.slice_mut(0u64, nw)
+    let vs = col.views.view_of()
+    let nb: [u8] = needle
+    let np = sv_pack4(nb, 0u64)
+    let all_v = col.validity.all_valid
+    for r in 0..n {
+        if !all_v && !col.validity.is_valid(r) { continue }
+        let hit = match op {
+            .Eq => col.arena.eq_bytes(vs[r], nb, np)
+            .Ne => !col.arena.eq_bytes(vs[r], nb, np)
+            .Lt => col.arena.cmp_bytes(vs[r], nb, np) is .Less
+            .Le => !(col.arena.cmp_bytes(vs[r], nb, np) is .Greater)
+            .Gt => col.arena.cmp_bytes(vs[r], nb, np) is .Greater
+            .Ge => !(col.arena.cmp_bytes(vs[r], nb, np) is .Less)
+        }
+        if hit {
+            let w = r >> 6u64
+            dst[w] = dst[w] | (1u64 << (r & 63u64))
+        }
+    }
+    bits
+}
+
+/// Write UTF-8 character lengths (ASCII fast path) into pre-sized `out` with zero heap allocations.
+pub fn StringViewCol.char_len_into(col: StringViewCol, mut out: [i64]) {
+    let n = std.num.min(col.views.len(), out.len())
+    let vs = col.views.view_of()
+    if col.validity.all_valid {
+        for r in 0..n {
+            out[r] = col.arena.utf8_char_len(vs[r])
+        }
+        return
+    }
+    for r in 0..n {
+        if col.validity.is_valid(r) {
+            out[r] = col.arena.utf8_char_len(vs[r])
+        }
+    }
+}
+
+/// Vectorized ASCII `lower` / `upper` producing a `StringViewCol` with zero per-row heap allocations.
+/// Returns `.None` if any valid row contains non-ASCII bytes (`>= 128`).
+pub fn StringViewCol.ascii_case(col: StringViewCol, to_upper: bool) -> Option<StringViewCol> {
+    let n = col.views.len()
+    let out_views: Vec<StringView> = Vec.filled(n, StringView.empty())
+    let dst = out_views.slice_mut(0u64, n)
+    let out_arena = StringArena.new()
+    let vs = col.views.view_of()
+    let all_v = col.validity.all_valid
+    for r in 0..n {
+        if !all_v && !col.validity.is_valid(r) { continue }
+        let .Some(nv) = out_arena.push_ascii_case(col.arena, vs[r], to_upper) else {
+            return .None
+        }
+        dst[r] = nv
+    }
+    .Some(StringViewCol {
+        views: move out_views
+        arena: move out_arena
+        validity: col.validity.clone()
+    })
+}
+
+pub fn StringViewCol.ascii_lower(col: StringViewCol) -> Option<StringViewCol> {
+    col.ascii_case(false)
+}
+
+pub fn StringViewCol.ascii_upper(col: StringViewCol) -> Option<StringViewCol> {
+    col.ascii_case(true)
+}
+
+/// Vectorized FNV-1a hashing of a `StringViewCol` into `hashes[0..n]`.
+@overflow(wrap)
+pub fn StringViewCol.hash_into(col: StringViewCol, mut hashes: Vec<u64>, combine: bool) {
+    let n = col.views.len()
+    if !combine {
+        hashes.clear()
+        hashes.reserve(n)
+        for _i in 0..n { hashes.push(0u64) }
+    }
+    let vs = col.views.view_of()
+    let all_v = col.validity.all_valid
+    for i in 0..n {
+        let h = if all_v || col.validity.is_valid(i) {
+            col.arena.hash_view(vs[i])
+        } else {
+            0x517cc1b727220a95u64
+        }
+        hashes[i] = if combine { hashes[i] * 0x9e3779b97f4a7c15u64 ^ h } else { h }
+    }
+}
