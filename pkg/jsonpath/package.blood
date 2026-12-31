@@ -1,0 +1,7 @@
+/// `jsonpath`: pure-Blood JSONPath evaluation, filter/result paths, payload templates,
+/// intrinsic expressions, and deterministic RNG helpers. Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "jsonpath"
+    version: "0.1.0"
+    caps: []
+}

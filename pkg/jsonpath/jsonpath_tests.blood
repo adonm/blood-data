@@ -1,0 +1,350 @@
+namespace jsonpath
+
+priv fn json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn empty_ctx() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got = v.get(key) catch { std.NotFound { .. } => return .None }
+    .Some(move got)
+}
+
+priv fn at(v: std.json.Value, index: u64) -> Option<std.json.Value> {
+    let item = v.at(index) catch { std.NotFound { .. } => return .None }
+    .Some(move item)
+}
+
+priv fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn val_str(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn val_i64(v: std.json.Value) -> i64 {
+    v.as_i64() ?? -999999i64
+}
+
+priv fn ok_value(move r: Result<std.json.Value, str>) -> Option<std.json.Value> {
+    match r {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ok_option(move r: Result<Option<std.json.Value>, str>) -> Option<std.json.Value> {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn path_value(path: str, input: std.json.Value, context: std.json.Value) -> Option<std.json.Value> {
+    match eval(path, input, context) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_missing(path: str, input: std.json.Value, context: std.json.Value) -> bool {
+    match eval(path, input, context) {
+        .Ok(.None) => true,
+        _ => false,
+    }
+}
+
+priv fn is_path_err(path: str, input: std.json.Value, context: std.json.Value) -> bool {
+    match eval(path, input, context) {
+        .Err(_) => true,
+        _ => false,
+    }
+}
+
+priv fn intrinsic_value(expr: str, input: std.json.Value, ctx: std.json.Value, seed: u64) -> Option<std.json.Value> {
+    let rng = Rng.new(seed)
+    match eval_intrinsic(expr, input, ctx, mut rng) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn intrinsic_str(expr: str, input: std.json.Value, ctx: std.json.Value, seed: u64) -> Option<str> {
+    let v = intrinsic_value(expr, input, ctx, seed) ?? std.json.Value.Null
+    v.as_str()
+}
+
+priv fn intrinsic_enc(expr: str, input: std.json.Value, ctx: std.json.Value, seed: u64) -> str {
+    let rng = Rng.new(seed)
+    match eval_intrinsic(expr, input, ctx, mut rng) {
+        .Ok(v) => v.encode(),
+        .Err(_) => "ERR",
+    }
+}
+
+test "eval resolves fields bracket keys arrays negative indices and missing paths" {
+    let input = json(r#"{"user":{"name":"Ada","tags":["a","b","c"]},"weird.key":{"x":1},"items":[10,20]}"#)
+    let ctx = empty_ctx()
+
+    let .Some(root) = ok_option(eval(r"$", input, ctx)) else { assert false; return }
+    assert root.encode() == input.encode()
+
+    let .Some(name_v) = path_value(r"$.user.name", input, ctx) else { assert false; return }
+    assert val_str(name_v) == "Ada"
+    let .Some(second_v) = path_value(r"$.user.tags[1]", input, ctx) else { assert false; return }
+    assert val_str(second_v) == "b"
+    let .Some(last_v) = path_value(r"$.user.tags[-1]", input, ctx) else { assert false; return }
+    assert val_str(last_v) == "c"
+    let .Some(weird_v) = path_value(r"$['weird.key'].x", input, ctx) else { assert false; return }
+    assert val_i64(weird_v) == 1i64
+    let .Some(quoted_v) = path_value(r#"$["user"]["name"]"#, input, ctx) else { assert false; return }
+    assert val_str(quoted_v) == "Ada"
+    let .Some(first_item_v) = path_value(r"$.items[0]", input, ctx) else { assert false; return }
+    assert val_i64(first_item_v) == 10i64
+
+    assert is_missing(r"$.user.tags[3]", input, ctx)
+    assert is_missing(r"$.user.tags[-4]", input, ctx)
+    assert is_missing(r"$.user.missing", input, ctx)
+    assert is_missing(r"$.user.name.sub", input, ctx)
+    assert is_missing(r"$.items.name", input, ctx)
+    assert !is_missing(r"$.items", input, ctx)
+}
+
+test "eval resolves context paths and trims whitespace" {
+    let input = json(r#"{"a":7}"#)
+    let ctx = json(r#"{"Execution":{"Name":"run-1","Input":{"k":2}},"State":{"RetryCount":3}}"#)
+    let .Some(name_v) = path_value(r"$$.Execution.Name", input, ctx) else { assert false; return }
+    assert val_str(name_v) == "run-1"
+    let .Some(k_v) = path_value(r"$$.Execution.Input.k", input, ctx) else { assert false; return }
+    assert val_i64(k_v) == 2i64
+    let .Some(retry_v) = path_value(r"$$.State.RetryCount", input, ctx) else { assert false; return }
+    assert val_i64(retry_v) == 3i64
+    assert is_missing(r"$$.Missing", input, ctx)
+    assert is_missing(r"$$.Execution.Name", input, empty_ctx())
+    let .Some(a_v) = path_value(r"  $.a  ", input, ctx) else { assert false; return }
+    assert val_i64(a_v) == 7i64
+    let .Some(ctxname_v) = path_value(r"  $$.Execution.Name  ", input, ctx) else { assert false; return }
+    assert val_str(ctxname_v) == "run-1"
+}
+
+test "eval rejects malformed JSONPath syntax and eval_required reports missing paths" {
+    let input = json(r#"{"a":{"b":1}}"#)
+    let ctx = empty_ctx()
+
+    let bad_paths = ["user.name", r"$.", r"$..name", r"$.a[", r"$['abc]", r"$['a'x]", r"$.a[foo]", r"$x"]
+    for path in bad_paths {
+        assert is_path_err(path, input, ctx)
+        match eval(path, input, ctx) {
+            .Err(msg) => assert msg.contains("Invalid JSONPath"),
+            _ => assert false,
+        }
+    }
+
+    let .Err(missing_msg) = eval_required(r"$.a.missing", input, ctx) else { assert false; return }
+    assert missing_msg.contains("could not be found")
+    let ok_v = match eval_required(r"$.a.b", input, ctx) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_i64(ok_v) == 1i64
+    assert eval_required(r"$x", input, ctx) is .Err(_)
+}
+
+test "apply_filter_path handles absent null identity value and errors" {
+    let input = json(r#"{"a":{"b":3},"arr":[4,5]}"#)
+    let ctx = empty_ctx()
+
+    let .Some(same) = ok_value(apply_filter_path(.None, input, ctx)) else { assert false; return }
+    assert same.encode() == input.encode()
+    let .Some(empty) = ok_value(apply_filter_path(.Some(std.json.Value.Null), input, ctx)) else { assert false; return }
+    assert empty.encode() == "{}"
+    let .Some(identity) = ok_value(apply_filter_path(.Some(jstr(r"$")), input, ctx)) else { assert false; return }
+    assert identity.encode() == input.encode()
+    let .Some(nested) = ok_value(apply_filter_path(.Some(jstr(r"$.a.b")), input, ctx)) else { assert false; return }
+    assert val_i64(nested) == 3i64
+    let .Some(item) = ok_value(apply_filter_path(.Some(jstr(r"$.arr[1]")), input, ctx)) else { assert false; return }
+    assert val_i64(item) == 5i64
+
+    assert apply_filter_path(.Some(jstr(r"$.missing")), input, ctx) is .Err(_)
+    let .Err(bad_type) = apply_filter_path(.Some(json("true")), input, ctx) else { assert false; return }
+    assert bad_type.contains("string or null")
+}
+
+test "apply_result_path deep-merges objects arrays and preserves inputs" {
+    let input = json(r#"{"keep":1,"meta":{"old":true},"arr":[{"x":1},{"x":2}]}"#)
+    let result = json(r#"{"done":true}"#)
+
+    let .Some(absent) = ok_value(apply_result_path(.None, input, result)) else { assert false; return }
+    assert absent.encode() == result.encode()
+    let .Some(discard) = ok_value(apply_result_path(.Some(std.json.Value.Null), input, result)) else { assert false; return }
+    assert discard.encode() == input.encode()
+    let .Some(root) = ok_value(apply_result_path(.Some(jstr(r"$")), input, result)) else { assert false; return }
+    assert root.encode() == result.encode()
+
+    let .Some(merged) = ok_value(apply_result_path(.Some(jstr(r"$.meta.out")), input, result)) else { assert false; return }
+    let .Some(meta) = get(merged, "meta") else { assert false; return }
+    assert meta.encode() == r#"{"old":true,"out":{"done":true}}"#
+    let .Some(keep_v) = get(merged, "keep") else { assert false; return }
+    assert val_i64(keep_v) == 1i64
+    let .Some(orig_meta) = get(input, "meta") else { assert false; return }
+    assert orig_meta.encode() == r#"{"old":true}"#
+
+    let .Some(created) = ok_value(apply_result_path(.Some(jstr(r"$.fresh.deep.val")), input, json("9"))) else { assert false; return }
+    let .Some(fresh) = get(created, "fresh") else { assert false; return }
+    let .Some(deep) = get(fresh, "deep") else { assert false; return }
+    let .Some(deep_val) = get(deep, "val") else { assert false; return }
+    assert val_i64(deep_val) == 9i64
+
+    let .Some(array_updated) = ok_value(apply_result_path(.Some(jstr(r"$.arr[1].x")), input, json("99"))) else { assert false; return }
+    let .Some(arr) = get(array_updated, "arr") else { assert false; return }
+    let .Some(second) = at(arr, 1u64) else { assert false; return }
+    let .Some(second_x) = get(second, "x") else { assert false; return }
+    assert val_i64(second_x) == 99i64
+
+    assert apply_result_path(.Some(jstr(r"$.arr[5]")), input, result) is .Err(_)
+    assert apply_result_path(.Some(jstr(r"$.arr[-1]")), input, result) is .Err(_)
+    assert apply_result_path(.Some(jstr(r"$$.bad")), input, result) is .Err(_)
+    let .Err(bad_type) = apply_result_path(.Some(json("123")), input, result) else { assert false; return }
+    assert bad_type.contains("string or null")
+    assert apply_result_path(.Some(jstr(r"$.a[")), input, result) is .Err(_)
+}
+
+test "eval_payload_template evaluates nested templates and preserves literals" {
+    let input = json(r#"{"user":{"name":"Ada"},"a":2,"b":40}"#)
+    let ctx = json(r#"{"Execution":{"Name":"run-7"}}"#)
+    let tmpl = json(r#"{"greeting.$":"States.Format('Hello, {}!', $.user.name)","user.$":"$.user","literal":"keep","nested":{"sum.$":"States.MathAdd($.a, $.b)","list":["$.a",{"ctx.$":"$$.Execution.Name"}]}}"#)
+    let rng = Rng.new(1u64)
+    let out = match eval_payload_template(tmpl, input, ctx, mut rng) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let .Some(greeting) = get(out, "greeting") else { assert false; return }
+    assert val_str(greeting) == "Hello, Ada!"
+    let .Some(user) = get(out, "user") else { assert false; return }
+    let .Some(uname) = get(user, "name") else { assert false; return }
+    assert val_str(uname) == "Ada"
+    let .Some(literal) = get(out, "literal") else { assert false; return }
+    assert val_str(literal) == "keep"
+    let .Some(nested) = get(out, "nested") else { assert false; return }
+    let .Some(sum_v) = get(nested, "sum") else { assert false; return }
+    assert val_i64(sum_v) == 42i64
+    let .Some(list_v) = get(nested, "list") else { assert false; return }
+    let .Some(first) = at(list_v, 0u64) else { assert false; return }
+    assert val_str(first) == r"$.a"
+    let .Some(second) = at(list_v, 1u64) else { assert false; return }
+    let .Some(ctxv) = get(second, "ctx") else { assert false; return }
+    assert val_str(ctxv) == "run-7"
+
+    let rng2 = Rng.new(1u64)
+    assert eval_payload_template(json(r#"{"bad.$":1}"#), input, ctx, mut rng2) is .Err(_)
+    assert eval_payload_template(json(r#"{"bad.$":"$.missing"}"#), input, ctx, mut rng2) is .Err(_)
+    let scalar = match eval_payload_template(json("123"), input, ctx, mut rng2) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_i64(scalar) == 123i64
+}
+
+test "intrinsics cover arrays strings math format json encoding and hashing" {
+    let input = json(r#"{"items":[1,2,3],"dups":[1,1,2,2,3],"left":{"a":1},"right":{"b":2},"obj":{"name":"Ada"}}"#)
+    let ctx = empty_ctx()
+    let .Some(fmt1) = intrinsic_str("States.Format('sum={}+{}', 2, 3)", input, ctx, 1u64) else { assert false; return }
+    assert fmt1 == "sum=2+3"
+    let .Some(fmt2) = intrinsic_str(r"States.Format('obj={}', $.obj)", input, ctx, 1u64) else { assert false; return }
+    assert fmt2 == r#"obj={"name":"Ada"}"#
+    let .Some(jstr_out) = intrinsic_str(r"States.JsonToString($.obj)", input, ctx, 1u64) else { assert false; return }
+    assert jstr_out == r#"{"name":"Ada"}"#
+    assert intrinsic_enc("States.StringToJson('{\"ok\":true}')", input, ctx, 1u64) == r#"{"ok":true}"#
+    assert intrinsic_enc("States.Array(1, 'two', true, null)", input, ctx, 1u64) == r#"[1,"two",true,null]"#
+    assert intrinsic_enc(r"States.ArrayLength($.items)", input, ctx, 1u64) == "3"
+    assert intrinsic_enc(r"States.ArrayGetItem($.items, 1)", input, ctx, 1u64) == "2"
+    assert intrinsic_enc(r"States.ArrayContains($.items, 2)", input, ctx, 1u64) == "true"
+    assert intrinsic_enc(r"States.ArrayContains($.items, 9)", input, ctx, 1u64) == "false"
+    assert intrinsic_enc(r"States.ArrayPartition($.items, 2)", input, ctx, 1u64) == "[[1,2],[3]]"
+    assert intrinsic_enc("States.ArrayRange(1, 5, 2)", input, ctx, 1u64) == "[1,3,5]"
+    assert intrinsic_enc("States.ArrayRange(5, 1, -2)", input, ctx, 1u64) == "[5,3,1]"
+    assert intrinsic_enc(r"States.ArrayUnique($.dups)", input, ctx, 1u64) == "[1,2,3]"
+    assert intrinsic_enc("States.MathAdd(40, 2)", input, ctx, 1u64) == "42"
+    assert intrinsic_enc("States.StringSplit('a,b;c,,d', ',;')", input, ctx, 1u64) == r#"["a","b","c","d"]"#
+    assert intrinsic_enc("States.StringSplit('abc', '')", input, ctx, 1u64) == r#"["abc"]"#
+    let .Some(b64) = intrinsic_str("States.Base64Encode('blood')", input, ctx, 1u64) else { assert false; return }
+    assert b64 == "Ymxvb2Q="
+    let .Some(decoded) = intrinsic_str("States.Base64Decode('Ymxvb2Q=')", input, ctx, 1u64) else { assert false; return }
+    assert decoded == "blood"
+    let .Some(sha) = intrinsic_str("States.Hash('abc', 'SHA-256')", input, ctx, 1u64) else { assert false; return }
+    assert sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let .Some(md5) = intrinsic_str("States.Hash('abc', 'MD5')", input, ctx, 1u64) else { assert false; return }
+    assert md5 == "900150983cd24fb0d6963f7d28e17f72"
+    assert intrinsic_enc(r"States.JsonMerge($.left, $.right, false)", input, ctx, 1u64) == r#"{"a":1,"b":2}"#
+}
+
+test "intrinsics handle randomness UUIDs errors and malformed calls" {
+    let input = json(r#"{"items":[1,2,3]}"#)
+    let ctx = empty_ctx()
+
+    let first = intrinsic_enc("States.MathRandom(10, 20, 7)", input, ctx, 1u64)
+    let second = intrinsic_enc("States.MathRandom(10, 20, 7)", input, ctx, 1u64)
+    assert first == second
+    let rv = std.num.parse_i64(first) catch { _ => { assert false; return } }
+    assert rv >= 10i64 && rv < 20i64
+
+    let .Some(uuid1) = intrinsic_str("States.UUID()", input, ctx, 9u64) else { assert false; return }
+    let .Some(uuid2) = intrinsic_str("States.UUID()", input, ctx, 9u64) else { assert false; return }
+    assert uuid1 == uuid2
+    assert uuid1.len() == 36u64
+    assert uuid1.split("-").len() == 5u64
+
+    assert intrinsic_enc(r"States.ArrayPartition($.items, 0)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.ArrayRange(1, 5, 0)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.ArrayRange(1, 10000, 1)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc(r"States.ArrayGetItem($.items, 9)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.MathRandom(10, 5)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.MathAdd('a', 1)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.Base64Decode('***')", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.Hash('abc', 'SHA-999')", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.JsonMerge(1, 2, false)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.StringToJson('not json')", input, ctx, 1u64) == "ERR"
+    let .Some(fmt_extra) = intrinsic_str("States.Format('x{}', 1, 2)", input, ctx, 1u64) else { assert false; return }
+    assert fmt_extra == "x1"
+    assert intrinsic_enc("States.Format('{} {}', 1)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.Nope()", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.Array(1, 2", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.Array('unterminated)", input, ctx, 1u64) == "ERR"
+    assert intrinsic_enc("States.UUID(1)", input, ctx, 1u64) == "ERR"
+}
+
+test "eval_expr routes paths and intrinsics and Rng is deterministic" {
+    let input = json(r#"{"a":{"b":9}}"#)
+    let ctx = json(r#"{"Execution":{"Name":"ex"}}"#)
+    let rng = Rng.new(42u64)
+    let v = match eval_expr(r"$.a.b", input, ctx, mut rng) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_i64(v) == 9i64
+    let fmt = match eval_expr(r"States.Format('{}:{}', $$.Execution.Name, $.a.b)", input, ctx, mut rng) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_str(fmt) == "ex:9"
+    assert eval_expr("States.Nope()", input, ctx, mut rng) is .Err(_)
+    assert eval_expr(r"$.missing", input, ctx, mut rng) is .Err(_)
+
+    let rng_a = Rng.new(123u64)
+    let rng_b = Rng.new(123u64)
+    let a1 = Rng.next_u64(mut rng_a)
+    let b1 = Rng.next_u64(mut rng_b)
+    assert a1 == b1
+    let a2 = Rng.next_u64(mut rng_a)
+    assert a2 != a1
+    let rng_c = Rng.new(124u64)
+    assert Rng.next_u64(mut rng_c) != a1
+    let rng_u = Rng.new(1u64)
+    let uuid = Rng.next_uuid(mut rng_u)
+    assert uuid.len() == 36u64
+    assert uuid.split("-").len() == 5u64
+}

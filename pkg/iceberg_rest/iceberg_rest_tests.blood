@@ -1,0 +1,679 @@
+namespace iceberg_rest
+
+priv fn json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got = v.get(key) catch { std.NotFound { .. } => return .None }
+    .Some(move got)
+}
+
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn val_str(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn val_i64(v: std.json.Value) -> i64 {
+    v.as_i64() ?? -999999i64
+}
+
+priv fn val_bool(v: std.json.Value) -> bool {
+    v.as_bool() ?? false
+}
+
+priv fn is_ok_unit(r: std.Result<(), Error>) -> bool {
+    match r {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn err_status(r: std.Result<(), Error>) -> u16 {
+    match r {
+        .Ok(()) => 0u16,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn err_type(r: std.Result<(), Error>) -> str {
+    match r {
+        .Ok(()) => "",
+        .Err(e) => e.error_type.clone(),
+    }
+}
+
+priv fn err_status_str(r: std.Result<str, Error>) -> u16 {
+    match r {
+        .Ok(_) => 0u16,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn err_type_str(r: std.Result<str, Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.error_type.clone(),
+    }
+}
+
+priv fn apply_result(meta: std.json.Value, updates: std.json.Value, now_ms: i64) -> std.json.Value {
+    match apply_updates(meta, updates, now_ms) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn update_err_status(meta: std.json.Value, updates: std.json.Value, now_ms: i64) -> u16 {
+    match apply_updates(meta, updates, now_ms) {
+        .Ok(_) => 0u16,
+        .Err(e) => e.status,
+    }
+}
+
+test "normalize_primitive and parse_format_version cover v1 v2 v3 types and decimals" {
+    assert normalize_primitive(" LONG ", 2i64) is .Some("long")
+    assert normalize_primitive("int", 1i64) is .Some("int")
+    assert normalize_primitive("decimal(10, 2)", 2i64) is .Some("decimal(10, 2)")
+    assert normalize_primitive("DECIMAL(38,38)", 2i64) is .Some("decimal(38, 38)")
+    assert normalize_primitive("fixed[ 16 ]", 2i64) is .Some("fixed[16]")
+    assert normalize_primitive("fixed[1]", 2i64) is .Some("fixed[1]")
+    assert normalize_primitive("decimal(0,0)", 2i64) is .None
+    assert normalize_primitive("decimal(39,2)", 2i64) is .None
+    assert normalize_primitive("decimal(10,11)", 2i64) is .None
+    assert normalize_primitive("decimal(10)", 2i64) is .None
+    assert normalize_primitive("fixed[0]", 2i64) is .None
+    assert normalize_primitive("fixed[9999999999]", 2i64) is .None
+    assert normalize_primitive("timestamp_ns", 2i64) is .None
+    assert normalize_primitive("timestamp_ns", 3i64) is .Some("timestamp_ns")
+    assert normalize_primitive("TIMESTAMPTZ_NS", 3i64) is .Some("timestamptz_ns")
+    assert normalize_primitive("variant", 3i64) is .Some("variant")
+    assert normalize_primitive("unknown", 3i64) is .Some("unknown")
+    assert normalize_primitive("geometry", 3i64) is .Some("geometry")
+    assert normalize_primitive("geography", 3i64) is .Some("geography")
+    assert normalize_primitive("varchar", 3i64) is .None
+    assert parse_format_version(.None) is .Some(2i64)
+    assert parse_format_version(.Some("1")) is .Some(1i64)
+    assert parse_format_version(.Some(" 2 ")) is .Some(2i64)
+    assert parse_format_version(.Some("3")) is .Some(3i64)
+    assert parse_format_version(.Some("4")) is .None
+    assert parse_format_version(.Some("v2")) is .None
+}
+
+test "build_schema_v1 normalizes IDs types docs and rejects malformed schemas" {
+    let schema = json(r#"{"fields":[{"id":99,"name":"id","type":"long","required":true},{"id":100,"name":"price","type":"Decimal(10,2)"},{"id":101,"name":"hash","type":"fixed[ 16 ]","doc":"digest"}]}"#)
+    let built = build_schema_v1(schema, 2i64) ?? std.json.Value.Null
+    assert val_str(get(built, "type") ?? std.json.Value.Null) == "struct"
+    assert val_i64(get(built, "schema-id") ?? std.json.Value.Null) == 0i64
+    let fields = items(get(built, "fields") ?? std.json.Value.Null)
+    assert fields.len() == 3u64
+    let f0 = fields[0]
+    assert val_i64(get(f0, "id") ?? std.json.Value.Null) == 1i64
+    assert val_str(get(f0, "name") ?? std.json.Value.Null) == "id"
+    assert val_str(get(f0, "type") ?? std.json.Value.Null) == "long"
+    assert val_bool(get(f0, "required") ?? std.json.Value.Null)
+    let f1 = fields[1]
+    assert val_i64(get(f1, "id") ?? std.json.Value.Null) == 2i64
+    assert val_str(get(f1, "type") ?? std.json.Value.Null) == "decimal(10, 2)"
+    assert !val_bool(get(f1, "required") ?? std.json.Value.Null)
+    let f2 = fields[2]
+    assert val_str(get(f2, "type") ?? std.json.Value.Null) == "fixed[16]"
+    assert val_str(get(f2, "doc") ?? std.json.Value.Null) == "digest"
+
+    assert build_schema_v1(json(r#"{"fields":[{"id":1,"name":"a","type":"long"},{"name":"b","type":"long"}]}"#), 2i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"id":1,"name":"a","type":"long"},{"id":1,"name":"b","type":"long"}]}"#), 2i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"id":true,"name":"a","type":"long"}]}"#), 2i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"name":"a","type":"long"},{"name":"a","type":"int"}]}"#), 2i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"name":"a","type":"long"},{"name":" ","type":"int"}]}"#), 2i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"name":"u","type":"unknown","required":true}]}"#), 3i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"name":"u","type":"unknown"}]}"#), 2i64) is .None
+    assert build_schema_v1(json(r#"{"fields":[{"name":"u","type":"unknown","required":false}]}"#), 3i64) is .Some(_)
+    assert build_schema_v1(json(r#"{"fields":"x"}"#), 2i64) is .None
+    assert build_schema_v1(json("[]"), 2i64) is .None
+}
+
+test "build_schema_v2 converts nested struct list map IDs and identifier fields" {
+    let schema = json(r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true},{"id":2,"name":"tags","type":{"type":"list","elementId":3,"element":"string","elementRequired":false}},{"id":4,"name":"attrs","type":{"type":"map","keyId":5,"key":"string","valueId":6,"value":{"type":"struct","fields":[{"id":7,"name":"score","type":"double"}]}}}]}"#)
+    let built = build_schema_v2(schema, 2i64) ?? std.json.Value.Null
+    let fields = items(get(built, "fields") ?? std.json.Value.Null)
+    assert fields.len() == 3u64
+    let tags_type = get(fields[1], "type") ?? std.json.Value.Null
+    assert val_str(get(tags_type, "type") ?? std.json.Value.Null) == "list"
+    assert val_i64(get(tags_type, "element-id") ?? std.json.Value.Null) == 3i64
+    assert val_str(get(tags_type, "element") ?? std.json.Value.Null) == "string"
+    let map_type = get(fields[2], "type") ?? std.json.Value.Null
+    assert val_str(get(map_type, "type") ?? std.json.Value.Null) == "map"
+    assert val_i64(get(map_type, "key-id") ?? std.json.Value.Null) == 5i64
+    assert val_i64(get(map_type, "value-id") ?? std.json.Value.Null) == 6i64
+    let val_struct = get(map_type, "value") ?? std.json.Value.Null
+    let nested_fields = items(get(val_struct, "fields") ?? std.json.Value.Null)
+    assert nested_fields.len() == 1u64
+    assert val_i64(get(nested_fields[0], "id") ?? std.json.Value.Null) == 7i64
+
+    let auto_ids = json(r#"{"type":"struct","fields":[{"name":"id","type":"long"},{"name":"tags","type":{"type":"list","element":"string"}},{"name":"attrs","type":{"type":"map","key":"string","value":"int"}}]}"#)
+    let auto_built = build_schema_v2(auto_ids, 2i64) ?? std.json.Value.Null
+    let auto_fields = items(get(auto_built, "fields") ?? std.json.Value.Null)
+    assert val_i64(get(auto_fields[0], "id") ?? std.json.Value.Null) == 1i64
+    assert val_i64(get(auto_fields[1], "id") ?? std.json.Value.Null) == 2i64
+    let auto_list = get(auto_fields[1], "type") ?? std.json.Value.Null
+    assert val_i64(get(auto_list, "element-id") ?? std.json.Value.Null) == 3i64
+    let auto_map = get(auto_fields[2], "type") ?? std.json.Value.Null
+    let auto_map_key = val_i64(get(auto_map, "key-id") ?? std.json.Value.Null)
+    let auto_map_value = val_i64(get(auto_map, "value-id") ?? std.json.Value.Null)
+    assert auto_map_key > 0i64 && auto_map_value > auto_map_key
+
+    let with_ids = json(r#"{"fields":[{"name":"id","type":"long"}],"identifierFieldIds":[1]}"#)
+    let ids_built = build_schema_v2(with_ids, 2i64) ?? std.json.Value.Null
+    assert items(get(ids_built, "identifier-field-ids") ?? std.json.Value.Null).len() == 1u64
+    let with_snake_ids = json(r#"{"fields":[{"name":"id","type":"long"}],"identifier-field-ids":[1]}"#)
+    let snake_built = build_schema_v2(with_snake_ids, 2i64) ?? std.json.Value.Null
+    assert items(get(snake_built, "identifier-field-ids") ?? std.json.Value.Null).len() == 1u64
+    assert build_schema_v2(json(r#"{"fields":[{"name":"id","type":"long"}],"identifierFieldIds":["x"]}"#), 2i64) is .None
+    assert build_schema_v2(json(r#"{"fields":[{"name":"id","type":"long"}],"identifierFieldIds":"x"}"#), 2i64) is .None
+    assert build_schema_v2(json(r#"{"type":"list","fields":[]}"#), 2i64) is .None
+    assert build_schema_v2(json(r#"{"fields":[{"name":"a","type":{"type":"list","element":"unknown","elementRequired":true}}]}"#), 3i64) is .None
+    assert build_schema_v2(json(r#"{"fields":[{"name":"a","type":{"type":"map","key":"unknown","value":"long"}}]}"#), 3i64) is .None
+    assert build_schema_v2(json(r#"{"fields":[{"name":"a","type":{"type":"map","key":"string","value":"unknown","value-required":true}}]}"#), 3i64) is .None
+    assert build_schema_v2(json(r#"{"fields":[{"name":"a","type":"long"},{"name":"a","type":"int"}]}"#), 2i64) is .None
+    assert build_schema_v2(json(r#"{"fields":[{"name":"a","type":{"type":"unknown"}}]}"#), 2i64) is .None
+}
+
+test "build_partition_spec and build_write_order normalize and validate fields" {
+    let spec = json(r#"{"specId":7,"fields":[{"name":"id_bucket","sourceId":1,"transform":"bucket[8]"},{"name":"day","source-id":2,"transform":"day","fieldId":1010}]}"#)
+    let built_spec = build_partition_spec(spec) ?? std.json.Value.Null
+    assert val_i64(get(built_spec, "spec-id") ?? std.json.Value.Null) == 7i64
+    let sfields = items(get(built_spec, "fields") ?? std.json.Value.Null)
+    assert sfields.len() == 2u64
+    assert val_str(get(sfields[0], "name") ?? std.json.Value.Null) == "id_bucket"
+    assert val_str(get(sfields[0], "transform") ?? std.json.Value.Null) == "bucket[8]"
+    assert val_i64(get(sfields[0], "source-id") ?? std.json.Value.Null) == 1i64
+    assert val_i64(get(sfields[0], "field-id") ?? std.json.Value.Null) == 1000i64
+    assert val_i64(get(sfields[1], "field-id") ?? std.json.Value.Null) == 1010i64
+
+    assert val_i64(get(build_partition_spec(json(r#"{"fields":[]}"#)) ?? std.json.Value.Null, "spec-id") ?? std.json.Value.Null) == 0i64
+    assert build_partition_spec(json(r#"{"fields":[{"name":"x","sourceId":1,"transform":""}]}"#)) is .None
+    assert build_partition_spec(json(r#"{"fields":[{"name":"","sourceId":1,"transform":"identity"}]}"#)) is .None
+    assert build_partition_spec(json(r#"{"fields":[{"name":"x","sourceId":"1","transform":"identity"}]}"#)) is .None
+    assert build_partition_spec(json(r#"{"fields":[{"name":"x","sourceId":1,"transform":"identity","fieldId":"x"}]}"#)) is .None
+    assert build_partition_spec(json(r#"{"fields":"x"}"#)) is .None
+
+    let order = json(r#"{"orderId":5,"fields":[{"sourceId":1,"transform":"identity","direction":"asc","nullOrder":"nulls-first"},{"source-id":2,"transform":"bucket[4]","direction":"desc","null-order":"nulls-last"}]}"#)
+    let built_order = build_write_order(order) ?? std.json.Value.Null
+    assert val_i64(get(built_order, "order-id") ?? std.json.Value.Null) == 5i64
+    let ofields = items(get(built_order, "fields") ?? std.json.Value.Null)
+    assert ofields.len() == 2u64
+    assert val_str(get(ofields[0], "direction") ?? std.json.Value.Null) == "asc"
+    assert val_str(get(ofields[0], "null-order") ?? std.json.Value.Null) == "nulls-first"
+    assert val_i64(get(ofields[1], "source-id") ?? std.json.Value.Null) == 2i64
+    assert val_str(get(ofields[1], "direction") ?? std.json.Value.Null) == "desc"
+    assert val_str(get(ofields[1], "null-order") ?? std.json.Value.Null) == "nulls-last"
+
+    assert val_i64(get(build_write_order(json(r#"{"fields":[]}"#)) ?? std.json.Value.Null, "order-id") ?? std.json.Value.Null) == 0i64
+    assert val_i64(get(build_write_order(json(r#"{"fields":[{"sourceId":1,"transform":"identity","direction":"asc","nullOrder":"nulls-first"}]}"#)) ?? std.json.Value.Null, "order-id") ?? std.json.Value.Null) == 1i64
+    assert build_write_order(json(r#"{"fields":[{"sourceId":1,"transform":"identity","direction":"up","nullOrder":"nulls-first"}]}"#)) is .None
+    assert build_write_order(json(r#"{"fields":[{"sourceId":1,"transform":"identity","direction":"asc","nullOrder":"bad"}]}"#)) is .None
+    assert build_write_order(json(r#"{"fields":[{"sourceId":1,"transform":"","direction":"asc","nullOrder":"nulls-first"}]}"#)) is .None
+    assert build_write_order(json(r#"{"fields":"x"}"#)) is .None
+}
+
+test "build_initial_metadata validates control plane schemas v1 v2 v3 and errors" {
+    let iceberg = json(r#"{"schema":{"fields":[{"id":99,"name":"id","type":"long","required":true},{"id":100,"name":"price","type":"Decimal(10,2)"},{"id":101,"name":"hash","type":"fixed[ 16 ]"}]},"properties":{"custom.key":"v"}}"#)
+    let outcome = build_initial_metadata(iceberg, "s3://wh/", "uuid-1", 1000i64)
+    let meta_json = match outcome {
+        .Generated { metadata_json } => metadata_json,
+        _ => { assert false; return }
+    }
+    let meta = json(meta_json)
+    assert val_i64(get(meta, "format-version") ?? std.json.Value.Null) == 2i64
+    assert get(meta, "next-row-id") is .None
+    assert get(meta, "current-snapshot-id") is .None
+    let schemas = items(get(meta, "schemas") ?? std.json.Value.Null)
+    assert schemas.len() == 1u64
+    let fields = items(get(schemas[0], "fields") ?? std.json.Value.Null)
+    assert val_i64(get(fields[0], "id") ?? std.json.Value.Null) == 1i64
+    assert val_str(get(fields[1], "type") ?? std.json.Value.Null) == "decimal(10, 2)"
+    assert val_str(get(fields[2], "type") ?? std.json.Value.Null) == "fixed[16]"
+    let props = get(meta, "properties") ?? std.json.Value.Null
+    assert val_str(get(props, "write.parquet.compression-codec") ?? std.json.Value.Null) == "zstd"
+    assert val_str(get(props, "custom.key") ?? std.json.Value.Null) == "v"
+    assert get(props, "format-version") is .None
+    assert val_str(get(meta, "location") ?? std.json.Value.Null) == "s3://wh"
+    assert val_i64(get(meta, "last-column-id") ?? std.json.Value.Null) == 3i64
+
+    let v3_iceberg = json(r#"{"schema":{"fields":[{"name":"at","type":"timestamp_ns"},{"name":"u","type":"unknown","required":false}]},"properties":{"format-version":"3"}}"#)
+    let v3_out = build_initial_metadata(v3_iceberg, "s3://wh", "uuid-3", 2000i64)
+    let v3_json = match v3_out {
+        .Generated { metadata_json } => metadata_json,
+        _ => { assert false; return }
+    }
+    let v3_meta = json(v3_json)
+    assert val_i64(get(v3_meta, "format-version") ?? std.json.Value.Null) == 3i64
+    assert val_i64(get(v3_meta, "next-row-id") ?? std.json.Value.Null) == 0i64
+    assert get(get(v3_meta, "properties") ?? std.json.Value.Null, "format-version") is .None
+
+    assert build_initial_metadata(json(r#"{"schema":{"fields":[{"name":"at","type":"timestamp_ns"}]}}"#), "s3://wh", "u", 1i64) is .Invalid { .. }
+    assert build_initial_metadata(json(r#"{"schema":{"fields":[{"name":"u","type":"unknown","required":true}]},"properties":{"format-version":"3"}}"#), "s3://wh", "u", 1i64) is .Invalid { .. }
+    assert build_initial_metadata(json(r#"{"schema":{"fields":[{"name":"id","type":"long"}]},"properties":{"format-version":"1"}}"#), "s3://wh", "u", 1i64) is .NoFile
+    assert build_initial_metadata(json(r#"{}"#), "s3://wh", "u", 1i64) is .NoFile
+    assert build_initial_metadata(json(r#"{"properties":{"format-version":"3"}}"#), "s3://wh", "u", 1i64) is .Invalid { .. }
+    assert build_initial_metadata(json("[]"), "s3://wh", "u", 1i64) is .Invalid { .. }
+    assert build_initial_metadata(json(r#"{"schema":{"fields":[{"name":"a","type":"long"}]},"properties":{"format-version":"9"}}"#), "s3://wh", "u", 1i64) is .Invalid { .. }
+
+    let nested = json(r#"{"schemaV2":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true},{"id":2,"name":"tags","type":{"type":"list","elementId":3,"element":"string","elementRequired":false}}]},"partitionSpec":{"fields":[{"name":"id_bucket","sourceId":1,"transform":"bucket[8]"}]},"writeOrder":{"fields":[{"sourceId":1,"transform":"identity","direction":"asc","nullOrder":"nulls-first"}]}}"#)
+    let nested_out = build_initial_metadata(nested, "s3://wh", "uuid-n", 3000i64)
+    let nested_json = match nested_out {
+        .Generated { metadata_json } => metadata_json,
+        _ => { assert false; return }
+    }
+    let nested_meta = json(nested_json)
+    assert val_i64(get(nested_meta, "last-column-id") ?? std.json.Value.Null) == 3i64
+    assert val_i64(get(nested_meta, "last-partition-id") ?? std.json.Value.Null) == 1000i64
+    assert items(get(nested_meta, "partition-specs") ?? std.json.Value.Null).len() == 1u64
+    assert items(get(nested_meta, "sort-orders") ?? std.json.Value.Null).len() == 1u64
+}
+
+test "empty_metadata metadata_for_create and validate_create build REST table metadata" {
+    let empty = empty_metadata("u-1", 1234i64)
+    assert val_i64(get(empty, "format-version") ?? std.json.Value.Null) == 2i64
+    assert val_str(get(empty, "table-uuid") ?? std.json.Value.Null) == "u-1"
+    assert val_i64(get(empty, "last-updated-ms") ?? std.json.Value.Null) == 1234i64
+    assert val_i64(get(empty, "last-partition-id") ?? std.json.Value.Null) == 999i64
+    assert val_i64(get(empty, "current-schema-id") ?? std.json.Value.Null) == -1i64
+
+    let req = json(r#"{"schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":2,"name":"name","type":"string"}]},"partition-spec":{"spec-id":0,"type":"struct","fields":[{"name":"id_bkt","transform":"bucket[4]","source-id":1,"field-id":1000}]},"write-order":{"order-id":0,"fields":[{"transform":"identity","source-id":1,"direction":"asc","null-order":"nulls-first"}]},"properties":{"owner":"test","format-version":"3"}}"#)
+    assert is_ok_unit(validate_create(req))
+    let meta = match metadata_for_create(req, "s3://warehouse/tbl", "u-2", 2222i64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_i64(get(meta, "format-version") ?? std.json.Value.Null) == 3i64
+    assert val_str(get(meta, "table-uuid") ?? std.json.Value.Null) == "u-2"
+    assert val_i64(get(meta, "current-schema-id") ?? std.json.Value.Null) == 0i64
+    assert val_i64(get(meta, "default-spec-id") ?? std.json.Value.Null) == 0i64
+    assert val_i64(get(meta, "default-sort-order-id") ?? std.json.Value.Null) == 0i64
+    assert val_i64(get(meta, "last-column-id") ?? std.json.Value.Null) == 2i64
+    assert val_i64(get(meta, "last-partition-id") ?? std.json.Value.Null) == 1000i64
+    assert val_i64(get(meta, "next-row-id") ?? std.json.Value.Null) == 0i64
+    assert val_str(get(meta, "location") ?? std.json.Value.Null) == "s3://warehouse/tbl"
+    let props = get(meta, "properties") ?? std.json.Value.Null
+    assert val_str(get(props, "owner") ?? std.json.Value.Null) == "test"
+
+    let defaults = json(r#"{"schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","type":"long"}]}}"#)
+    let default_meta = match metadata_for_create(defaults, "s3://wh", "u-3", 3333i64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_i64(get(default_meta, "last-partition-id") ?? std.json.Value.Null) == 999i64
+    assert val_i64(get(default_meta, "default-sort-order-id") ?? std.json.Value.Null) == 0i64
+
+    assert err_status(validate_create(json(r#"{}"#))) == 400u16
+    assert err_status(validate_create(json(r#"{"schema":[]}"#))) == 400u16
+    assert err_status(validate_create(json(r#"{"schema":{},"partition-spec":[]}"#))) == 400u16
+    assert err_status(validate_create(json(r#"{"schema":{},"write-order":"x"}"#))) == 400u16
+    assert metadata_for_create(json(r#"{}"#), "s3://wh", "u", 1i64) is .Err(_)
+}
+
+test "check_requirements validates all eight requirement types and reports status" {
+    let base = json(r#"{"table-uuid":"u-1","refs":{"main":{"snapshot-id":7}},"last-column-id":3,"current-schema-id":2,"last-partition-id":999,"default-spec-id":4,"default-sort-order-id":5}"#)
+    let none: Option<std.json.Value> = .None
+    assert is_ok_unit(check_requirements(.None, json(r#"[{"type":"assert-create"}]"#)))
+    let exists = check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-create"}]"#))
+    assert err_status(exists) == 409u16
+    assert err_type(exists) == "CommitFailedException"
+    assert err_status(check_requirements(.None, json(r#"[{"type":"assert-table-uuid","uuid":"u-1"}]"#))) == 409u16
+
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-table-uuid","uuid":"u-1"}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-table-uuid","uuid":"u-2"}]"#))) == 409u16
+
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":7}]"#)))
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-ref-snapshot-id","ref":"tag","snapshot-id":null}]"#)))
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-ref-snapshot-id","ref":"tag"}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":null}]"#))) == 409u16
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":8}]"#))) == 409u16
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-ref-snapshot-id","ref":"tag","snapshot-id":7}]"#))) == 409u16
+
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-last-assigned-field-id","last-assigned-field-id":3}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-last-assigned-field-id","last-assigned-field-id":4}]"#))) == 409u16
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-current-schema-id","current-schema-id":2}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-current-schema-id","current-schema-id":1}]"#))) == 409u16
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-last-assigned-partition-id","last-assigned-partition-id":999}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-last-assigned-partition-id","last-assigned-partition-id":1000}]"#))) == 409u16
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-default-spec-id","default-spec-id":4}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-default-spec-id","default-spec-id":0}]"#))) == 409u16
+    assert is_ok_unit(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-default-sort-order-id","default-sort-order-id":5}]"#)))
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"assert-default-sort-order-id","default-sort-order-id":0}]"#))) == 409u16
+
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"[{"type":"unsupported"}]"#))) == 400u16
+    assert err_type(check_requirements(.Some(base.clone()), json(r#"[{"type":"unsupported"}]"#))) == "BadRequestException"
+    assert err_status(check_requirements(none, json(r#"[{"type":"assert-create"}]"#))) == 0u16
+    assert err_status(check_requirements(.Some(base.clone()), json(r#"{"not":"array"}"#))) == 400u16
+}
+
+test "apply_updates handles format schemas specs refs snapshots properties and statistics" {
+    let base = empty_metadata("u-old", 1000i64)
+    let updates = json(r#"[
+        {"action":"assign-uuid","uuid":"11111111-2222-4333-8444-555555555555"},
+        {"action":"upgrade-format-version","format-version":3},
+        {"action":"add-schema","schema":{"type":"struct","fields":[{"type":"long","required":true,"name":"id","id":1}]}},
+        {"action":"add-schema","schema":{"type":"struct","schema-id":99,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":2,"name":"ts","required":false,"type":"timestamp_ns"}]}},
+        {"action":"set-current-schema","schema-id":-1},
+        {"action":"add-spec","spec":{"spec-id":0,"fields":[{"name":"id_bkt","transform":"bucket[4]","source-id":1,"field-id":1000}]}},
+        {"action":"set-default-spec","spec-id":-1},
+        {"action":"add-sort-order","sort-order":{"order-id":0,"fields":[{"transform":"identity","source-id":1,"direction":"asc","null-order":"nulls-first"}]}},
+        {"action":"set-default-sort-order","sort-order-id":-1},
+        {"action":"set-properties","updates":{"k1":"v1","k2":"v2","n":5,"b":true}},
+        {"action":"remove-properties","removals":["k1"]},
+        {"action":"set-location","location":"s3://lake/table"},
+        {"action":"add-snapshot","snapshot":{"snapshot-id":10,"sequence-number":1,"timestamp-ms":1000,"added-rows":42,"manifest-list":"s3://x/m10.avro"}},
+        {"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":10,"min-snapshots-to-keep":3},
+        {"action":"set-snapshot-ref","ref-name":"release_tag","type":"tag","snapshot-id":10,"max-ref-age-ms":86400000},
+        {"action":"set-statistics","statistics":{"snapshot-id":10,"statistics-path":"s3://x/10.stats"}},
+        {"action":"set-partition-statistics","partition-statistics":{"snapshot-id":10,"statistics-path":"s3://x/10.pstats"}}
+    ]"#)
+    let meta = apply_result(base, updates, 5000i64)
+    assert val_str(get(meta, "table-uuid") ?? std.json.Value.Null) == "11111111-2222-4333-8444-555555555555"
+    assert val_i64(get(meta, "format-version") ?? std.json.Value.Null) == 3i64
+    assert val_i64(get(meta, "last-updated-ms") ?? std.json.Value.Null) == 5000i64
+    assert val_i64(get(meta, "last-column-id") ?? std.json.Value.Null) == 2i64
+    assert val_i64(get(meta, "last-partition-id") ?? std.json.Value.Null) == 1000i64
+    assert val_i64(get(meta, "current-schema-id") ?? std.json.Value.Null) == 1i64
+    assert val_i64(get(meta, "default-spec-id") ?? std.json.Value.Null) == 0i64
+    assert val_i64(get(meta, "default-sort-order-id") ?? std.json.Value.Null) == 0i64
+    assert val_i64(get(meta, "last-sequence-number") ?? std.json.Value.Null) == 1i64
+    assert val_i64(get(meta, "next-row-id") ?? std.json.Value.Null) == 42i64
+    assert val_i64(get(meta, "current-snapshot-id") ?? std.json.Value.Null) == 10i64
+    assert val_str(get(meta, "location") ?? std.json.Value.Null) == "s3://lake/table"
+    let props = get(meta, "properties") ?? std.json.Value.Null
+    assert val_str(get(props, "k2") ?? std.json.Value.Null) == "v2"
+    assert val_str(get(props, "n") ?? std.json.Value.Null) == "5"
+    assert val_str(get(props, "b") ?? std.json.Value.Null) == "true"
+    assert get(props, "k1") is .None
+    let refs = get(meta, "refs") ?? std.json.Value.Null
+    let main_ref = get(refs, "main") ?? std.json.Value.Null
+    assert val_str(get(main_ref, "type") ?? std.json.Value.Null) == "branch"
+    assert val_i64(get(main_ref, "min-snapshots-to-keep") ?? std.json.Value.Null) == 3i64
+    let tag_ref = get(refs, "release_tag") ?? std.json.Value.Null
+    assert val_i64(get(tag_ref, "max-ref-age-ms") ?? std.json.Value.Null) == 86400000i64
+    let snapshot = items(get(meta, "snapshots") ?? std.json.Value.Null)[0]
+    assert val_i64(get(snapshot, "first-row-id") ?? std.json.Value.Null) == 0i64
+    assert items(get(meta, "snapshot-log") ?? std.json.Value.Null).len() == 1u64
+    assert items(get(meta, "statistics") ?? std.json.Value.Null).len() == 1u64
+    assert items(get(meta, "partition-statistics") ?? std.json.Value.Null).len() == 1u64
+}
+
+test "apply_updates deduplicates reuses removes and rejects invalid actions" {
+    let base = empty_metadata("u-1", 1000i64)
+    let reuse = json(r#"[
+        {"action":"add-schema","schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","type":"long"}]}},
+        {"action":"add-schema","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long"}]}},
+        {"action":"set-current-schema","schema-id":-1},
+        {"action":"add-spec","spec":{"spec-id":0,"fields":[]}},
+        {"action":"add-spec","spec":{"fields":[]}},
+        {"action":"set-default-spec","spec-id":-1},
+        {"action":"add-sort-order","sort-order":{"order-id":0,"fields":[]}},
+        {"action":"add-sort-order","sort-order":{"fields":[]}},
+        {"action":"set-default-sort-order","sort-order-id":-1}
+    ]"#)
+    let meta = apply_result(base, reuse, 2000i64)
+    assert items(get(meta, "schemas") ?? std.json.Value.Null).len() == 1u64
+    assert items(get(meta, "partition-specs") ?? std.json.Value.Null).len() == 1u64
+    assert items(get(meta, "sort-orders") ?? std.json.Value.Null).len() == 1u64
+    assert val_i64(get(meta, "current-schema-id") ?? std.json.Value.Null) == 0i64
+
+    let with_snaps = json(r#"[
+        {"action":"add-snapshot","snapshot":{"snapshot-id":1,"sequence-number":1,"timestamp-ms":100,"manifest-list":"s3://m1"}},
+        {"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":1},
+        {"action":"add-snapshot","snapshot":{"snapshot-id":2,"parent-snapshot-id":1,"sequence-number":2,"timestamp-ms":200,"manifest-list":"s3://m2"}},
+        {"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":2},
+        {"action":"set-statistics","statistics":{"snapshot-id":1,"statistics-path":"s3://s1"}},
+        {"action":"set-statistics","statistics":{"snapshot-id":1,"statistics-path":"s3://s1-new"}},
+        {"action":"remove-snapshots","snapshot-ids":[1]}
+    ]"#)
+    let trimmed = apply_result(meta, with_snaps, 3000i64)
+    let snaps = items(get(trimmed, "snapshots") ?? std.json.Value.Null)
+    assert snaps.len() == 1u64
+    assert val_i64(get(snaps[0], "snapshot-id") ?? std.json.Value.Null) == 2i64
+    assert items(get(trimmed, "statistics") ?? std.json.Value.Null).len() == 0u64
+    let log_items = items(get(trimmed, "snapshot-log") ?? std.json.Value.Null)
+    assert log_items.len() == 1u64
+    assert val_i64(get(log_items[0], "snapshot-id") ?? std.json.Value.Null) == 2i64
+
+    let removed_ref = apply_result(trimmed, json(r#"[{"action":"remove-snapshot-ref","ref-name":"main"}]"#), 4000i64)
+    assert val_i64(get(removed_ref, "current-snapshot-id") ?? std.json.Value.Null) == -1i64
+    assert get(get(removed_ref, "refs") ?? std.json.Value.Null, "main") is .None
+
+    assert update_err_status(meta, json(r#"[{"action":"upgrade-format-version","format-version":1}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"set-current-schema","schema-id":99}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"set-current-schema","schema-id":-1}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":99}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1,"manifest-list":"s3://m1"}},{"action":"add-snapshot","snapshot":{"snapshot-id":1,"sequence-number":2,"timestamp-ms":2,"manifest-list":"s3://m2"}}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"sequence-number":5,"timestamp-ms":1,"manifest-list":"s3://m1"}},{"action":"add-snapshot","snapshot":{"snapshot-id":2,"parent-snapshot-id":1,"sequence-number":4,"timestamp-ms":2,"manifest-list":"s3://m2"}}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"nope"}]"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"{"action":"nope"}"#), 1i64) == 400u16
+    assert update_err_status(meta, json(r#"[{"action":"set-properties"}]"#), 1i64) == 0u16
+    assert update_err_status(meta, json(r#"[{"action":"add-schema","schema":[]}]"#), 1i64) == 400u16
+}
+
+test "filter_referenced_snapshots metadata_version and version prefixes" {
+    let meta = json(r#"{"refs":{"main":{"snapshot-id":2},"tag":{"snapshot-id":1}},"snapshots":[{"snapshot-id":1},{"snapshot-id":2},{"snapshot-id":3}]}"#)
+    let filtered = filter_referenced_snapshots(meta)
+    let snaps = items(get(filtered, "snapshots") ?? std.json.Value.Null)
+    assert snaps.len() == 2u64
+    assert val_i64(get(snaps[0], "snapshot-id") ?? std.json.Value.Null) == 1i64
+    assert val_i64(get(snaps[1], "snapshot-id") ?? std.json.Value.Null) == 2i64
+
+    assert metadata_version("s3://bucket/warehouse/metadata/00003-uuid.metadata.json") == 3i64
+    assert metadata_version("00012-abc.metadata.json") == 12i64
+    assert metadata_version("s3://b/00000-x.metadata.json") == 0i64
+    assert metadata_version("s3://b/v1.metadata.json") == -1i64
+    assert metadata_version("s3://b/00003-uuid.json") == -1i64
+    assert metadata_version("s3://b/-00003.metadata.json") == -1i64
+    assert metadata_version("s3://b/00003.metadata.json") == -1i64
+    assert metadata_version("s3://b/99999999999999999999999-x.metadata.json") == -1i64
+    assert metadata_version("s3://b/no-dash.json") == -1i64
+
+    assert format_metadata_version_prefix(0i64) == "00000"
+    assert format_metadata_version_prefix(1i64) == "00001"
+    assert format_metadata_version_prefix(123i64) == "00123"
+    assert format_metadata_version_prefix(123456i64) == "123456"
+    assert format_metadata_version_prefix(-5i64) == "00000"
+}
+
+test "rest path body namespace identifier and stage-create validation" {
+    assert is_rest_path("/iceberg/v1")
+    assert is_rest_path("/iceberg/v1/namespaces")
+    assert !is_rest_path("/iceberg/v1x")
+    assert !is_rest_path("/iceberg/v2/config")
+
+    let .Ok(ns) = validate_namespace_segment("sales") else { assert false; return }
+    assert ns == "sales"
+    assert err_status_str(validate_namespace_segment("")) == 400u16
+    assert err_status_str(validate_namespace_segment("   ")) == 400u16
+    let unit_ns = "sales\x1feu"
+    let err_unit = validate_namespace_segment(unit_ns)
+    assert err_status_str(err_unit) == 400u16
+    assert err_type_str(err_unit) == "BadRequestException"
+    match err_unit {
+        .Err(e) => assert e.message.contains("single-level"),
+        _ => assert false,
+    }
+
+    let parsed = match parse_request_body(r#"{"name":"t"}"#) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert val_str(get(parsed, "name") ?? std.json.Value.Null) == "t"
+    assert parse_request_body("") is .Err(_)
+    assert parse_request_body("{bad") is .Err(_)
+    assert parse_request_body("[]") is .Err(_)
+
+    let container = json(r#"{"source":{"namespace":["sales"],"name":"orders"}}"#)
+    let ident = match parse_table_identifier(container, "source") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert ident.0 == "sales" && ident.1 == "orders"
+    assert parse_table_identifier(container, "destination") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":[]}"#), "source") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":{"namespace":["a","b"],"name":"t"}}"#), "source") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":{"namespace":[],"name":"t"}}"#), "source") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":{"namespace":"a","name":"t"}}"#), "source") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":{"namespace":[1],"name":"t"}}"#), "source") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":{"namespace":["sales"],"name":" "}}"#), "source") is .Err(_)
+    assert parse_table_identifier(json(r#"{"source":{"namespace":["a\x1fb"],"name":"t"}}"#), "source") is .Err(_)
+
+    assert is_ok_unit(validate_stage_create(json(r#"{"name":"t"}"#)))
+    assert is_ok_unit(validate_stage_create(json(r#"{"stage-create":false}"#)))
+    assert err_status(validate_stage_create(json(r#"{"stage-create":null}"#))) == 400u16
+    assert err_type(validate_stage_create(json(r#"{"stage-create":null}"#))) == "required_field_is_null"
+    assert err_status(validate_stage_create(json(r#"{"stage-create":true}"#))) == 400u16
+    assert err_status(validate_stage_create(json(r#"{"stage-create":"yes"}"#))) == 400u16
+}
+
+test "uri percent decoding cursors and page bounds helpers" {
+    let parsed = match parse_s3_uri("s3://bucket/path/to/key.json") {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert parsed.0 == "bucket" && parsed.1 == "path/to/key.json"
+    let parsed_a = match parse_s3_uri("s3a://b/k") {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert parsed_a.0 == "b" && parsed_a.1 == "k"
+    let parsed_n = match parse_s3_uri("s3n://b/k") {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert parsed_n.0 == "b" && parsed_n.1 == "k"
+    assert parse_s3_uri("gs://b/k") is .None
+    assert parse_s3_uri("s3:///key") is .None
+    assert parse_s3_uri("s3://bucket/") is .None
+    assert parse_s3_uri("s3://bucket") is .None
+    assert parse_s3_uri("s3://bucket/a") is .Some(("bucket", "a"))
+
+    assert percent_decode_strict("a%20b%2Fc") is .Some("a b/c")
+    assert percent_decode_strict("plain") is .Some("plain")
+    assert percent_decode_strict("%zz") is .None
+    assert percent_decode_strict("%2") is .None
+    assert percent_decode_strict("abc%") is .None
+    assert percent_decode_strict("%FF") is .None
+
+    let cursor = encode_cursor("sales/orders")
+    assert decode_cursor(cursor) is .Some("sales/orders")
+    assert decode_cursor("***") is .None
+    assert page_bounds(10u64, .None) == (10u64, false)
+    assert page_bounds(10u64, .Some(4u64)) == (4u64, true)
+    assert page_bounds(10u64, .Some(10u64)) == (10u64, false)
+    assert page_bounds(10u64, .Some(0u64)) == (0u64, true)
+    assert page_bounds(0u64, .Some(5u64)) == (0u64, false)
+}
+
+test "rest response formatters include errors config namespaces pagination tables and credentials" {
+    let err_body = json(format_error_body(404u16, "NoSuchTableException", "missing"))
+    let err_obj = get(err_body, "error") ?? std.json.Value.Null
+    assert val_str(get(err_obj, "message") ?? std.json.Value.Null) == "missing"
+    assert val_str(get(err_obj, "type") ?? std.json.Value.Null) == "NoSuchTableException"
+    assert val_i64(get(err_obj, "code") ?? std.json.Value.Null) == 404i64
+
+    let config = json(format_config_response("arn%3Aprefix"))
+    assert get(config, "defaults") is .Some(_)
+    assert val_str(get(get(config, "overrides") ?? std.json.Value.Null, "prefix") ?? std.json.Value.Null) == "arn%3Aprefix"
+    let endpoints = items(get(config, "endpoints") ?? std.json.Value.Null)
+    assert endpoints.len() == 15u64
+    assert val_str(endpoints[11]) == "POST /v1/{prefix}/tables/rename"
+    assert val_str(endpoints[12]) == "POST /v1/{prefix}/transactions/commit"
+    assert val_str(endpoints[14]) == "POST /v1/{prefix}/namespaces/{namespace}/register"
+
+    let ns_resp = json(format_namespace_response("sales"))
+    let ns_list = items(get(ns_resp, "namespace") ?? std.json.Value.Null)
+    assert ns_list.len() == 1u64 && val_str(ns_list[0]) == "sales"
+    assert get(ns_resp, "properties") is .Some(_)
+
+    let names: Vec<str> = ["b", "a", "c"]
+    let page1 = match format_namespaces_page(names, .None, .Some(2u64)) {
+        .Ok(s) => json(s),
+        .Err(_) => { assert false; return }
+    }
+    let names1 = items(get(page1, "namespaces") ?? std.json.Value.Null)
+    assert names1.len() == 2u64
+    assert val_str(items(names1[0])[0]) == "a"
+    assert val_str(items(names1[1])[0]) == "b"
+    let token_v = get(page1, "next-page-token") ?? std.json.Value.Null
+    let token = val_str(token_v)
+    assert decode_cursor(token) is .Some("b")
+    let page2 = match format_namespaces_page(names, .Some(token), .Some(2u64)) {
+        .Ok(s) => json(s),
+        .Err(_) => { assert false; return }
+    }
+    let names2 = items(get(page2, "namespaces") ?? std.json.Value.Null)
+    assert names2.len() == 1u64
+    assert val_str(items(names2[0])[0]) == "c"
+    assert get(page2, "next-page-token") is .None
+    assert format_namespaces_page(names, .Some("bad***"), .Some(2u64)) is .Err(_)
+
+    let table_names: Vec<str> = ["orders", "items"]
+    let id_page1 = match format_identifiers_page("sales", table_names, .None, .Some(1u64)) {
+        .Ok(s) => json(s),
+        .Err(_) => { assert false; return }
+    }
+    let identifiers1 = items(get(id_page1, "identifiers") ?? std.json.Value.Null)
+    assert identifiers1.len() == 1u64
+    assert val_str(get(identifiers1[0], "name") ?? std.json.Value.Null) == "items"
+    assert val_str(items(get(identifiers1[0], "namespace") ?? std.json.Value.Null)[0]) == "sales"
+    let token2 = val_str(get(id_page1, "next-page-token") ?? std.json.Value.Null)
+    let id_page2 = match format_identifiers_page("sales", table_names, .Some(token2), .Some(1u64)) {
+        .Ok(s) => json(s),
+        .Err(_) => { assert false; return }
+    }
+    let identifiers2 = items(get(id_page2, "identifiers") ?? std.json.Value.Null)
+    assert identifiers2.len() == 1u64
+    assert val_str(get(identifiers2[0], "name") ?? std.json.Value.Null) == "orders"
+    assert get(id_page2, "next-page-token") is .None
+    assert format_identifiers_page("sales", table_names, .Some("bad***"), .None) is .Err(_)
+
+    let empty_cfg = json(build_table_s3_config("us-east-1", "AK", .None, "", false).encode())
+    assert get(empty_cfg, "client.region") is .None
+    let cfg = json(build_table_s3_config("us-east-1", "", .None, "http://localhost:9000", false).encode())
+    assert val_str(get(cfg, "client.region") ?? std.json.Value.Null) == "us-east-1"
+    assert val_str(get(cfg, "s3.endpoint") ?? std.json.Value.Null) == "http://localhost:9000"
+    assert val_str(get(cfg, "s3.path-style-access") ?? std.json.Value.Null) == "true"
+    assert val_str(get(cfg, "s3.access-key-id") ?? std.json.Value.Null) == "test"
+    assert val_str(get(cfg, "s3.secret-access-key") ?? std.json.Value.Null) == "test"
+    assert get(cfg, "s3.session-token") is .None
+    let cfg_tok = json(build_table_s3_config("us-east-1", "AK", .Some("tok"), "http://ep", true).encode())
+    assert val_str(get(cfg_tok, "s3.session-token") ?? std.json.Value.Null) == "tok"
+    let cfg_vend = json(build_table_s3_config("us-east-1", "", .None, "", true).encode())
+    assert val_str(get(cfg_vend, "s3.session-token") ?? std.json.Value.Null) == "iceberg-rest-session-token"
+    assert get(cfg_vend, "s3.endpoint") is .None
+
+    let meta = json(r#"{"format-version":2,"table-uuid":"u"}"#)
+    let load = json(format_load_table_result("s3://wh/metadata/00000-u.metadata.json", meta, "s3://wh", cfg, false))
+    assert val_str(get(load, "metadata-location") ?? std.json.Value.Null) == "s3://wh/metadata/00000-u.metadata.json"
+    assert get(load, "storage-credentials") is .None
+    assert get(get(load, "config") ?? std.json.Value.Null, "s3.endpoint") is .Some(_)
+    let load_vend = json(format_load_table_result("s3://wh/metadata/00000-u.metadata.json", meta, "s3://wh", cfg, true))
+    let creds = items(get(load_vend, "storage-credentials") ?? std.json.Value.Null)
+    assert creds.len() == 1u64
+    assert val_str(get(creds[0], "prefix") ?? std.json.Value.Null) == "s3://wh"
+    assert get(get(creds[0], "config") ?? std.json.Value.Null, "s3.endpoint") is .Some(_)
+
+    let commit = json(format_commit_table_result("s3://wh/metadata/00001-u.metadata.json", meta))
+    assert val_str(get(commit, "metadata-location") ?? std.json.Value.Null) == "s3://wh/metadata/00001-u.metadata.json"
+    assert get(commit, "metadata") is .Some(_)
+}

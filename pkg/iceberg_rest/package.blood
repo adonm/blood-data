@@ -1,0 +1,7 @@
+/// `iceberg_rest`: pure-Blood Apache Iceberg metadata builders/updaters and REST Catalog
+/// request/response helpers. Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "iceberg_rest"
+    version: "0.1.0"
+    caps: []
+}

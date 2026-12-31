@@ -1,0 +1,404 @@
+/// Pure Apache Iceberg REST Catalog request/response helpers, path/URI utilities, and
+/// table response formatters. State and HTTP transport live in the caller.
+namespace iceberg_rest
+
+priv const SINGLE_LEVEL_NS_MSG: str = "Amazon S3 Tables supports single-level namespaces only"
+priv const NO_STAGED_CREATE_MSG: str = "Amazon S3 Tables does not support staged table creation (stage-create): create the table, then commit to it"
+
+// =============================================================================
+// Path, Body, Namespace, and Identifier Helpers
+// =============================================================================
+
+/// Returns true for the standard Iceberg REST prefix (`/iceberg/v1` and below).
+pub fn is_rest_path(path: str) -> bool {
+    path == "/iceberg/v1" || path.starts_with("/iceberg/v1/")
+}
+
+priv fn contains_unit_sep(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0x1Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates that a decoded Iceberg namespace segment is single-level (no `0x1F` separator).
+pub fn validate_namespace_segment(ns: str) -> std.Result<str, Error> {
+    if contains_unit_sep(ns) {
+        return .Err(iceberg_meta_bad("$SINGLE_LEVEL_NS_MSG: $ns"))
+    }
+    if ns.trim().is_empty() {
+        return .Err(iceberg_meta_bad("Namespace name is required"))
+    }
+    .Ok(ns.clone())
+}
+
+/// Parses and validates a JSON request body as an object.
+pub fn parse_request_body(raw: str) -> std.Result<std.json.Value, Error> {
+    if raw.is_empty() {
+        return .Err(iceberg_meta_bad("A request body is required"))
+    }
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err(iceberg_meta_bad("Invalid JSON request body")),
+    }
+    if !parsed.is_object() {
+        return .Err(iceberg_meta_bad("Request body must be a JSON object"))
+    }
+    .Ok(move parsed)
+}
+
+/// Parses a `{"namespace":["ns"],"name":"table"}` table identifier object.
+pub fn parse_table_identifier(
+    container: std.json.Value,
+    field_name: str,
+) -> std.Result<(str, str), Error> {
+    let .Some(ident) = dom_obj_get(container, field_name) else {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    if !ident.is_object() {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    let .Some(ns_v) = dom_obj_get(ident, "namespace") else {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    if !ns_v.is_array() {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    let ns_items = dom_list_items(ns_v)
+    if ns_items.len() > 1u64 {
+        return .Err(iceberg_meta_bad(SINGLE_LEVEL_NS_MSG))
+    }
+    if ns_items.len() != 1u64 {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    let .Some(ns_raw) = ns_items[0].as_str() else {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    let .Some(name) = dom_obj_str(ident, "name") else {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    if ns_raw.trim().is_empty() || name.trim().is_empty() {
+        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
+    }
+    let ns = match validate_namespace_segment(ns_raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((ns, name))
+}
+
+/// Rejects unsupported `stage-create` values (only absent/false are allowed).
+pub fn validate_stage_create(body: std.json.Value) -> std.Result<(), Error> {
+    if !dom_obj_has(body, "stage-create") {
+        return .Ok(())
+    }
+    let .Some(sc_val) = dom_obj_get(body, "stage-create") else {
+        return .Err(Error {
+            status: 400u16,
+            error_type: "required_field_is_null",
+            message: "stage-create is a required field and cannot be null",
+        })
+    }
+    if sc_val.is_null() {
+        return .Err(Error {
+            status: 400u16,
+            error_type: "required_field_is_null",
+            message: "stage-create is a required field and cannot be null",
+        })
+    }
+    let .Some(staged) = sc_val.as_bool() else {
+        return .Err(iceberg_meta_bad("Cannot parse to a boolean value: stage-create: ${sc_val.encode()}"))
+    }
+    if staged {
+        return .Err(iceberg_meta_bad(NO_STAGED_CREATE_MSG))
+    }
+    .Ok(())
+}
+
+// =============================================================================
+// URI / Percent-Decoding / Cursor / Pagination Helpers
+// =============================================================================
+
+/// Parses `s3://<bucket>/<key>` (or `s3a://`, `s3n://`) into `(bucket, key)`.
+pub fn parse_s3_uri(uri: str) -> Option<(str, str)> {
+    let rest = if uri.starts_with("s3://") {
+        uri[5u64..uri.len()].clone()
+    } else if uri.starts_with("s3a://") {
+        uri[6u64..uri.len()].clone()
+    } else if uri.starts_with("s3n://") {
+        uri[6u64..uri.len()].clone()
+    } else {
+        return .None
+    }
+    let slash = rest.find("/") catch { std.NotFound { .. } => return .None }
+    if slash == 0u64 || slash + 1u64 >= rest.len() {
+        return .None
+    }
+    let bucket = rest[0..slash].clone()
+    let key = rest[slash + 1u64..rest.len()].clone()
+    .Some((bucket, key))
+}
+
+/// Strict percent-decoding: rejects malformed `%XX` sequences with `.None`.
+pub fn percent_decode_strict(s: str) -> Option<str> {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == '%' {
+            if i + 2u64 >= n {
+                return .None
+            }
+            let hi = std.enc.HEX_VALUES[raw[i + 1u64].to_u64()]
+            let lo = std.enc.HEX_VALUES[raw[i + 2u64].to_u64()]
+            if hi == 255u8 || lo == 255u8 {
+                return .None
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+/// Encodes a pagination cursor safely as URL-safe unpadded Base64.
+pub fn encode_cursor(raw: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(raw), .UrlNoPad)
+}
+
+/// Decodes a pagination cursor from URL-safe unpadded Base64.
+pub fn decode_cursor(token: str) -> Option<str> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(token), .UrlNoPad) catch {
+        std.Malformed { .. } => return .None
+    }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Computes the number of items to return and whether another page remains.
+pub fn page_bounds(total: u64, page_size_opt: Option<u64>) -> (u64, bool) {
+    let limit = page_size_opt ?? total
+    let take = if limit < total { limit } else { total }
+    (take, total > take)
+}
+
+priv fn write_str_list(mut w: std.json.Writer, items: Vec<str>) {
+    w.begin_array()
+    for item in items {
+        w.str(item)
+    }
+    w.end_array()
+}
+
+priv fn filter_after_token(sorted: Vec<str>, page_token: Option<str>) -> std.Result<Vec<str>, Error> {
+    let filtered: Vec<str> = []
+    if page_token is .Some(tok) {
+        let .Some(after) = decode_cursor(tok) else {
+            return .Err(iceberg_meta_bad("Invalid pageToken"))
+        }
+        for name in sorted {
+            if name.cmp(after) is .Greater {
+                filtered.push(name.clone())
+            }
+        }
+    } else {
+        for name in sorted {
+            filtered.push(name.clone())
+        }
+    }
+    .Ok(filtered)
+}
+
+/// Formats a paginated `GET /namespaces` response body.
+pub fn format_namespaces_page(
+    names: Vec<str>,
+    page_token: Option<str>,
+    page_size: Option<u64>,
+) -> std.Result<str, Error> {
+    let sorted = names.clone()
+    sorted.sort()
+    let filtered = match filter_after_token(sorted, page_token) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let (take, has_more) = page_bounds(filtered.len(), page_size)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("namespaces")
+    w.begin_array()
+    let last_name = ""
+    for i in 0..take {
+        last_name = filtered[i].clone()
+        write_str_list(mut w, [filtered[i].clone()])
+    }
+    w.end_array()
+    if has_more && !last_name.is_empty() {
+        w.field_str("next-page-token", encode_cursor(last_name))
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Formats a paginated `GET /namespaces/{namespace}/tables` response body.
+pub fn format_identifiers_page(
+    ns_name: str,
+    names: Vec<str>,
+    page_token: Option<str>,
+    page_size: Option<u64>,
+) -> std.Result<str, Error> {
+    let sorted = names.clone()
+    sorted.sort()
+    let filtered = match filter_after_token(sorted, page_token) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let (take, has_more) = page_bounds(filtered.len(), page_size)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("identifiers")
+    w.begin_array()
+    let last_name = ""
+    for i in 0..take {
+        last_name = filtered[i].clone()
+        w.begin_object()
+        w.key("namespace")
+        write_str_list(mut w, [ns_name.clone()])
+        w.field_str("name", filtered[i])
+        w.end_object()
+    }
+    w.end_array()
+    if has_more && !last_name.is_empty() {
+        w.field_str("next-page-token", encode_cursor(last_name))
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// =============================================================================
+// REST Response Formatting Helpers
+// =============================================================================
+
+/// Formats an Apache Iceberg REST Catalog `ErrorModel` JSON response body.
+pub fn format_error_body(status: u16, error_type: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("message", message)
+    w.field_str("type", error_type)
+    w.field_u64("code", status.to_u64())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Formats the `GET /config` catalog response body for an encoded warehouse prefix.
+pub fn format_config_response(encoded_prefix: str) -> str {
+    let endpoints: Vec<str> = [
+        "GET /v1/{prefix}/namespaces",
+        "POST /v1/{prefix}/namespaces",
+        "GET /v1/{prefix}/namespaces/{namespace}",
+        "HEAD /v1/{prefix}/namespaces/{namespace}",
+        "DELETE /v1/{prefix}/namespaces/{namespace}",
+        "GET /v1/{prefix}/namespaces/{namespace}/tables",
+        "POST /v1/{prefix}/namespaces/{namespace}/tables",
+        "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "POST /v1/{prefix}/tables/rename",
+        "POST /v1/{prefix}/transactions/commit",
+        "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/metrics",
+        "POST /v1/{prefix}/namespaces/{namespace}/register",
+    ]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("defaults")
+    w.begin_object()
+    w.end_object()
+    w.key("overrides")
+    w.begin_object()
+    w.field_str("prefix", encoded_prefix)
+    w.end_object()
+    w.key("endpoints")
+    write_str_list(mut w, endpoints)
+    w.end_object()
+    w.finish()
+}
+
+/// Formats a `GET /namespaces/{namespace}` response body.
+pub fn format_namespace_response(ns_name: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("namespace")
+    write_str_list(mut w, [ns_name.clone()])
+    w.key("properties")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the `config` map returned by LoadTable / CreateTable for S3 access.
+pub fn build_table_s3_config(
+    aws_region: str,
+    access_key_id: str,
+    session_token: Option<str>,
+    s3_endpoint: str,
+    vended: bool,
+) -> std.json.Value {
+    let b = std.json.object()
+    if s3_endpoint.is_empty() && !vended {
+        return b.finish()
+    }
+    b.push("client.region", dom_str(aws_region))
+    if !s3_endpoint.is_empty() {
+        b.push("s3.endpoint", dom_str(s3_endpoint))
+        b.push("s3.path-style-access", dom_str("true"))
+    }
+    let akid = if access_key_id.is_empty() { "test" } else { access_key_id }
+    b.push("s3.access-key-id", dom_str(akid))
+    b.push("s3.secret-access-key", dom_str("test"))
+    if session_token is .Some(tok) {
+        b.push("s3.session-token", dom_str(tok))
+    } else if vended {
+        b.push("s3.session-token", dom_str("iceberg-rest-session-token"))
+    }
+    b.finish()
+}
+
+/// Formats a LoadTable / CreateTable response body, optionally with vended storage credentials.
+pub fn format_load_table_result(
+    meta_location: str,
+    meta: std.json.Value,
+    warehouse_location: str,
+    config: std.json.Value,
+    vended: bool,
+) -> str {
+    let b = std.json.object()
+    b.push("metadata-location", dom_str(meta_location))
+    b.push("metadata", meta)
+    b.push("config", config)
+    if vended {
+        let cred = std.json.object()
+        cred.push("prefix", dom_str(warehouse_location))
+        cred.push("config", config)
+        b.push("storage-credentials", dom_list([cred.finish()]))
+    }
+    b.finish().encode()
+}
+
+/// Formats a CommitTable response body.
+pub fn format_commit_table_result(meta_location: str, meta: std.json.Value) -> str {
+    let b = std.json.object()
+    b.push("metadata-location", dom_str(meta_location))
+    b.push("metadata", meta)
+    b.finish().encode()
+}
