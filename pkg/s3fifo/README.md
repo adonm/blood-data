@@ -14,7 +14,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: [.Clock, .Scheduler]`, 
 
 ## Installation
 
-Add `s3fifo` to your Blood package (targets Blood `v0.0.25`):
+Add `s3fifo` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
 blood pkg add --name s3fifo --path pkg/s3fifo github:adonm/blood-data@v0.1.0

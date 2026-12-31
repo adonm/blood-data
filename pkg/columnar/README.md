@@ -11,7 +11,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime depen
 
 ## Installation
 
-Add `columnar` to your Blood package (targets Blood `v0.0.25`):
+Add `columnar` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
 blood pkg add --name columnar --path pkg/columnar github:adonm/blood-data@v0.1.0

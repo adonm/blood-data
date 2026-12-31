@@ -88,14 +88,14 @@ priv fn build_float16_stream(
     codec: ArrowIpcCodec,
 ) -> Vec<u8> fails { Error } {
     let u16_schema = arrow.Schema.new([arrow.Field.new("half_val", arrow.DataType.UInt16, true)])
-    let bld = arrow.UInt16Builder.with_capacity(bits_vals.len())
+    let bld = arrow.PrimitiveBuilder.with_capacity<u16>(bits_vals.len())
     for i in 0..bits_vals.len() {
         match bits_vals[i] {
             .Some(v) => bld.append(v)
             .None => bld.append_null()
         }
     }
-    let arr = arrow.UInt16Builder.finish(move bld)
+    let arr = arrow.PrimitiveBuilder.finish(move bld)
     let batch = try { arrow.RecordBatch.new(u16_schema.clone(), [move arr])? } catch {
         e => fail .Arrow { message: std.text.show(e) }
     }
@@ -525,35 +525,35 @@ test "read_arrow_ipc_stream_strict decodes all scalar arrow types cleanly" {
         arrow.Field.new("dec128", arrow.DataType.Decimal128 { precision: 10u8, scale: 2i8 }, true),
     ])
 
-    let bi8 = arrow.Int8Builder.with_capacity(2)
+    let bi8 = arrow.PrimitiveBuilder.with_capacity<i8>(2)
     bi8.append(-12i8)
     bi8.append_null()
 
-    let bi16 = arrow.Int16Builder.with_capacity(2)
+    let bi16 = arrow.PrimitiveBuilder.with_capacity<i16>(2)
     bi16.append(-1200i16)
     bi16.append(300i16)
 
-    let bi32 = arrow.Int32Builder.with_capacity(2)
+    let bi32 = arrow.PrimitiveBuilder.with_capacity<i32>(2)
     bi32.append(100_000i32)
     bi32.append(-5i32)
 
-    let bu8 = arrow.UInt8Builder.with_capacity(2)
+    let bu8 = arrow.PrimitiveBuilder.with_capacity<u8>(2)
     bu8.append(250u8)
     bu8.append(0u8)
 
-    let bu16 = arrow.UInt16Builder.with_capacity(2)
+    let bu16 = arrow.PrimitiveBuilder.with_capacity<u16>(2)
     bu16.append(60_000u16)
     bu16.append(1u16)
 
-    let bu32 = arrow.UInt32Builder.with_capacity(2)
+    let bu32 = arrow.PrimitiveBuilder.with_capacity<u32>(2)
     bu32.append(3_000_000_000u32)
     bu32.append(2u32)
 
-    let bu64 = arrow.UInt64Builder.with_capacity(2)
+    let bu64 = arrow.PrimitiveBuilder.with_capacity<u64>(2)
     bu64.append(9_000_000_000u64)
     bu64.append(3u64)
 
-    let bf32 = arrow.Float32Builder.with_capacity(2)
+    let bf32 = arrow.PrimitiveBuilder.with_capacity<f32>(2)
     bf32.append(1.5f32)
     bf32.append(-2.25f32)
 
@@ -566,36 +566,36 @@ test "read_arrow_ipc_stream_strict decodes all scalar arrow types cleanly" {
     bfsb.append_null()
 
     // Date64: 1970-01-02 (86_400_000 ms -> day 1) and 1969-12-31 (-86_400_000 ms -> day -1)
-    let bd64 = arrow.Int64Builder.with_capacity(2)
+    let bd64 = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bd64.append(86_400_000i64)
     bd64.append(-86_400_000i64)
 
-    let bt32s = arrow.Int32Builder.with_capacity(2)
+    let bt32s = arrow.PrimitiveBuilder.with_capacity<i32>(2)
     bt32s.append(3661i32)
     bt32s.append(0i32)
 
-    let bt32ms = arrow.Int32Builder.with_capacity(2)
+    let bt32ms = arrow.PrimitiveBuilder.with_capacity<i32>(2)
     bt32ms.append(3_661_500i32)
     bt32ms.append(3_661_005i32)
 
-    let bt64us = arrow.Int64Builder.with_capacity(2)
+    let bt64us = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bt64us.append(3_661_123_456i64)
     bt64us.append(0i64)
 
-    let bt64ns = arrow.Int64Builder.with_capacity(2)
+    let bt64ns = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bt64ns.append(3_661_000_000_789i64)
     bt64ns.append(0i64)
 
-    let bts_s = arrow.Int64Builder.with_capacity(2)
+    let bts_s = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bts_s.append(1_700_000_000i64)
     bts_s.append(-10i64)
 
-    let bts_ms = arrow.Int64Builder.with_capacity(2)
+    let bts_ms = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bts_ms.append(1_700_000_000_123i64)
     bts_ms.append(0i64)
 
     // Nanosecond timestamps aligned to exact microseconds (...000 ns) -> lossless!
-    let bts_ns = arrow.Int64Builder.with_capacity(2)
+    let bts_ns = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bts_ns.append(1_700_000_000_123_456_000i64)
     bts_ns.append(-5_000i64)
 
@@ -614,24 +614,24 @@ test "read_arrow_ipc_stream_strict decodes all scalar arrow types cleanly" {
     )?)
 
     let batch = arrow.RecordBatch.new(aschema.clone(), [
-        arrow.Int8Builder.finish(move bi8),
-        arrow.Int16Builder.finish(move bi16),
-        arrow.Int32Builder.finish(move bi32),
-        arrow.UInt8Builder.finish(move bu8),
-        arrow.UInt16Builder.finish(move bu16),
-        arrow.UInt32Builder.finish(move bu32),
-        arrow.UInt64Builder.finish(move bu64),
-        arrow.Float32Builder.finish(move bf32),
+        arrow.PrimitiveBuilder.finish(move bi8),
+        arrow.PrimitiveBuilder.finish(move bi16),
+        arrow.PrimitiveBuilder.finish(move bi32),
+        arrow.PrimitiveBuilder.finish(move bu8),
+        arrow.PrimitiveBuilder.finish(move bu16),
+        arrow.PrimitiveBuilder.finish(move bu32),
+        arrow.PrimitiveBuilder.finish(move bu64),
+        arrow.PrimitiveBuilder.finish(move bf32),
         arrow.LargeStringBuilder.finish(move bls),
         arrow.FixedSizeBinaryBuilder.finish(move bfsb),
-        arrow.Int64Builder.finish_as(move bd64, arrow.DataType.Date64)?,
-        arrow.Int32Builder.finish_as(move bt32s, arrow.DataType.Time32 { unit: .Second })?,
-        arrow.Int32Builder.finish_as(move bt32ms, arrow.DataType.Time32 { unit: .Millisecond })?,
-        arrow.Int64Builder.finish_as(move bt64us, arrow.DataType.Time64 { unit: .Microsecond })?,
-        arrow.Int64Builder.finish_as(move bt64ns, arrow.DataType.Time64 { unit: .Nanosecond })?,
-        arrow.Int64Builder.finish_as(move bts_s, arrow.DataType.Timestamp { unit: .Second, timezone: .Some("UTC") })?,
-        arrow.Int64Builder.finish_as(move bts_ms, arrow.DataType.Timestamp { unit: .Millisecond, timezone: .None })?,
-        arrow.Int64Builder.finish_as(move bts_ns, arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None })?,
+        arrow.PrimitiveBuilder.finish_as(move bd64, arrow.DataType.Date64)?,
+        arrow.PrimitiveBuilder.finish_as(move bt32s, arrow.DataType.Time32 { unit: .Second })?,
+        arrow.PrimitiveBuilder.finish_as(move bt32ms, arrow.DataType.Time32 { unit: .Millisecond })?,
+        arrow.PrimitiveBuilder.finish_as(move bt64us, arrow.DataType.Time64 { unit: .Microsecond })?,
+        arrow.PrimitiveBuilder.finish_as(move bt64ns, arrow.DataType.Time64 { unit: .Nanosecond })?,
+        arrow.PrimitiveBuilder.finish_as(move bts_s, arrow.DataType.Timestamp { unit: .Second, timezone: .Some("UTC") })?,
+        arrow.PrimitiveBuilder.finish_as(move bts_ms, arrow.DataType.Timestamp { unit: .Millisecond, timezone: .None })?,
+        arrow.PrimitiveBuilder.finish_as(move bts_ns, arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None })?,
         move a_dec,
     ])?
 
@@ -734,11 +734,11 @@ test "read_arrow_ipc_stream_strict rejects unsupported and lossy arrow types wit
     let ts_ns_schema = arrow.Schema.new([
         arrow.Field.new("ts_ns", arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None }, true),
     ])
-    let bts = arrow.Int64Builder.with_capacity(2)
+    let bts = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bts.append(1_700_000_000_000_000_000i64)
     bts.append(1_700_000_000_000_000_789i64)
     let ts_batch = arrow.RecordBatch.new(ts_ns_schema.clone(), [
-        arrow.Int64Builder.finish_as(move bts, arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None })?,
+        arrow.PrimitiveBuilder.finish_as(move bts, arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None })?,
     ])?
     let ts_stream = write_arrow_batches_stream(ts_ns_schema, [move ts_batch], .None)?
     let r4 = try read_arrow_ipc_stream_strict(ts_stream.view_of())
@@ -831,10 +831,10 @@ test "read_arrow_ipc_stream_strict decodes multi-batch largebinary dictionary an
         move dict_vals,
     )?)
 
-    let bdur = arrow.Int64Builder.with_capacity(2)
+    let bdur = arrow.PrimitiveBuilder.with_capacity<i64>(2)
     bdur.append(250i64)
     bdur.append_null()
-    let a_dur = arrow.Int64Builder.finish_as(move bdur, arrow.DataType.Duration { unit: .Millisecond })?
+    let a_dur = arrow.PrimitiveBuilder.finish_as(move bdur, arrow.DataType.Duration { unit: .Millisecond })?
 
     let batch = arrow.RecordBatch.new(aschema.clone(), [move a_lbin, move a_dict, move a_dur])?
     let dstream = write_arrow_batches_stream(aschema, [move batch], .Zstd)?
