@@ -74,7 +74,7 @@ priv fn build_raw_single_field_stream(
 
     let out = std.bytes.Bytes.new()
     let empty_body: [u8] = fb_bytes[0u64..0u64]
-    let _ = arrow.write_encapsulated_message(mut out, fb_bytes, empty_body, 8u64)?
+    let _ = arrow.write_encapsulated_message(mut out, fb_bytes, empty_body, .Align8)?
     out.push_u32_le(0xFFFF_FFFFu32)
     out.push_u32_le(0u32)
     std.bytes.Bytes.into_vec(move out)
@@ -150,7 +150,7 @@ priv fn build_float16_stream(
     let out = std.bytes.Bytes.new()
     let empty_body: [u8] = fb_bytes[0u64..0u64]
     try {
-        let _ = arrow.write_encapsulated_message(mut out, fb_bytes, empty_body, 8u64)?
+        let _ = arrow.write_encapsulated_message(mut out, fb_bytes, empty_body, .Align8)?
     } catch {
         e => fail .Arrow { message: std.text.show(e) }
     }
@@ -427,8 +427,8 @@ test "write_arrow_batches_stream emits exact flight sql int32 uint8 list<utf8> n
         arrow.Field.new("tags", arrow.DataType.List { item: Box.new(item_field.clone()) }, false),
     ])
 
-    let c_code = arrow.Array.from_i32s([100i32, 200i32])
-    let c_flags = arrow.Array.from_u8s([1u8, 7u8])
+    let c_code = arrow.Array.from_slice<i32>([100i32, 200i32])
+    let c_flags = arrow.Array.from_slice<u8>([1u8, 7u8])
     let off_b = std.bytes.Bytes.new()
     off_b.push_u32_le(0u32)
     off_b.push_u32_le(2u32)
@@ -788,7 +788,7 @@ test "read_arrow_ipc_stream_strict decodes multi-batch largebinary dictionary an
     }
     let aschema = arrow.Schema.new([
         arrow.Field.new("lbin", arrow.DataType.LargeBinary, true),
-        arrow.Field.new_dict("cat", move dict_dt, true, 0i64),
+        arrow.Field.new("cat", move dict_dt, true, .Some(0i64)),
         arrow.Field.new("dur_ms", arrow.DataType.Duration { unit: .Millisecond }, true),
     ])
 

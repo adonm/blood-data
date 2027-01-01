@@ -585,7 +585,7 @@ priv fn chunk_to_record_batch(
     for c in 0..ch.columns.len() {
         arrs.push(column_to_arrow_array(ch.columns[c], schema.columns[c].ty)?)
     }
-    try { arrow.RecordBatch.with_row_count(aschema.clone(), move arrs, ch.row_count)? } catch {
+    try { arrow.RecordBatch.new(aschema.clone(), move arrs, .Some(ch.row_count))? } catch {
         e => fail .Arrow { message: std.text.show(e) }
     }
 }
@@ -604,10 +604,10 @@ pub fn write_arrow_ipc_stream(
 ) -> Vec<u8> fails { Error } {
     let aschema = schema_to_arrow_schema(schema)
     let opts = arrow.IpcWriteOptions {
-        alignment: 8u64,
+        alignment: .Align8,
         compression: codec_to_arrow_compression(codec),
     }
-    let writer = try { arrow.StreamWriter.with_options(aschema.clone(), opts)? } catch {
+    let writer = try { arrow.StreamWriter.new(aschema.clone(), opts)? } catch {
         e => fail .Arrow { message: std.text.show(e) }
     }
     for i in 0..chunks.len() {
@@ -692,10 +692,10 @@ pub fn write_arrow_batches_stream(
     codec: ArrowIpcCodec,
 ) -> Vec<u8> fails { Error } {
     let opts = arrow.IpcWriteOptions {
-        alignment: 8u64,
+        alignment: .Align8,
         compression: codec_to_arrow_compression(codec),
     }
-    let bytes = try { arrow.write_stream_with(schema, batches, opts)? } catch {
+    let bytes = try { arrow.write_stream(schema, batches, opts)? } catch {
         e => fail .Arrow { message: std.text.show(e) }
     }
     std.bytes.Bytes.into_vec(move bytes)
@@ -1172,7 +1172,7 @@ priv fn read_batches_with_float16_subst(
             }
             let .Some(db) = db_opt else { fail .Arrow { message: "missing DictionaryBatch table" } }
             try {
-                arrow.apply_dictionary_batch_ipc(decode_schema, db, body, opts, mut scratch, mut dicts)?
+                arrow.apply_dictionary_batch_ipc(decode_schema, db, body, mut scratch, mut dicts, opts)?
             } catch {
                 e => fail .Arrow { message: std.text.show(e) }
             }
@@ -1182,7 +1182,7 @@ priv fn read_batches_with_float16_subst(
             }
             let .Some(rb) = rb_opt else { fail .Arrow { message: "missing RecordBatch table" } }
             let batch = try {
-                arrow.decode_record_batch_ipc(decode_schema, rb, body, opts, mut scratch, dicts.view_of())?
+                arrow.decode_record_batch_ipc(decode_schema, rb, body, dicts.view_of(), mut scratch, opts)?
             } catch {
                 e => fail .Arrow { message: std.text.show(e) }
             }
@@ -1219,7 +1219,7 @@ pub fn read_arrow_ipc_stream_strict(
         )?
         (plan.decode_schema.clone(), move bs)
     } else {
-        try { arrow.read_stream_with(data, opts)? } catch {
+        try { arrow.read_stream(data, opts)? } catch {
             arrow.Error.UnsupportedType => {
                 fail .Unsupported { message: "UNSUPPORTED_ARROW_TYPE: unsupported Arrow type in IPC stream" }
             }
