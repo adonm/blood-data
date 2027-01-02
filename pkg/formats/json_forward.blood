@@ -1,0 +1,155 @@
+namespace formats
+
+// ============================================================================
+// Backward-compatible forwarding wrappers over the pure `json_ops` package.
+// All existing `formats.json_*` / `formats.read_json_bytes_with_options`
+// signatures and behavior are preserved for callers in this package.
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct JsonReadOptions {
+    pub format: str = "auto"
+    pub records: str = "auto"
+    pub columns: Vec<(str, str)> = []
+    pub auto_detect: bool = true
+    pub ignore_errors: bool = false
+    pub compression: str = "auto"
+    pub case_insensitive_keys: bool = false
+    pub maximum_depth: i64 = -1
+    pub file_row_number: bool = false
+}
+
+pub fn JsonReadOptions.default() -> JsonReadOptions {
+    JsonReadOptions {}
+}
+
+priv fn to_json_ops_read_options(move o: JsonReadOptions) -> json_ops.JsonReadOptions {
+    json_ops.JsonReadOptions {
+        format: o.format,
+        records: o.records,
+        columns: o.columns,
+        auto_detect: o.auto_detect,
+        ignore_errors: o.ignore_errors,
+        compression: o.compression,
+        case_insensitive_keys: o.case_insensitive_keys,
+        maximum_depth: o.maximum_depth,
+        file_row_number: o.file_row_number,
+    }
+}
+
+pub fn json_path_is_valid(path: str) -> bool {
+    json_ops.json_path_is_valid(path)
+}
+
+pub fn json_valid(s: str) -> bool {
+    json_ops.json_valid(s)
+}
+
+pub fn json_exists(s: str, path: str) -> bool {
+    json_ops.json_exists(s, path)
+}
+
+pub fn json_exists_multi(s: str, path: str) -> Option<str> {
+    json_ops.json_exists_multi(s, path)
+}
+
+pub fn json_type(s: str, path_opt: Option<str>) -> Option<str> {
+    json_ops.json_type(s, path_opt)
+}
+
+pub fn json_keys(s: str, path_opt: Option<str>) -> Option<str> {
+    json_ops.json_keys(s, path_opt)
+}
+
+pub fn json_array_length(s: str, path_opt: Option<str>) -> Option<i64> {
+    json_ops.json_array_length(s, path_opt)
+}
+
+pub fn json_array_length_list(s: str, path: str) -> Option<str> {
+    json_ops.json_array_length_list(s, path)
+}
+
+pub fn json_structure(s: str) -> Option<str> {
+    json_ops.json_structure(s)
+}
+
+pub fn json_extract_raw(s: str, path: str) -> Option<str> {
+    json_ops.json_extract_raw(s, path)
+}
+
+pub fn json_extract_unquoted(s: str, path: str) -> Option<str> {
+    json_ops.json_extract_unquoted(s, path)
+}
+
+pub fn json_extract_raw_checked(s: str, path: str) -> Result<Option<str>, str> {
+    json_ops.json_extract_raw_checked(s, path)
+}
+
+pub fn json_extract_unquoted_checked(s: str, path: str) -> Result<Option<str>, str> {
+    json_ops.json_extract_unquoted_checked(s, path)
+}
+
+pub fn json_pretty(s: str) -> Result<str, str> {
+    json_ops.json_pretty(s)
+}
+
+pub fn json_array_elements(s: str) -> Vec<str> {
+    json_ops.json_array_elements(s)
+}
+
+pub fn json_each_entries(s: str) -> Vec<(str, str, str)> {
+    json_ops.json_each_entries(s)
+}
+
+pub fn json_object_from_pairs(pairs: [(str, str)]) -> str {
+    json_ops.json_object_from_pairs(pairs)
+}
+
+pub fn json_array_from_raw(items: [str]) -> str {
+    json_ops.json_array_from_raw(items)
+}
+
+pub fn json_merge_patch(target: str, patch: str) -> str {
+    json_ops.json_merge_patch(target, patch)
+}
+
+pub fn json_deep_merge(target: str, patch: str) -> Option<str> {
+    json_ops.json_deep_merge(target, patch)
+}
+
+pub fn json_normalize(s: str) -> Option<str> {
+    json_ops.json_normalize(s)
+}
+
+pub fn json_strip_nulls(s: str) -> str {
+    json_ops.json_strip_nulls(s)
+}
+
+pub fn json_set(doc: str, path: str, val_json: str) -> Result<str, str> {
+    json_ops.json_set(doc, path, val_json)
+}
+
+pub fn json_insert(doc: str, path: str, val_json: str) -> Result<str, str> {
+    json_ops.json_insert(doc, path, val_json)
+}
+
+pub fn json_replace(doc: str, path: str, val_json: str) -> Result<str, str> {
+    json_ops.json_replace(doc, path, val_json)
+}
+
+pub fn json_remove(doc: str, path: str) -> Result<str, str> {
+    json_ops.json_remove(doc, path)
+}
+
+pub fn json_remove_opt(doc: str, path: str) -> Result<Option<str>, str> {
+    json_ops.json_remove_opt(doc, path)
+}
+
+pub fn read_json_bytes_with_options(
+    data: [u8],
+    options: JsonReadOptions,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { Error } {
+    json_ops.read_json_bytes_with_options(data, to_json_ops_read_options(options.clone())) catch {
+        json_ops.Error.Json { message } => fail .Json { message }
+    }
+}

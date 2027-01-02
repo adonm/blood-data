@@ -1,4 +1,56 @@
-namespace formats
+namespace json_ops
+
+/// Error type for pure JSON operations.
+@derive(Eq, Show)
+pub enum Error {
+    Json { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Json { message } => "json error: $message"
+    }
+}
+
+/// Transparently decompress gzip or zstd buffers based on `compression`
+/// or magic bytes (`1F 8B` for gzip, `28 B5 2F FD` / skippable frame for zstd).
+priv fn decompress_by_format_or_magic(data: [u8], compression: str) -> Vec<u8> fails { Error } {
+    let comp = json_to_lower(compression.trim())
+    let is_gzip_magic = data.len() >= 2 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8
+    let is_zstd_magic = data.len() >= 4
+        && ((data[0] == 0x28u8 && data[1] == 0xB5u8 && data[2] == 0x2Fu8 && data[3] == 0xFDu8)
+            || ((data[0] & 0xF0u8) == 0x50u8 && data[1] == 0x2Au8 && data[2] == 0x4Du8 && data[3] == 0x18u8))
+    let max_out: u64 = 256 * 1024 * 1024
+    if comp == "gzip" || comp == "gz" {
+        if !is_gzip_magic {
+            fail .Json { message: "Invalid Input Error: Input is not a GZIP stream" }
+        }
+        return try { std.compress.gzip.decompress(data, max_out)? } catch {
+            e => fail .Json { message: "Invalid Input Error: Unexpected end of GZIP stream (${std.text.show(e)})" }
+        }
+    }
+    if (comp.is_empty() || comp == "auto") && is_gzip_magic {
+        return try { std.compress.gzip.decompress(data, max_out)? } catch {
+            e => fail .Json { message: "Invalid Input Error: Unexpected end of GZIP stream (${std.text.show(e)})" }
+        }
+    }
+    if comp == "zstd" || comp == "zst" {
+        if !is_zstd_magic {
+            fail .Json { message: "Invalid Input Error: Input is not a zstd stream" }
+        }
+        return try { std.compress.zstd.decompress(data, max_out)? } catch {
+            e => fail .Json { message: "Invalid Input Error: Unexpected end of zstd stream (${std.text.show(e)})" }
+        }
+    }
+    if (comp.is_empty() || comp == "auto") && is_zstd_magic {
+        return try { std.compress.zstd.decompress(data, max_out)? } catch {
+            e => fail .Json { message: "Invalid Input Error: Unexpected end of zstd stream (${std.text.show(e)})" }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+    out
+}
 
 // ============================================================================
 // Pure-Blood DuckDB JSON Extension Scalar & Reader Helpers
@@ -37,6 +89,71 @@ priv fn json_to_lower(s: str) -> str {
         if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
     }
     out.to_str() ?? s.clone()
+}
+
+priv fn json_to_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_csv_sql_type(raw: str) -> Option<columnar.LogicalType> {
+    let up = json_to_upper(raw.trim())
+    if up.is_empty() { return .None }
+    if up.ends_with("[]") {
+        return .Some(.Varchar)
+    }
+    let base = match (try up.find("(")).ok() {
+        .Some(pos) => up[0..pos].trim()
+        .None => up.clone()
+    }
+    if base == "BOOL" || base == "BOOLEAN" || base == "LOGICAL" {
+        return .Some(.Bool)
+    }
+    if base == "TINYINT" || base == "INT1" || base == "SMALLINT" || base == "INT2" || base == "INT16" || base == "SHORT"
+        || base == "INT" || base == "INTEGER" || base == "INT4" || base == "INT32" || base == "SIGNED"
+        || base == "BIGINT" || base == "INT8" || base == "INT64" || base == "LONG"
+        || base == "UTINYINT" || base == "UINT8" || base == "USMALLINT" || base == "UINT16"
+        || base == "UINTEGER" || base == "UINT" || base == "UINT32"
+        || base == "UBIGINT" || base == "UINT64"
+        || base == "HUGEINT" || base == "UHUGEINT" || base == "INT128" || base == "UINT128"
+    {
+        return .Some(.Int64)
+    }
+    if base == "FLOAT" || base == "FLOAT4" || base == "FLOAT32" || base == "REAL"
+        || base == "DOUBLE" || base == "FLOAT8" || base == "FLOAT64"
+        || base == "DECIMAL" || base == "DEC" || base == "NUMERIC"
+    {
+        return .Some(.Float64)
+    }
+    if base == "DATE" {
+        return .Some(.Date)
+    }
+    if base == "TIMESTAMP" || base == "DATETIME" || base == "TIMESTAMPTZ"
+        || base == "TIMESTAMP_S" || base == "TIMESTAMP_MS" || base == "TIMESTAMP_NS" || base == "TIMESTAMP_US"
+        || base == "TIMESTAMP WITH TIME ZONE" || base == "TIMESTAMP WITHOUT TIME ZONE"
+    {
+        return .Some(.Timestamp)
+    }
+    if base == "BLOB" || base == "BYTEA" || base == "BINARY" || base == "VARBINARY" {
+        return .Some(.Blob)
+    }
+    if base == "NULL" || base == "SQLNULL" {
+        return .Some(.Null)
+    }
+    if base == "VARCHAR" || base == "CHAR" || base == "BPCHAR" || base == "TEXT" || base == "STRING"
+        || base == "JSON" || base == "UUID" || base == "TIME" || base == "TIMETZ" || base == "INTERVAL"
+        || base == "ENUM" || base == "BIT" || base == "BITSTRING" || base == "STRUCT" || base == "MAP"
+        || base == "UNION" || base == "LIST" || base == "GEOMETRY" || base == "VARIANT" || base == "BIGNUM"
+        || base == "VARINT"
+    {
+        return .Some(.Varchar)
+    }
+    .None
 }
 
 priv fn is_nonstd_json_float_tok(tok: str) -> bool {

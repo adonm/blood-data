@@ -1,0 +1,38 @@
+namespace json_ops
+
+test "pure json operations validate query extract mutate and format" {
+    let doc = "{\"a\":1,\"b\":[\"hi\",\"yo\"],\"c\":2.5,\"d\":true,\"e\":null,\"obj\":{\"k.1\":99}}"
+    assert json_valid(doc)
+    assert json_path_is_valid("$.a.b[0]")
+    assert !json_valid("{bad}")
+    assert json_type(doc, .Some("$.a")) == .Some("UBIGINT")
+    assert json_type("-7", .None) == .Some("BIGINT")
+    assert json_type("NaN", .None) == .Some("DOUBLE")
+    assert json_keys(doc, .Some("$.obj")) == .Some("[\"k.1\"]")
+    assert json_array_length(doc, .Some("$.b")) == .Some(2)
+    assert json_extract_raw(doc, "$.b[0]") == .Some("\"hi\"")
+    assert json_extract_unquoted(doc, "$.b[-1]") == .Some("yo")
+    assert json_extract_unquoted(doc, "$.obj['k.1']") == .Some("99")
+    assert json_exists(doc, "/b/1")
+    assert !json_exists(doc, "/b/9")
+    assert json_structure("{\"a\":1,\"b\":[\"x\",\"y\"]}") == .Some("{\"a\":\"UBIGINT\",\"b\":[\"VARCHAR\"]}")
+    assert json_pretty("null") == .Ok("null")
+    assert json_pretty("{bad}").is_err()
+    assert json_merge_patch("{\"a\":1}", "[1, 2]") == "[1,2]"
+    assert json_deep_merge("{\"a\":1,\"b\":2}", "{\"b\":null}") == .Some("{\"a\":1,\"b\":2}")
+    assert json_normalize("{\"z\": 1, \"a\": [2, 3]}") == .Some("{\"a\":[2,3],\"z\":1}")
+    assert json_set(doc, "$.a", "7") == .Ok("{\"a\":7,\"b\":[\"hi\",\"yo\"],\"c\":2.5,\"d\":true,\"e\":null,\"obj\":{\"k.1\":99}}")
+    assert json_remove_opt("{\"a\":1}", "$") == .Ok(.None)
+    let arr = json_array_elements("[1, \"two\"]")
+    assert arr == ["1", "\"two\""]
+    let entries = json_each_entries("{\"a\":1}")
+    assert entries.len() == 1 && entries[0].0 == "a"
+}
+
+test "pure json reader options parse rows" {
+    let opts = JsonReadOptions { columns: [("id", "INTEGER"), ("name", "VARCHAR")] }
+    let input = b"[{\"id\":1,\"name\":\"duck\"},{\"id\":2,\"name\":\"goose\"}]"
+    let (schema, chunks) = read_json_bytes_with_options(input, opts.clone())?
+    assert schema.columns.len() == 2
+    assert chunks.len() == 1 && chunks[0].row_count == 2
+}

@@ -9,6 +9,7 @@ Package {
         Dep { name: "s3fifo", caps: [.Clock, .Scheduler] }
         Dep { name: "columnar" }
         Dep { name: "formats", caps: [.Clock, .Scheduler] }
+        Dep { name: "iceberg_transform" }
         Dep { name: "snappy", source: .Blood }
     ]
 }

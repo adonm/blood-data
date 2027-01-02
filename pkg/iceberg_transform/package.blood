@@ -1,0 +1,10 @@
+/// `iceberg_transform`: pure-Blood Apache Iceberg partition transforms —
+/// MurmurHash3 x86_32, `ICEBERG_BUCKET` (INT/LONG/DECIMAL/STRING/UUID/BINARY)
+/// and `ICEBERG_TRUNCATE` (INT/LONG/VARCHAR/BINARY). Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "iceberg_transform"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: []
+}

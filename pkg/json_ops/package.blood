@@ -1,0 +1,12 @@
+/// `json_ops`: pure-Blood DuckDB JSON operations, JSONPath/JSON Pointer,
+/// RFC 8259 validation, mutation, pretty-printing, and full-option JSON reader.
+/// Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "json_ops"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "columnar" }
+    ]
+}

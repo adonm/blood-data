@@ -1,0 +1,228 @@
+namespace iceberg_transform
+
+/// Error type for pure Apache Iceberg partition transforms.
+@derive(Eq, Show)
+pub enum Error {
+    Metadata { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Metadata { message } => "iceberg metadata error: $message"
+    }
+}
+
+priv fn hex_val_u8(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+// ============================================================================
+// Apache Iceberg Partition Transforms: `ICEBERG_BUCKET` & `ICEBERG_TRUNCATE`
+// Spec: https://iceberg.apache.org/spec/#appendix-b-32-bit-hash-requirements
+//       https://iceberg.apache.org/spec/#truncate-transform-details
+// ============================================================================
+
+@overflow(wrap)
+priv fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32u32 - r))
+}
+
+@overflow(wrap)
+priv fn murmur3_mix_k1(k: u32) -> u32 {
+    let k1 = k * 0xcc9e2d51u32
+    let k2 = rotl32(k1, 15u32)
+    k2 * 0x1b873593u32
+}
+
+@overflow(wrap)
+priv fn murmur3_mix_h1(h: u32, k1: u32) -> u32 {
+    let h1 = h ^ k1
+    let h2 = rotl32(h1, 13u32)
+    h2 * 5u32 + 0xe6546b64u32
+}
+
+@overflow(wrap)
+priv fn murmur3_fmix32(h_in: u32) -> u32 {
+    let h = h_in ^ (h_in >> 16u32)
+    h = h * 0x85ebca6bu32
+    h = h ^ (h >> 13u32)
+    h = h * 0xc2b2ae35u32
+    h ^ (h >> 16u32)
+}
+
+/// Exact MurmurHash3 x86_32 (seed = 0) per Apache Iceberg Appendix B.
+pub fn murmur3_x86_32(data: [u8], seed: u32) -> i32 {
+    let len = data.len()
+    let nblocks = len / 4u64
+    let h1: u32 = seed
+    for i in 0u64..nblocks {
+        let base = i * 4u64
+        let k1: u32 = data[base].to_u32()
+            | (data[base + 1].to_u32() << 8u32)
+            | (data[base + 2].to_u32() << 16u32)
+            | (data[base + 3].to_u32() << 24u32)
+        h1 = murmur3_mix_h1(h1, murmur3_mix_k1(k1))
+    }
+    let tail = nblocks * 4u64
+    let rem = len - tail
+    let kt: u32 = 0u32
+    if rem >= 3u64 { kt = kt ^ (data[tail + 2].to_u32() << 16u32) }
+    if rem >= 2u64 { kt = kt ^ (data[tail + 1].to_u32() << 8u32) }
+    if rem >= 1u64 {
+        kt = kt ^ data[tail].to_u32()
+        h1 = h1 ^ murmur3_mix_k1(kt)
+    }
+    h1 = h1 ^ len.to_u32()
+    let final_u = murmur3_fmix32(h1)
+    final_u.to_i32()
+}
+
+priv fn bucket_from_hash(num_buckets: i32, h: i32) -> i32 fails { Error } {
+    if num_buckets <= 0i32 {
+        fail .Metadata { message: "iceberg_bucket: num_buckets must be a positive integer, got $num_buckets" }
+    }
+    let masked = (h.to_u32() & 0x7fffffffu32).to_i32()
+    masked % num_buckets
+}
+
+/// Iceberg `bucket[N]` for `INT`, `LONG`, `DATE` (days), `TIME` (microseconds), `TIMESTAMP`/`TIMESTAMPTZ` (microseconds).
+pub fn iceberg_bucket_i64(num_buckets: i32, val: i64) -> i32 fails { Error } {
+    let u = val.to_u64()
+    let buf: [u8; 8] = [
+        (u & 0xffu64).to_u8(),
+        ((u >> 8u64) & 0xffu64).to_u8(),
+        ((u >> 16u64) & 0xffu64).to_u8(),
+        ((u >> 24u64) & 0xffu64).to_u8(),
+        ((u >> 32u64) & 0xffu64).to_u8(),
+        ((u >> 40u64) & 0xffu64).to_u8(),
+        ((u >> 48u64) & 0xffu64).to_u8(),
+        ((u >> 56u64) & 0xffu64).to_u8(),
+    ]
+    bucket_from_hash(num_buckets, murmur3_x86_32(buf, 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `BINARY` / `FIXED(L)`.
+pub fn iceberg_bucket_bytes(num_buckets: i32, data: [u8]) -> i32 fails { Error } {
+    bucket_from_hash(num_buckets, murmur3_x86_32(data, 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `STRING` (UTF-8 bytes).
+pub fn iceberg_bucket_str(num_buckets: i32, s: str) -> i32 fails { Error } {
+    let bs: [u8] = s
+    bucket_from_hash(num_buckets, murmur3_x86_32(bs, 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `UUID` (16 big-endian bytes decoded from standard hex UUID string).
+pub fn iceberg_bucket_uuid(num_buckets: i32, uuid_str: str) -> i32 fails { Error } {
+    let clean = uuid_str.trim().replace("-", "")
+    let bs: [u8] = clean
+    if bs.len() != 32u64 {
+        fail .Metadata { message: "iceberg_bucket: invalid UUID string '$uuid_str'" }
+    }
+    let raw: Vec<u8> = Vec.with_capacity(16)
+    for i in 0u64..16 {
+        let .Some(hi) = hex_val_u8(bs[i * 2]) else {
+            fail .Metadata { message: "iceberg_bucket: invalid hex in UUID '$uuid_str'" }
+        }
+        let .Some(lo) = hex_val_u8(bs[i * 2 + 1]) else {
+            fail .Metadata { message: "iceberg_bucket: invalid hex in UUID '$uuid_str'" }
+        }
+        raw.push((hi << 4u8) | lo)
+    }
+    bucket_from_hash(num_buckets, murmur3_x86_32(raw.view_of(), 0u32))?
+}
+
+/// Iceberg `bucket[N]` for `DECIMAL` unscaled signed 64-bit integer (minimal two's-complement big-endian bytes).
+pub fn iceberg_bucket_decimal_i64(num_buckets: i32, unscaled: i64) -> i32 fails { Error } {
+    let u = unscaled.to_u64()
+    let all: [u8; 8] = [
+        ((u >> 56u64) & 0xffu64).to_u8(),
+        ((u >> 48u64) & 0xffu64).to_u8(),
+        ((u >> 40u64) & 0xffu64).to_u8(),
+        ((u >> 32u64) & 0xffu64).to_u8(),
+        ((u >> 24u64) & 0xffu64).to_u8(),
+        ((u >> 16u64) & 0xffu64).to_u8(),
+        ((u >> 8u64) & 0xffu64).to_u8(),
+        (u & 0xffu64).to_u8(),
+    ]
+    let start: u64 = 0
+    while start < 7u64 {
+        let cur = all[start]
+        let next = all[start + 1]
+        if (cur == 0x00u8 && (next & 0x80u8) == 0u8) || (cur == 0xffu8 && (next & 0x80u8) != 0u8) {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let trimmed: Vec<u8> = Vec.with_capacity(8u64 - start)
+    for i in start..8u64 { trimmed.push(all[i]) }
+    bucket_from_hash(num_buckets, murmur3_x86_32(trimmed.view_of(), 0u32))?
+}
+
+@overflow(wrap)
+priv fn sub_wrap_i64(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn sub_wrap_i32(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+/// Iceberg `truncate[W]` for `INTEGER` (floor toward -inf, wrapping at INT32_MIN per Iceberg spec).
+pub fn iceberg_truncate_i32(width: i32, val: i32) -> i32 fails { Error } {
+    if width <= 0i32 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let w64 = width.to_i64()
+    let v64 = val.to_i64()
+    let rem = ((v64 % w64) + w64) % w64
+    sub_wrap_i32(val, rem.to_i32())
+}
+
+/// Iceberg `truncate[W]` for `BIGINT` (floor toward -inf, wrapping at INT64_MIN per Iceberg spec).
+pub fn iceberg_truncate_i64(width: i64, val: i64) -> i64 fails { Error } {
+    if width <= 0i64 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let rem = val % width
+    let adj = if rem < 0i64 { rem + width } else { rem }
+    sub_wrap_i64(val, adj)
+}
+
+/// Iceberg `truncate[L]` for `VARCHAR` (first `L` Unicode scalar values / code points).
+pub fn iceberg_truncate_str(width: i64, s: str) -> str fails { Error } {
+    if width <= 0i64 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let bs: [u8] = s
+    let count: i64 = 0
+    let byte_idx: u64 = 0
+    while byte_idx < bs.len() && count < width {
+        let b = bs[byte_idx]
+        let step: u64 = if (b & 0x80u8) == 0u8 { 1 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3 }
+            else { 4 }
+        if byte_idx + step > bs.len() { break }
+        byte_idx += step
+        count += 1
+    }
+    let v: view str = s[0..byte_idx]
+    v.to_owned()
+}
+
+/// Iceberg `truncate[L]` for `BLOB` / `BINARY` (first `L` bytes).
+pub fn iceberg_truncate_bytes(width: i64, data: [u8]) -> Vec<u8> fails { Error } {
+    if width <= 0i64 {
+        fail .Metadata { message: "iceberg_truncate: width must be a positive integer, got $width" }
+    }
+    let lim = std.num.min(width.to_u64(), data.len())
+    let out: Vec<u8> = Vec.with_capacity(lim)
+    for i in 0u64..lim { out.push(data[i]) }
+    out
+}
