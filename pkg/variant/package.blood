@@ -1,0 +1,12 @@
+/// `variant`: pure-Blood Apache Parquet Variant binary codec and shredding engine.
+/// Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "variant"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "columnar" }
+        Dep { name: "json_ops" }
+    ]
+}

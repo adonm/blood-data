@@ -20,7 +20,7 @@ test "w30d parquet variant binary codec roundtrips all 21 primitive types and co
         0x15u8, 0x81u8, 0xE9u8, 0x7Du8, 0xF4u8, 0x10u8, 0x22u8, 0x11u8,
         0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
     ]
-    let vals: Vec<VariantVal> = [
+    let vals: Vec<variant.VariantVal> = [
         .Null,
         .Bool(true),
         .Bool(false),
@@ -58,7 +58,7 @@ test "w30d parquet variant binary codec roundtrips all 21 primitive types and co
     assert variant_val_to_duck_str(.Null).is_none()
 
     // Nested object with unsorted input keys -> canonical unsigned UTF-8 sorted output + extract
-    let obj = VariantVal.Object([
+    let obj = variant.VariantVal.Object([
         ("z_key", .Array([.String("iceberg"), .Int32(34i32), .Null])),
         ("a_key", .Int64(123456789i64)),
     ])
@@ -112,7 +112,7 @@ test "w30d parquet variant shredding merge and writer/reader roundtrips" {
     // 1. Partially shredded object merge (union disjoint keys & sort)
     let (mb, vb) = encode_variant_pair(.Object([("extra", .String("hello"))]))
     let meta = decode_variant_metadata(mb.view_of())?
-    let typed = VariantVal.Object([("a", .Int32(42i32))])
+    let typed = variant.VariantVal.Object([("a", .Int32(42i32))])
     let merged = merge_shredded_variant(meta, .Some(vb.view_of()), .Some(typed))?
     assert merged == .Some(.Object([("a", .Int32(42i32)), ("extra", .String("hello"))]))
 
@@ -135,7 +135,7 @@ test "w30d parquet variant shredding merge and writer/reader roundtrips" {
         [ch.clone()],
         ParquetWriteOptions {
             codec: .Zstd
-            variant_columns: [ParquetVariantColumnSpec { col_idx: 1, shred_type: "NULL" }]
+            variant_columns: [variant.ParquetVariantColumnSpec { col_idx: 1, shred_type: "NULL" }]
         },
     )?
     // Struct-shredded write + read (partial shredding!)
@@ -144,7 +144,7 @@ test "w30d parquet variant shredding merge and writer/reader roundtrips" {
         [ch.clone()],
         ParquetWriteOptions {
             codec: .Uncompressed
-            variant_columns: [ParquetVariantColumnSpec { col_idx: 1, shred_type: "STRUCT(a BIGINT, b VARCHAR)" }]
+            variant_columns: [variant.ParquetVariantColumnSpec { col_idx: 1, shred_type: "STRUCT(a BIGINT, b VARCHAR)" }]
         },
     )?
     // Auto-shredded write + read (all INTs -> auto-shreds to INTEGER/BIGINT)
@@ -156,7 +156,7 @@ test "w30d parquet variant shredding merge and writer/reader roundtrips" {
         [move ch2],
         ParquetWriteOptions {
             codec: .Snappy
-            variant_columns: [ParquetVariantColumnSpec { col_idx: 1, auto_shred: true }]
+            variant_columns: [variant.ParquetVariantColumnSpec { col_idx: 1, auto_shred: true }]
         },
     )?
 

@@ -776,8 +776,8 @@ pub struct VariantDremelEntry {
     pub rep: u16
 }
 
-/// Convert a shredded Parquet leaf raw physical value + `ParquetLeaf` metadata to an exact `VariantVal`.
-pub fn variant_val_from_shredded_leaf(leaf: ParquetLeaf, raw: VariantRawLeafVal) -> VariantVal {
+/// Convert a shredded Parquet leaf raw physical value + `ParquetLeaf` metadata to an exact `variant.VariantVal`.
+pub fn variant_val_from_shredded_leaf(leaf: ParquetLeaf, raw: VariantRawLeafVal) -> variant.VariantVal {
     match raw {
         .Null => .Null
         .Bool(b) => .Bool(b)
@@ -819,7 +819,7 @@ pub fn variant_val_from_shredded_leaf(leaf: ParquetLeaf, raw: VariantRawLeafVal)
         .Bytes(bs) => {
             if leaf.is_uuid && bs.len() == 16 { return .Uuid(bs.clone()) }
             if leaf.is_decimal {
-                let le16 = pv_be_decimal_to_le16(bs.view_of())
+                let le16 = variant.pv_be_decimal_to_le16(bs.view_of())
                 return .Decimal16 { scale: leaf.decimal_scale.to_u8(), le_bytes: move le16 }
             }
             if leaf.logical_type is .Varchar {
@@ -883,13 +883,13 @@ priv fn pv_assemble_shred_group(
     nodes: [ParquetSchemaNode],
     leaves: [ParquetLeaf],
     group_idx: u64,
-    meta: VariantMetadata,
+    meta: variant.VariantMetadata,
     streams: [Vec<VariantDremelEntry>],
     mut cursors: Vec<u64>,
     row_ends: [u64],
     depth: u32,
-) -> Option<VariantVal> fails { Error } {
-    if depth >= VARIANT_MAX_DEPTH || group_idx >= nodes.len() { return .None }
+) -> Option<variant.VariantVal> fails { Error } {
+    if depth >= variant.VARIANT_MAX_DEPTH || group_idx >= nodes.len() { return .None }
     let gnode = nodes[group_idx]
     let val_ni_opt = pv_find_child_by_name(nodes, group_idx, "value")
     let tv_ni_opt = pv_find_child_by_name(nodes, group_idx, "typed_value")
@@ -920,7 +920,7 @@ priv fn pv_assemble_shred_group(
         } else { .None }
     } else { .None }
 
-    let typed_opt: Option<VariantVal> = if tv_ni_opt is .Some(tvni) {
+    let typed_opt: Option<variant.VariantVal> = if tv_ni_opt is .Some(tvni) {
         pv_assemble_typed_value(nodes, leaves, tvni, meta, streams, mut cursors, row_ends, depth + 1u32)?
     } else {
         .None
@@ -936,13 +936,13 @@ priv fn pv_assemble_typed_value(
     nodes: [ParquetSchemaNode],
     leaves: [ParquetLeaf],
     tv_idx: u64,
-    meta: VariantMetadata,
+    meta: variant.VariantMetadata,
     streams: [Vec<VariantDremelEntry>],
     mut cursors: Vec<u64>,
     row_ends: [u64],
     depth: u32,
-) -> Option<VariantVal> fails { Error } {
-    if depth >= VARIANT_MAX_DEPTH || tv_idx >= nodes.len() { return .None }
+) -> Option<variant.VariantVal> fails { Error } {
+    if depth >= variant.VARIANT_MAX_DEPTH || tv_idx >= nodes.len() { return .None }
     let tv_nd = nodes[tv_idx]
 
     if tv_nd.leaf_idx >= 0 {
@@ -975,7 +975,7 @@ priv fn pv_assemble_typed_value(
         } else {
             rep_idx
         }
-        let elems: Vec<VariantVal> = []
+        let elems: Vec<variant.VariantVal> = []
         let first = true
         while cursors[fl] < row_ends[fl] {
             let ec = streams[fl][cursors[fl]]
@@ -987,14 +987,14 @@ priv fn pv_assemble_typed_value(
         return .Some(.Array(move elems))
     }
 
-    let fields: Vec<(str, VariantVal)> = Vec.with_capacity(tv_nd.child_indices.len())
+    let fields: Vec<(str, variant.VariantVal)> = Vec.with_capacity(tv_nd.child_indices.len())
     for f_idx in tv_nd.child_indices {
         let fname = nodes[f_idx].name.clone()
         if pv_assemble_shred_group(nodes, leaves, f_idx, meta, streams, mut cursors, row_ends, depth + 1u32)? is .Some(fv) {
             fields.push((move fname, move fv))
         }
     }
-    fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
+    fields.sort_by { a, b => variant.pv_cmp_utf8_unsigned(a.0, b.0) }
     .Some(.Object(move fields))
 }
 
@@ -1021,7 +1021,7 @@ pub fn assemble_variant_top_column(
     let top_nd = nodes[top_node_idx]
 
     let cached_meta_bytes: Vec<u8> = []
-    let cached_meta: VariantMetadata = VariantMetadata {}
+    let cached_meta: variant.VariantMetadata = variant.VariantMetadata {}
     let has_cached_meta = false
 
     for _r in 0..num_rows {
@@ -1054,7 +1054,7 @@ pub fn assemble_variant_top_column(
             continue
         }
 
-        let row_meta = VariantMetadata {}
+        let row_meta = variant.VariantMetadata {}
         if meta_ni_opt is .Some(mni) {
             let mli_i = nodes[mni].leaf_idx
             if mli_i >= 0 {

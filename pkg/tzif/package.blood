@@ -1,0 +1,10 @@
+/// `tzif`: pure-Blood RFC 8536 / RFC 9636 TZif (v1–v4) reader, POSIX TZ footer
+/// evaluator, and pure zone-name validator. Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "tzif"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

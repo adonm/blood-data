@@ -1,4 +1,16 @@
-namespace formats
+namespace variant
+
+/// Error type for Parquet Variant binary codec and validation.
+@derive(Eq, Show)
+pub enum Error {
+    Parquet { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Parquet { message } => "parquet error: $message"
+    }
+}
 
 // ============================================================================
 // Parquet Variant Binary Codec & Shredding Engine
@@ -11,9 +23,55 @@ namespace formats
 // - Explicit & auto shredding schema parser/inferrer + filter/extract pushdown
 // ============================================================================
 
-priv const VARIANT_MAX_DEPTH: u32 = 128u32
-priv const VARIANT_SHRED_MAX_DEPTH: u32 = 32u32
+pub const VARIANT_MAX_DEPTH: u32 = 128u32
+pub const VARIANT_SHRED_MAX_DEPTH: u32 = 32u32
 priv const VARIANT_MAX_TIME_US: i64 = 86_400_000_000i64
+priv const MAX_SAFE_ALLOC: u64 = 1_048_576
+
+priv fn safe_cap(n: u64) -> u64 {
+    std.num.min(n, MAX_SAFE_ALLOC)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}
+
+priv fn read_i32_le(b: [u8], at: u64) -> i32 {
+    read_u32_le(b, at).to_i32()
+}
+
+priv fn read_i64_le(b: [u8], at: u64) -> i64 {
+    read_u64_le(b, at).to_i64()
+}
+
+priv fn hex_nibble_lower(v: u8) -> u8 {
+    let n = v & 0x0Fu8
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn format_uuid_bytes(b: [u8]) -> str {
+    if b.len() < 16 { return std.text.from_utf8_lossy(b) }
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_byte(hex_nibble_lower(b[i] >> 4))
+        out.push_byte(hex_nibble_lower(b[i]))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_2digits(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte('0' + ((v / 10) % 10).to_u8())
+    out.push_byte('0' + (v % 10).to_u8())
+}
+
 
 /// Decoded Parquet Variant metadata dictionary.
 @derive(Eq, Show)
@@ -125,7 +183,7 @@ priv fn pv_is_valid_utf8(b: [u8]) -> bool {
 }
 
 /// Compare two strings in unsigned UTF-8 byte order (Parquet Variant spec key ordering).
-priv fn pv_cmp_utf8_unsigned(a: str, b: str) -> Ordering {
+pub fn pv_cmp_utf8_unsigned(a: str, b: str) -> Ordering {
     let ab: [u8] = a
     let bb: [u8] = b
     let n = std.num.min(ab.len(), bb.len())
@@ -198,7 +256,7 @@ priv fn pv_i128_le_to_mag(b: [u8]) -> (bool, u64, u64) {
 }
 
 /// Decode big-endian two's-complement Parquet DECIMAL bytes (1..16 bytes) into 16-byte LE.
-priv fn pv_be_decimal_to_le16(be: [u8]) -> Vec<u8> {
+pub fn pv_be_decimal_to_le16(be: [u8]) -> Vec<u8> {
     let sign_ext: u8 = if !be.is_empty() && (be[0] & 0x80u8) != 0u8 { 0xFFu8 } else { 0x00u8 }
     let le: Vec<u8> = Vec.with_capacity(16)
     let n = be.len()
@@ -898,7 +956,7 @@ pub fn validate_variant_value_bytes(val: [u8]) fails { Error } {
 // Value Binary Encoder
 // ============================================================================
 
-priv fn pv_collect_keys(v: VariantVal, mut keys: Vec<str>, mut seen: Set<str>) {
+pub fn pv_collect_keys(v: VariantVal, mut keys: Vec<str>, mut seen: Set<str>) {
     match v {
         .Object(fields) => {
             for f in fields {
@@ -1187,8 +1245,8 @@ pub fn variant_val_from_duck_str(raw: str) -> VariantVal {
     if t == "null" || t == "NULL" { return .Null }
     if t == "true" { return .Bool(true) }
     if t == "false" { return .Bool(false) }
-    if t.starts_with("{") && t.ends_with("}") && json_valid(t) {
-        let entries = json_each_entries(t)
+    if t.starts_with("{") && t.ends_with("}") && json_ops.json_valid(t) {
+        let entries = json_ops.json_each_entries(t)
         let fields: Vec<(str, VariantVal)> = Vec.with_capacity(entries.len())
         for e in entries {
             let fv = pv_from_json_token(e.1, e.2)
@@ -1197,17 +1255,17 @@ pub fn variant_val_from_duck_str(raw: str) -> VariantVal {
         fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
         return .Object(move fields)
     }
-    if t.starts_with("[") && t.ends_with("]") && json_valid(t) {
-        let items = json_array_elements(t)
+    if t.starts_with("[") && t.ends_with("]") && json_ops.json_valid(t) {
+        let items = json_ops.json_array_elements(t)
         let elems: Vec<VariantVal> = Vec.with_capacity(items.len())
         for it in items {
-            let ty = json_type(it, .None) ?? "VARCHAR"
+            let ty = json_ops.json_type(it, .None) ?? "VARCHAR"
             elems.push(pv_from_json_token(it, ty))
         }
         return .Array(move elems)
     }
-    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 && json_valid(t) {
-        if json_extract_unquoted(t, "$") is .Some(unq) {
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 && json_ops.json_valid(t) {
+        if json_ops.json_extract_unquoted(t, "$") is .Some(unq) {
             return .String(move unq)
         }
     }
@@ -1228,21 +1286,21 @@ priv fn pv_from_json_token(raw: str, jtype: str) -> VariantVal {
     if jtype == "NULL" || t == "null" { return .Null }
     if jtype == "BOOLEAN" || t == "true" || t == "false" { return .Bool(t == "true") }
     if jtype == "VARCHAR" {
-        if json_extract_unquoted(t, "$") is .Some(s) { return .String(move s) }
+        if json_ops.json_extract_unquoted(t, "$") is .Some(s) { return .String(move s) }
         return .String(t.clone())
     }
     if jtype == "OBJECT" {
-        let entries = json_each_entries(t)
+        let entries = json_ops.json_each_entries(t)
         let fields: Vec<(str, VariantVal)> = Vec.with_capacity(entries.len())
         for e in entries { fields.push((e.0.clone(), pv_from_json_token(e.1, e.2))) }
         fields.sort_by { a, b => pv_cmp_utf8_unsigned(a.0, b.0) }
         return .Object(move fields)
     }
     if jtype == "ARRAY" {
-        let items = json_array_elements(t)
+        let items = json_ops.json_array_elements(t)
         let elems: Vec<VariantVal> = Vec.with_capacity(items.len())
         for it in items {
-            let ty = json_type(it, .None) ?? "VARCHAR"
+            let ty = json_ops.json_type(it, .None) ?? "VARCHAR"
             elems.push(pv_from_json_token(it, ty))
         }
         return .Array(move elems)

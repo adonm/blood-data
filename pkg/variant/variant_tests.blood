@@ -1,0 +1,83 @@
+namespace variant
+
+test "variant binary codec roundtrips all 21 primitive types and containers" {
+    let uuid_bs: Vec<u8> = [
+        0xF2u8, 0x4Fu8, 0x9Bu8, 0x64u8, 0x81u8, 0xFAu8, 0x49u8, 0xD1u8,
+        0xB7u8, 0x4Eu8, 0x8Cu8, 0x09u8, 0xA6u8, 0xE3u8, 0x1Cu8, 0x56u8,
+    ]
+    let dec16_le: Vec<u8> = [
+        0x15u8, 0x81u8, 0xE9u8, 0x7Du8, 0xF4u8, 0x10u8, 0x22u8, 0x11u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let vals: Vec<VariantVal> = [
+        .Null, .Bool(true), .Bool(false), .Int8(-34i8), .Int16(-1234i16),
+        .Int32(12345i32), .Int64(-9876543210i64),
+        .Float(std.f32.to_bits(-10.11f32)), .Double(std.f64.to_bits(14.3)),
+        .Decimal4 { scale: 3u8, unscaled: 123456789i32 },
+        .Decimal8 { scale: 9u8, unscaled: -123456789987654321i64 },
+        .Decimal16 { scale: 9u8, le_bytes: dec16_le },
+        .Date(20034i32), .TimestampMicrosTz(1730982834123456i64),
+        .TimestampMicrosNtz(-383400365876544i64),
+        .Binary([0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8]),
+        .String("iceberg"),
+        .String("this string is definitely longer than sixty three bytes so it uses the long string primitive encoding"),
+        .TimeMicros(45234123456i64),
+        .TimestampNanosTz(1730982834123456789i64),
+        .TimestampNanosNtz(-383400365876543211i64), .Uuid(uuid_bs),
+    ]
+    for v in vals {
+        let (mb, vb) = encode_variant_pair(v.clone())
+        let dec = decode_variant_bytes(mb.view_of(), vb.view_of())?
+        assert dec == v
+    }
+    assert variant_val_to_duck_str(.Float(std.f32.to_bits(-10.11f32))) == .Some("-10.11")
+    assert variant_val_to_duck_str(.Decimal4 { scale: 3u8, unscaled: 123456789i32 }) == .Some("123456.789")
+    assert variant_val_to_duck_str(.Binary([0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8])) == .Some("\\x0A\\x0B\\x0C\\x0D")
+    assert variant_val_to_duck_str(.TimeMicros(86_400_000_000i64)) == .Some("24:00:00")
+    assert variant_val_to_duck_str(.Null).is_none()
+
+    let obj = VariantVal.Object([
+        ("z_key", .Array([.String("iceberg"), .Int32(34i32), .Null])),
+        ("a_key", .Int64(123456789i64)),
+    ])
+    let (omb, ovb) = encode_variant_pair(obj)
+    let odec = decode_variant_bytes(omb.view_of(), ovb.view_of())?
+    assert variant_extract_field(odec, "a_key") == .Some(.Int64(123456789i64))
+    let arr_opt = variant_extract_field(odec, "z_key")
+    assert arr_opt.is_some()
+    if arr_opt is .Some(av) {
+        assert variant_extract_index(av, 0) == .Some(.String("iceberg"))
+        assert variant_extract_index(av, 2) == .Some(.Null)
+    }
+}
+
+test "variant strict validation rejects corrupt metadata and values" {
+    let bad_meta: [u8; 10] = [0x01u8, 0x02u8, 0xC8u8, 0x05u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_variant_blob(bad_meta)).is_err()
+    let bad_utf8_ss: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x05u8, 0xFFu8]
+    assert (try decode_variant_blob(bad_utf8_ss)).is_err()
+    let bad_scale: [u8; 9] = [0x01u8, 0x00u8, 0x00u8, 0x20u8, 0xFFu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_variant_blob(bad_scale)).is_err()
+    let bad_dec16: [u8; 21] = [
+        0x01u8, 0x00u8, 0x00u8, 0x28u8, 0x00u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+    ]
+    assert (try decode_variant_blob(bad_dec16)).is_err()
+    let bad_time_neg: [u8; 12] = [0x01u8, 0x00u8, 0x00u8, 0x44u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert (try decode_variant_blob(bad_time_neg)).is_err()
+    let bad_time_hi: [u8; 12] = [0x01u8, 0x00u8, 0x00u8, 0x44u8, 0x01u8, 0x60u8, 0xD7u8, 0x1Du8, 0x14u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_variant_blob(bad_time_hi)).is_err()
+    let ok_time_24: [u8; 12] = [0x01u8, 0x00u8, 0x00u8, 0x44u8, 0x00u8, 0x60u8, 0xD7u8, 0x1Du8, 0x14u8, 0x00u8, 0x00u8, 0x00u8]
+    assert decode_variant_blob(ok_time_24)? == .TimeMicros(86_400_000_000i64)
+    let bad_key: [u8; 13] = [0x01u8, 0x01u8, 0x00u8, 0x02u8, 0xFFu8, 0xFEu8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x02u8, 0x0Cu8, 0x05u8]
+    assert (try decode_variant_blob(bad_key)).is_err()
+}
+
+test "variant shredded merge combines partial object and typed value" {
+    let (mb, vb) = encode_variant_pair(.Object([("extra", .String("hello"))]))
+    let meta = decode_variant_metadata(mb.view_of())?
+    let typed = VariantVal.Object([("a", .Int32(42i32))])
+    let merged = merge_shredded_variant(meta, .Some(vb.view_of()), .Some(typed))?
+    assert merged == .Some(.Object([("a", .Int32(42i32)), ("extra", .String("hello"))]))
+}

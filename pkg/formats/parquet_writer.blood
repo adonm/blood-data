@@ -196,7 +196,7 @@ pub struct ParquetWriteOptions {
     pub data_page_size_limit: u64 = 0
     pub write_page_index: bool = false
     pub write_timestamp_as_int96: bool = false
-    pub variant_columns: Vec<ParquetVariantColumnSpec> = []
+    pub variant_columns: Vec<variant.ParquetVariantColumnSpec> = []
 }
 
 priv struct PageLocInfo {
@@ -2471,19 +2471,19 @@ priv fn pv_split_top_level_commas(s: str) -> Vec<str> {
 
 priv fn pv_parse_shred_node(
     raw: str,
-    mut nodes: Vec<VariantShredNode>,
+    mut nodes: Vec<variant.VariantShredNode>,
     depth: u32,
 ) -> u64 fails { Error } {
-    if depth >= VARIANT_SHRED_MAX_DEPTH {
+    if depth >= variant.VARIANT_SHRED_MAX_DEPTH {
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        nodes.push(variant.VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
         return idx
     }
     let tr = raw.trim()
     let up = pw_ascii_upper(tr)
     if tr.is_empty() || up == "NULL" || up == "SQLNULL" || up == "VARIANT" {
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        nodes.push(variant.VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
         return idx
     }
     if up == "BIT" || up == "BIGNUM" || up == "JSON" || up == "INTERVAL" {
@@ -2496,14 +2496,14 @@ priv fn pv_parse_shred_node(
         let inner: view str = tr[0..(tr.len() - 2)]
         let elem = pv_parse_shred_node(inner.to_owned(), mut nodes, depth + 1u32)?
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 2u8, sql_type: tr.clone(), elem_node: elem })
+        nodes.push(variant.VariantShredNode { kind: 2u8, sql_type: tr.clone(), elem_node: elem })
         return idx
     }
     if up.starts_with("LIST(") && tr.ends_with(")") && tr.len() > 6 {
         let inner: view str = tr[5..(tr.len() - 1)]
         let elem = pv_parse_shred_node(inner.to_owned(), mut nodes, depth + 1u32)?
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 2u8, sql_type: tr.clone(), elem_node: elem })
+        nodes.push(variant.VariantShredNode { kind: 2u8, sql_type: tr.clone(), elem_node: elem })
         return idx
     }
     if up.starts_with("STRUCT(") && tr.ends_with(")") && tr.len() > 8 {
@@ -2532,22 +2532,22 @@ priv fn pv_parse_shred_node(
             fields.push((move fname, fnode))
         }
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 3u8, sql_type: tr.clone(), fields: move fields })
+        nodes.push(variant.VariantShredNode { kind: 3u8, sql_type: tr.clone(), fields: move fields })
         return idx
     }
     let idx = nodes.len()
-    nodes.push(VariantShredNode { kind: 1u8, sql_type: move up })
+    nodes.push(variant.VariantShredNode { kind: 1u8, sql_type: move up })
     idx
 }
 
 /// Parse an explicit SQL `SHREDDING` specification string (e.g. `INT`, `STRUCT(a INT, b VARCHAR)`, `INT[]`, `NULL`).
-pub fn parse_variant_shred_schema(sql_type: str) -> VariantShredSchema fails { Error } {
-    let nodes: Vec<VariantShredNode> = []
+pub fn parse_variant_shred_schema(sql_type: str) -> variant.VariantShredSchema fails { Error } {
+    let nodes: Vec<variant.VariantShredNode> = []
     let root = pv_parse_shred_node(sql_type, mut nodes, 0u32)?
-    VariantShredSchema { nodes: move nodes, root }
+    variant.VariantShredSchema { nodes: move nodes, root }
 }
 
-priv fn pv_prim_type_label(v: VariantVal) -> Option<str> {
+priv fn pv_prim_type_label(v: variant.VariantVal) -> Option<str> {
     match v {
         .Null => .None
         .Bool(_) => .Some("BOOLEAN")
@@ -2571,10 +2571,10 @@ priv fn pv_prim_type_label(v: VariantVal) -> Option<str> {
     }
 }
 
-priv fn pv_infer_node(vals: [VariantVal], mut nodes: Vec<VariantShredNode>, depth: u32) -> u64 {
-    if depth >= VARIANT_SHRED_MAX_DEPTH || vals.is_empty() {
+priv fn pv_infer_node(vals: [variant.VariantVal], mut nodes: Vec<variant.VariantShredNode>, depth: u32) -> u64 {
+    if depth >= variant.VARIANT_SHRED_MAX_DEPTH || vals.is_empty() {
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        nodes.push(variant.VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
         return idx
     }
     let non_null: u64 = 0
@@ -2612,11 +2612,11 @@ priv fn pv_infer_node(vals: [VariantVal], mut nodes: Vec<VariantShredNode>, dept
     }
     if non_null == 0 {
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+        nodes.push(variant.VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
         return idx
     }
     if all_obj {
-        let field_map: Map<str, Vec<VariantVal>> = Map.new()
+        let field_map: Map<str, Vec<variant.VariantVal>> = Map.new()
         let key_order: Vec<str> = []
         for v in vals {
             if v is .Object(fs) {
@@ -2635,10 +2635,10 @@ priv fn pv_infer_node(vals: [VariantVal], mut nodes: Vec<VariantShredNode>, dept
         }
         if key_order.is_empty() || key_order.len() > 300 {
             let idx = nodes.len()
-            nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+            nodes.push(variant.VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
             return idx
         }
-        key_order.sort_by { a, b => pv_cmp_utf8_unsigned(a, b) }
+        key_order.sort_by { a, b => variant.pv_cmp_utf8_unsigned(a, b) }
         let sfields: Vec<(str, u64)> = Vec.with_capacity(key_order.len())
         for k in key_order {
             let fvals = field_map.lookup(k) ?? []
@@ -2646,11 +2646,11 @@ priv fn pv_infer_node(vals: [VariantVal], mut nodes: Vec<VariantShredNode>, dept
             sfields.push((k.clone(), fn_idx))
         }
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 3u8, sql_type: "STRUCT", fields: move sfields })
+        nodes.push(variant.VariantShredNode { kind: 3u8, sql_type: "STRUCT", fields: move sfields })
         return idx
     }
     if all_arr {
-        let elems: Vec<VariantVal> = []
+        let elems: Vec<variant.VariantVal> = []
         for v in vals {
             if v is .Array(es) {
                 for e in es { elems.push(e.clone()) }
@@ -2658,27 +2658,27 @@ priv fn pv_infer_node(vals: [VariantVal], mut nodes: Vec<VariantShredNode>, dept
         }
         let en = pv_infer_node(elems.view_of(), mut nodes, depth + 1u32)
         let idx = nodes.len()
-        nodes.push(VariantShredNode { kind: 2u8, sql_type: "LIST", elem_node: en })
+        nodes.push(variant.VariantShredNode { kind: 2u8, sql_type: "LIST", elem_node: en })
         return idx
     }
     if !prim_conflict {
         if prim_ty is .Some(pt) {
             let idx = nodes.len()
-            nodes.push(VariantShredNode { kind: 1u8, sql_type: pt })
+            nodes.push(variant.VariantShredNode { kind: 1u8, sql_type: pt })
             return idx
         }
     }
     let idx = nodes.len()
-    nodes.push(VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
+    nodes.push(variant.VariantShredNode { kind: 0u8, sql_type: "VARIANT" })
     idx
 }
 
-/// Infer an automatic Variant shredding schema from a sample of first-row-group `VariantVal`s
+/// Infer an automatic Variant shredding schema from a sample of first-row-group `variant.VariantVal`s
 /// (capped at depth 32, max 300 fields, never auto-shreds DECIMAL).
-pub fn infer_variant_shred_schema(vals: [VariantVal]) -> VariantShredSchema {
-    let nodes: Vec<VariantShredNode> = []
+pub fn infer_variant_shred_schema(vals: [variant.VariantVal]) -> variant.VariantShredSchema {
+    let nodes: Vec<variant.VariantShredNode> = []
     let root = pv_infer_node(vals, mut nodes, 0u32)
-    VariantShredSchema { nodes: move nodes, root }
+    variant.VariantShredSchema { nodes: move nodes, root }
 }
 
 // ============================================================================
@@ -2746,7 +2746,7 @@ priv fn pv_sql_type_to_logical(sql_ty: str) -> columnar.LogicalType {
     .Varchar
 }
 
-priv fn pv_try_shred_prim(v: VariantVal, target_ty: columnar.LogicalType) -> Option<columnar.Value> {
+priv fn pv_try_shred_prim(v: variant.VariantVal, target_ty: columnar.LogicalType) -> Option<columnar.Value> {
     match (v, target_ty) {
         (.Bool(b), .Bool) => .Some(.Bool(b))
         (.Int8(x), .Int64) => .Some(.Int64(x.to_i64()))
@@ -2929,15 +2929,15 @@ priv fn write_parquet_bytes_with_variants(
     let total_rows = combined.row_count
 
     // Resolve shredding schema per Variant column (explicit or auto from first row group)
-    let vspec_by_col: Map<u64, ParquetVariantColumnSpec> = Map.new()
+    let vspec_by_col: Map<u64, variant.ParquetVariantColumnSpec> = Map.new()
     for vs in options.variant_columns { vspec_by_col.insert(vs.col_idx, vs.clone()) }
 
-    let shred_by_col: Map<u64, VariantShredSchema> = Map.new()
+    let shred_by_col: Map<u64, variant.VariantShredSchema> = Map.new()
     for vs in options.variant_columns {
         let su = pw_ascii_upper(vs.shred_type.trim())
         if vs.auto_shred || su == "AUTO" {
             let sample_n = std.num.min(total_rows, rg_cap)
-            let sample_vals: Vec<VariantVal> = Vec.with_capacity(sample_n)
+            let sample_vals: Vec<variant.VariantVal> = Vec.with_capacity(sample_n)
             for r in 0..sample_n {
                 if combined.columns[vs.col_idx].validity.is_valid(r) {
                     sample_vals.push(variant_val_from_columnar(combined.columns[vs.col_idx].get_value(r)))
@@ -2984,9 +2984,9 @@ priv fn write_parquet_bytes_with_variants(
             }
 
             // Build Variant leaves for this row group
-            let sh = shred_by_col.lookup(ci) ?? VariantShredSchema { nodes: [VariantShredNode { kind: 0u8 }], root: 0 }
-            let root_node = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { VariantShredNode { kind: 0u8 } }
-            let row_vals: Vec<Option<VariantVal>> = Vec.with_capacity(take)
+            let sh = shred_by_col.lookup(ci) ?? variant.VariantShredSchema { nodes: [variant.VariantShredNode { kind: 0u8 }], root: 0 }
+            let root_node = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { variant.VariantShredNode { kind: 0u8 } }
+            let row_vals: Vec<Option<variant.VariantVal>> = Vec.with_capacity(take)
             let all_keys: Vec<str> = []
             let seen_keys: Set<str> = Set.new()
             for r in 0..take {
@@ -2994,7 +2994,7 @@ priv fn write_parquet_bytes_with_variants(
                     row_vals.push(.None)
                 } else {
                     let vv = variant_val_from_columnar(col.get_value(r))
-                    pv_collect_keys(vv, mut all_keys, mut seen_keys)
+                    variant.pv_collect_keys(vv, mut all_keys, mut seen_keys)
                     row_vals.push(.Some(move vv))
                 }
             }
@@ -3003,7 +3003,7 @@ priv fn write_parquet_bytes_with_variants(
                     if seen_keys.insert(f.0.clone()) { all_keys.push(f.0.clone()) }
                 }
             }
-            all_keys.sort_by { a, b => pv_cmp_utf8_unsigned(a, b) }
+            all_keys.sort_by { a, b => variant.pv_cmp_utf8_unsigned(a, b) }
             let key_ids: Map<str, u64> = Map.new()
             for ki in 0..all_keys.len() { key_ids.insert(all_keys[ki].clone(), ki) }
             let shared_meta = encode_variant_metadata(all_keys.view_of())
@@ -3091,8 +3091,8 @@ priv fn write_parquet_bytes_with_variants(
                             }
                         }
                         .Some(.Object(obj_fields)) => {
-                            let residual: Vec<(str, VariantVal)> = []
-                            let obj_map: Map<str, VariantVal> = Map.new()
+                            let residual: Vec<(str, variant.VariantVal)> = []
+                            let obj_map: Map<str, variant.VariantVal> = Map.new()
                             for of in obj_fields {
                                 if shred_field_names.contains(of.0) {
                                     obj_map.insert(of.0.clone(), of.1.clone())
@@ -3207,8 +3207,8 @@ priv fn write_parquet_bytes_with_variants(
         if vspec_by_col.get_view(ci).is_none() {
             schema_elem_count += 1
         } else {
-            let sh = shred_by_col.lookup(ci) ?? VariantShredSchema { nodes: [VariantShredNode { kind: 0u8 }], root: 0 }
-            let rn = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { VariantShredNode { kind: 0u8 } }
+            let sh = shred_by_col.lookup(ci) ?? variant.VariantShredSchema { nodes: [variant.VariantShredNode { kind: 0u8 }], root: 0 }
+            let rn = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { variant.VariantShredNode { kind: 0u8 } }
             if rn.kind == 1u8 {
                 schema_elem_count += 4 // group + metadata + value + typed_value
             } else if rn.kind == 3u8 {
@@ -3239,8 +3239,8 @@ priv fn write_parquet_bytes_with_variants(
             write_schema_element_thrift(mut footer, cname, false, 0, fid, 1, schema.columns[ci].ty, .None, options.timestamp_is_adjusted_to_utc, options.write_timestamp_as_int96)
             continue
         }
-        let sh = shred_by_col.lookup(ci) ?? VariantShredSchema { nodes: [VariantShredNode { kind: 0u8 }], root: 0 }
-        let rn = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { VariantShredNode { kind: 0u8 } }
+        let sh = shred_by_col.lookup(ci) ?? variant.VariantShredSchema { nodes: [variant.VariantShredNode { kind: 0u8 }], root: 0 }
+        let rn = if sh.root < sh.nodes.len() { sh.nodes[sh.root].clone() } else { variant.VariantShredNode { kind: 0u8 } }
         let gfid = next_fid; next_fid += 1
         if rn.kind == 1u8 {
             write_variant_group_schema_thrift(mut footer, cname, 3, gfid, 1)

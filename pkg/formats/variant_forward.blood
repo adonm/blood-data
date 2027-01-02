@@ -1,0 +1,87 @@
+namespace formats
+
+// ============================================================================
+// Backward-compatible forwarding wrappers over the pure `variant` package.
+// ============================================================================
+
+pub fn format_f32_clean(bits: u32) -> str {
+    variant.format_f32_clean(bits)
+}
+
+pub fn decode_variant_metadata(bytes: [u8]) -> variant.VariantMetadata fails { Error } {
+    variant.decode_variant_metadata(bytes) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn variant_metadata_byte_len(bytes: [u8]) -> u64 fails { Error } {
+    variant.variant_metadata_byte_len(bytes) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn encode_variant_metadata(keys_in: [str]) -> Vec<u8> {
+    variant.encode_variant_metadata(keys_in)
+}
+
+pub fn decode_variant_value(val: [u8], meta: variant.VariantMetadata) -> variant.VariantVal fails { Error } {
+    variant.decode_variant_value(val, meta) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn decode_variant_bytes(meta_bytes: [u8], val_bytes: [u8]) -> variant.VariantVal fails { Error } {
+    variant.decode_variant_bytes(meta_bytes, val_bytes) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn decode_variant_blob(blob: [u8]) -> variant.VariantVal fails { Error } {
+    variant.decode_variant_blob(blob) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn validate_variant_value_bytes(val: [u8]) fails { Error } {
+    variant.validate_variant_value_bytes(val) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn encode_variant_value(v: variant.VariantVal, key_ids: Map<str, u64>) -> Vec<u8> {
+    variant.encode_variant_value(v, key_ids)
+}
+
+pub fn encode_variant_pair(v: variant.VariantVal) -> (Vec<u8>, Vec<u8>) {
+    variant.encode_variant_pair(v)
+}
+
+pub fn variant_val_to_duck_str(v: variant.VariantVal) -> Option<str> {
+    variant.variant_val_to_duck_str(v)
+}
+
+pub fn variant_val_from_duck_str(raw: str) -> variant.VariantVal {
+    variant.variant_val_from_duck_str(raw)
+}
+
+pub fn variant_val_from_columnar(v: columnar.Value) -> variant.VariantVal {
+    variant.variant_val_from_columnar(v)
+}
+
+pub fn merge_shredded_variant(
+    meta: variant.VariantMetadata,
+    val_opt: Option<[u8]>,
+    typed_opt: Option<variant.VariantVal>,
+) -> Option<variant.VariantVal> fails { Error } {
+    variant.merge_shredded_variant(meta, val_opt, typed_opt) catch {
+        variant.Error.Parquet { message } => fail .Parquet { message }
+    }
+}
+
+pub fn variant_extract_field(v: variant.VariantVal, key: str) -> Option<variant.VariantVal> {
+    variant.variant_extract_field(v, key)
+}
+
+pub fn variant_extract_index(v: variant.VariantVal, idx: u64) -> Option<variant.VariantVal> {
+    variant.variant_extract_index(v, idx)
+}
